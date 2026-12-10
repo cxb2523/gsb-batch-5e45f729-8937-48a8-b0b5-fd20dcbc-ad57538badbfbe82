@@ -24,26 +24,55 @@ import { connectAnalysers } from "../audio-service";
 import type { InstrumentModules } from "../../model/types/instrument-modules";
 import type { WrappedAudioNode } from "../../model/types/audio-modules";
 
-let moduleOutput, panner, eq, overdrive, filter, delay, analyser;
+/**
+ * Describes the signal chain topology that was last applied onto a given
+ * instrument module set. Used to leave the audio graph untouched when the
+ * desired topology hasn't changed between invocations (e.g. when merely
+ * adjusting effect parameters): tearing down and rebuilding the graph on
+ * every parameter change needlessly interrupts the signal path of all
+ * modules, including those unaffected by the change.
+ */
+const appliedRoutings = new WeakMap<InstrumentModules, { topology: string, output: AudioNode }>();
 
 /**
  * apply the routing for the given instrument modules
  * (e.g. toggling devices on/off and connecting them
  * to the corresponding devices)
+ *
+ * This operation is idempotent: it can be repeated indefinitely without
+ * accumulating connections inside the audio graph. When the desired topology
+ * is unchanged since the previous invocation, the existing graph is left
+ * untouched.
  */
 export const applyRouting = ( modules: InstrumentModules, output: AudioNode ): void => {
-    const routes: ( AudioNode | WrappedAudioNode )[] = [];
-
-    moduleOutput = modules.output, // is voice channel output (pre-FX)
-    panner       = modules.panner, // can be null when unsupported
-    eq           = modules.eq,
-    overdrive    = modules.overdrive.overdrive,
-    filter       = modules.filter.filter,
-    delay        = modules.delay.delay;
-    analyser     = modules.analyser;
+    const moduleOutput = modules.output; // is voice channel output (pre-FX)
+    const panner       = modules.panner; // can be null when unsupported
+    const eq           = modules.eq;
+    const overdrive    = modules.overdrive.overdrive;
+    const filter       = modules.filter.filter;
+    const delay        = modules.delay.delay;
+    const analyser     = modules.analyser;
 
     const connectAnalyser = connectAnalysers();
 
+    // describe the desired signal chain topology; when it is unchanged since the
+    // previous application, the audio graph already reflects it and can remain as is
+    const topology = [
+        eq.eqEnabled,
+        modules.overdrive.overdriveEnabled,
+        modules.filter.filterEnabled,
+        modules.delay.delayEnabled,
+        connectAnalyser,
+    ].join( "|" );
+
+    const applied = appliedRoutings.get( modules );
+    if ( applied && applied.topology === topology && applied.output === output ) {
+        return;
+    }
+    appliedRoutings.set( modules, { topology, output });
+
+    // disconnect all existing connections so the chain can be rebuilt from scratch,
+    // this ensures repeated applications never accumulate duplicate connections
     analyser.disconnect();
     moduleOutput.disconnect();
     overdrive.disconnect();
@@ -65,6 +94,8 @@ export const applyRouting = ( modules: InstrumentModules, output: AudioNode ): v
         lastOutput.connect( eq.highBand );
         lastOutput = eq.output;
     }
+
+    const routes: ( AudioNode | WrappedAudioNode )[] = [];
 
     if ( modules.overdrive.overdriveEnabled ) {
         routes.push( overdrive );

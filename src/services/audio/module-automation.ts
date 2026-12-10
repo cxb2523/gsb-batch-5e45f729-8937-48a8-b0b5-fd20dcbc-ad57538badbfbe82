@@ -221,6 +221,7 @@ export const getCurrentValueForParam = ( modules: InstrumentModules, instrument:
             break;
         case DELAY_CUTOFF:
             value = delay.delay.cutoff / Config.MAX_DELAY_CUTOFF;
+            break;
         case DELAY_OFFSET:
             value = delay.delay.offset - Config.MIN_DELAY_OFFSET;
             break;
