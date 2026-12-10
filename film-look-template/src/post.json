@@ -1,0 +1,8 @@
+{
+  "_comment": "Depth of field + bloom per frame. range = focus depth in world units (small = shallow), bokeh = blur size (0.01 = off), bloom = glow strength. Values are eased between keys.",
+  "keys": [
+    {"f": 0,   "range": 1.5, "bokeh": 4, "bloom": 1.2},
+    {"f": 60,  "range": 2.5, "bokeh": 3, "bloom": 0.8},
+    {"f": 120, "range": 2.0, "bokeh": 4, "bloom": 1.0}
+  ]
+}

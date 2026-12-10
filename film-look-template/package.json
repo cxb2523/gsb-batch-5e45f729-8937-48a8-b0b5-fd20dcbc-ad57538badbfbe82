@@ -1,0 +1,30 @@
+{
+  "name": "my-code-video",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "tsc": "tsc -p .",
+    "preview": "remotion render src/index.ts Film out/preview-v1.mp4 --scale=0.5 --muted --crf=26",
+    "stills": "node scripts/stills.mjs",
+    "final": "node scripts/render-final.mjs"
+  },
+  "dependencies": {
+    "@react-three/fiber": "9.8.2",
+    "@react-three/postprocessing": "3.2.2",
+    "@remotion/bundler": "4.0.549",
+    "@remotion/cli": "4.0.549",
+    "@remotion/renderer": "4.0.549",
+    "@remotion/three": "4.0.549",
+    "postprocessing": "6.39.6",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "remotion": "4.0.549",
+    "three": "0.187.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19",
+    "@types/three": "^0.187.0",
+    "typescript": "^5"
+  }
+}
