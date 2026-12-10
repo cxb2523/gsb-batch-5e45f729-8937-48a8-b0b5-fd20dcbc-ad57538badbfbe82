@@ -147,7 +147,14 @@ export class AVEncoder {
       this.descriptions[type] = data;
     }
     if (video && this.needsVideoInit) {
-      if (chunk.type !== "key" || !this.descriptions.video) throw new Error("[ENC-009] 新画质缺少可解码的起始帧。");
+      if (!this.descriptions.video) throw new Error("[ENC-009] 新画质缺少可解码的起始帧。");
+      if (chunk.type !== "key") {
+        // A format change can only restart from a keyframe. Drop delta chunks
+        // and force the next frame to be encoded as a keyframe instead of
+        // failing the session (e.g. the capture resized on a quality switch).
+        this.keyTime = -Infinity;
+        return;
+      }
       format = { ...this.size, description: this.descriptions.video, mime: videoMime(this.encodingPreset || this.preset) };
       this.needsVideoInit = false;
     }

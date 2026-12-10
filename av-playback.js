@@ -2,6 +2,13 @@ import { MAX_DELAY, errorText, normalizeDelay } from "./shared.js";
 
 export const SAFETY_BUFFER = 0;
 export const RETAIN_SECONDS = MAX_DELAY + 15;
+// Playback-position correction tolerances in seconds. Beyond EXCESS the player
+// seeks forward to the delay line; beyond SHORTFALL (e.g. an encoder stall
+// during a quality switch left the playhead too close to live) it holds output
+// and lets the buffer refill to the target delay instead of playing on with a
+// silently shrunk delay.
+export const EXCESS_SECONDS = 1.5;
+export const SHORTFALL_SECONDS = 1;
 
 // Every src/currentTime operation here belongs to OUR extension video element.
 // Source website elements are never accessed by the extension.
@@ -178,11 +185,18 @@ export class AVPlayback {
       if (!this.adjusting) {
         // No speed changes. Recover from stalls/background suspension by one
         // bounded seek in our player, keeping audio and video on the same clock.
-        if (this.liveTime() - this.video.currentTime > desired + 1.5 || this.video.currentTime < start) {
+        const drift = this.liveTime() - this.video.currentTime - desired;
+        if (drift > EXCESS_SECONDS || this.video.currentTime < start) {
           this.video.pause();
           this.video.currentTime = this.seekTarget(start, end);
+        } else if (drift < -SHORTFALL_SECONDS) {
+          // The playhead crept toward live (e.g. the encoder paused during a
+          // quality switch). Pause and refill to the target delay so the
+          // audible delay always matches the configured reading.
+          this.video.pause();
+          this.adjusting = true;
         }
-        if (this.video.paused && end - this.video.currentTime > resumeMargin) void this.play();
+        if (!this.adjusting && this.video.paused && end - this.video.currentTime > resumeMargin) void this.play();
       }
     }
     remaining = Math.max(0, desired - (this.liveTime() - this.video.currentTime));

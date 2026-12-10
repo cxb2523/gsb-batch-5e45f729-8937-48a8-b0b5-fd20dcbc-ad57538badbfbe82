@@ -71,6 +71,38 @@ test('sample queues release bytes as complete fragments are sent, and never accu
   }, /积压/);
 });
 
+test('a format change arriving on a delta chunk is dropped and rekeyed instead of failing', () => {
+  const packets = [];
+  const encoder = new AVEncoder({ preset: VIDEO_PRESETS['720p30'], maxBytes: 4096,
+    onBytes: (bytes, mime) => packets.push({ bytes: Buffer.from(bytes), mime }) });
+  Object.assign(encoder, { size: { width: 1280, height: 720 }, rate: 48000, channels: 2 });
+  const chunk = (timestamp, key) => ({ timestamp, type: key ? 'key' : 'delta', byteLength: 1, copyTo: b => b.fill(1) });
+  const config = id => ({ decoderConfig: { description: Uint8Array.of(id) } });
+  encoder.output('video', chunk(0, true), config(1));
+  assert.equal(encoder.needsVideoInit, false);
+  assert.equal(encoder.samples.video.length, 1);
+  // A mid-stream format change on a delta chunk must not kill the session.
+  encoder.output('video', chunk(40000, false), config(2));
+  assert.equal(encoder.needsVideoInit, true);
+  assert.equal(encoder.keyTime, -Infinity); // next encoded frame is forced key
+  assert.equal(encoder.samples.video.length, 1); // delta chunk dropped
+  assert.equal(encoder.bytes, 1);
+  // The next key chunk opens the new format; fragments keep flowing.
+  encoder.output('audio', chunk(0, true), config(42));
+  encoder.output('video', chunk(80000, true), {});
+  assert.equal(encoder.needsVideoInit, false);
+  for (let i = 0; i < 4; i++) encoder.output('audio', chunk(0, true), {});
+  assert.equal(packets.length, 2); // first fragment flushed with the old format
+  encoder.output('video', chunk(250000, true), {});
+  for (let i = 0; i < 9; i++) encoder.output('audio', chunk(0, true), {});
+  assert.equal(packets.length, 4);
+  assert.equal(packets[0].bytes.toString('ascii', 4, 8), 'ftyp');
+  assert.equal(packets[1].bytes.toString('ascii', 4, 8), 'moof');
+  assert.ok(packets[2].mime); // new init segment for the changed format
+  assert.equal(packets[2].bytes.toString('ascii', 4, 8), 'ftyp');
+  assert.equal(packets[3].bytes.toString('ascii', 4, 8), 'moof');
+});
+
 test('crop uses the source frame timestamp and visible rectangle, scales in the encoder and closes the view', async () => {
   const originalFrame = globalThis.VideoFrame, originalEncoder = globalThis.VideoEncoder;
   const preset = VIDEO_PRESETS['720p30'];

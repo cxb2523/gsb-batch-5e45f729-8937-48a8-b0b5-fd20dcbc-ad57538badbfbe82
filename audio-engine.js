@@ -95,9 +95,20 @@ export class AudioEngine {
       activeGraph = null;
     }
     session.context = activeContext;
-    if (activeContext.state !== "running") {
-      // resume before wiring live input; no direct passthrough while starting.
-      await withTimeout(activeContext.resume(), 4000, undefined, "[AUD-007] 等待音频输出启动超时。");
+    // resume before wiring live input; no direct passthrough while starting.
+    const resume = () => activeContext.state === "running" ? Promise.resolve()
+      : withTimeout(activeContext.resume(), 4000, undefined, "[AUD-007] 等待音频输出启动超时。");
+    try { await resume(); } catch (error) { if (!activeGraph) throw error; }
+    if (this.generation !== token) return this.snapshot();
+    if (activeContext.state !== "running" && activeGraph) {
+      // The pre-warmed output cannot start. Fall back to a fresh context
+      // instead of failing the handoff; the delay buffer refills from live.
+      try { activeGraph.disconnect(); } catch { /* ignore */ }
+      await withTimeout(activeContext.close(), 2000).catch(() => {});
+      activeContext = this.createContext();
+      activeGraph = null;
+      session.context = activeContext;
+      await resume();
     }
     if (this.generation !== token) return this.snapshot();
     if (activeContext.state !== "running") throw new Error("[AUD-003] 音频输出未能启动，已释放采集。请回到网页重新启动。");

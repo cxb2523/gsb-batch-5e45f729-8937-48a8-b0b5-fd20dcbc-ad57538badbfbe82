@@ -104,25 +104,27 @@ export class AVEngine {
         try {
           const shadowContext = this.createContext();
           session.shadowContext = shadowContext;
+          // Wire the pre-warm delay line even before the context starts: the
+          // session timer keeps resuming it, and the handoff adopts whatever
+          // buffer has accumulated instead of dropping a late-starting graph.
+          const shadowStream = globalThis.MediaStream ? new MediaStream(stream.getAudioTracks()) : stream;
+          session.shadowGraph = new DelayGraph(
+            shadowContext,
+            shadowContext.createMediaStreamSource(shadowStream),
+            this.state.delay,
+            shadowContext.destination,
+            { muted: true },
+          );
           await withTimeout(shadowContext.resume(), 4000);
           if (this.session !== session) return this.snapshot();
-          if (shadowContext.state === "running") {
-            const shadowStream = globalThis.MediaStream ? new MediaStream(stream.getAudioTracks()) : stream;
-            session.shadowGraph = new DelayGraph(
-              shadowContext,
-              shadowContext.createMediaStreamSource(shadowStream),
-              this.state.delay,
-              shadowContext.destination,
-              { muted: true },
-            );
-          } else {
-            await withTimeout(shadowContext.close(), 2000).catch(() => {});
+        } catch {
+          // Pre-warming must never fail the A/V session itself. Only release a
+          // context whose graph could not be wired at all; a wired context is
+          // retried by the session timer and adopted on handoff.
+          if (!session.shadowGraph) {
+            if (session.shadowContext) await withTimeout(session.shadowContext.close(), 2000).catch(() => {});
             session.shadowContext = null;
           }
-        } catch {
-          if (session.shadowContext) await withTimeout(session.shadowContext.close(), 2000).catch(() => {});
-          session.shadowContext = null;
-          session.shadowGraph = null;
         }
       }
       const videoTrack = stream.getVideoTracks()[0];
@@ -166,6 +168,11 @@ export class AVEngine {
           return;
         }
         if (session.context && session.context.state !== "running") void this.recover(session);
+        // Keep trying to start the pre-warm context; a late start still
+        // preserves whatever delay buffer has accumulated for the switch back.
+        if (session.shadowContext && session.shadowContext.state === "suspended") {
+          void withTimeout(session.shadowContext.resume(), 2000).catch(() => {});
+        }
         // Hidden silent tabs can have timers batched once per minute by Chrome.
         // Closing a viewer is handled immediately via CLOSED/tabs.onRemoved.
         if (performance.now() - session.lastHeartbeat > 120000) {

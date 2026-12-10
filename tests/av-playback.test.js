@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AVPlayback, RETAIN_SECONDS, SAFETY_BUFFER } from '../av-playback.js';
+import { AVPlayback, RETAIN_SECONDS, SAFETY_BUFFER, EXCESS_SECONDS, SHORTFALL_SECONDS } from '../av-playback.js';
 
 function fixture() {
   let head = 40, start = 0, removed;
@@ -133,6 +133,54 @@ test('low delays at or below 0.5s linearly tighten MSE margins while executing e
   assert.equal(f.player.seekMargin(), 0.04);
   assert.equal(f.player.resumeMargin(), 0.05);
   assert.equal(f.video.currentTime, 39.9 - 0.04);
+  f.player.close();
+});
+
+test('a playhead that crept toward live holds and refills to the target delay', () => {
+  const f = fixture();
+  let now = 100;
+  f.player.origin = 0;
+  f.player.liveTime = () => now;
+  f.video.currentTime = 100 - 30; // exactly on the 30s delay line
+  f.head(100);
+  f.player.tick();
+  assert.equal(f.video.paused, false);
+  assert.equal(f.player.adjusting, false);
+  // Sub-threshold jitter (e.g. a brief encoder hiccup) does not interrupt.
+  f.video.currentTime += SHORTFALL_SECONDS - 0.1;
+  f.player.tick();
+  assert.equal(f.video.paused, false);
+  // A larger stall (e.g. a quality switch) leaves the delay short: hold output.
+  f.video.currentTime += 1.3;
+  f.player.tick();
+  assert.equal(f.video.paused, true);
+  assert.equal(f.player.adjusting, true);
+  assert.ok(Math.abs(f.status().pauseRemaining - (SHORTFALL_SECONDS + 1.2)) < 1e-9);
+  // The hold counts down on the live clock and resumes exactly on the line.
+  now += 1.2;
+  f.player.tick();
+  assert.equal(f.video.paused, true);
+  assert.ok(Math.abs(f.status().pauseRemaining - 1.0) < 1e-9);
+  now += 1.0;
+  f.player.tick();
+  assert.equal(f.player.adjusting, false);
+  assert.equal(f.video.paused, false);
+  assert.equal(f.video.currentTime, 100 - 30 + SHORTFALL_SECONDS + 1.2);
+  f.player.close();
+});
+
+test('a playhead that fell behind live seeks forward to the delay line', () => {
+  const f = fixture();
+  let now = 100;
+  f.player.origin = 0;
+  f.player.liveTime = () => now;
+  f.video.currentTime = 100 - 30;
+  f.head(200);
+  // Suspension while away left the position well behind the target delay.
+  now += EXCESS_SECONDS + 1;
+  f.player.tick();
+  assert.equal(f.video.currentTime, now - 30);
+  assert.equal(f.player.adjusting, false);
   f.player.close();
 });
 

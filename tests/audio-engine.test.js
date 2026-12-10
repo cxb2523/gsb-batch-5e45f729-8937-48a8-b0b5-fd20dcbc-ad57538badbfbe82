@@ -184,6 +184,37 @@ test("timeout helper disposes a late resolved value", async () => {
   assert.equal(disposed, true);
 });
 
+test("adopt falls back to a fresh output when the pre-warmed context cannot start", async () => {
+  const f = fixture();
+  const broken = new Context(f.log);
+  broken.resume = async () => { throw new Error("output device gone"); };
+  const shadowStream = { getTracks: () => [f.track], getAudioTracks: () => [f.track] };
+  const graph = new DelayGraph(broken, broken.createMediaStreamSource(shadowStream), 25, broken.destination, { muted: true });
+  const videoTrack = new Track(f.log);
+  videoTrack.enabled = false;
+  const captureStream = { getTracks: () => [f.track, videoTrack], getAudioTracks: () => [f.track] };
+  const adopted = await f.engine.adopt({
+    stream: captureStream,
+    context: broken,
+    graph,
+    tabId: 5,
+    tabTitle: "Test",
+    sessionId: "session1",
+    delay: 25,
+  });
+  assert.equal(adopted.active, true);
+  assert.equal(adopted.phase, "running");
+  assert.equal(adopted.delay, 25);
+  assert.equal(f.engine.session.context, f.context); // fresh context took over
+  assert.notEqual(f.engine.session.graph, graph);
+  assert.equal(broken.state, "closed"); // broken pre-warm released
+  assert.equal(f.track.readyState, "live"); // capture kept
+  await f.engine.stop();
+  assert.equal(f.track.stops, 1);
+  assert.equal(videoTrack.stops, 1);
+  assert.equal(f.context.state, "closed");
+});
+
 test("muted shadow DelayGraph tracks delay silently and AudioEngine.adopt unmutes without recapturing", async () => {
   const f = fixture();
   await f.context.resume();

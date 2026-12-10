@@ -90,6 +90,87 @@ test('crop geometry updates only its session; losing the player releases capture
   assert.equal(stopped, 1); assert.equal(closed, 1);
 });
 
+test('align pre-warm wires the shadow graph before its context starts and release closes it', async () => {
+  const oldChannel = globalThis.BroadcastChannel;
+  const log = [];
+  let channel, engine;
+  globalThis.BroadcastChannel = class {
+    constructor() { channel = this; }
+    postMessage(message) {
+      if (message.type === 'CONFIG') queueMicrotask(() => {
+        channel.onmessage({ data: { type: 'READY' } });
+        void engine.stop();
+      });
+      if (message.type === 'STOP') queueMicrotask(() => channel.onmessage({ data: { type: 'RELEASED' } }));
+    }
+    close() {}
+  };
+  class Param {
+    setValueAtTime() {} linearRampToValueAtTime() {} cancelScheduledValues() {} cancelAndHoldAtTime() {}
+  }
+  class Node {
+    constructor(name) { this.name = name; }
+    connect() {}
+    disconnect() { log.push(`disconnect:${this.name}`); }
+  }
+  // A context that never reaches "running" during this session.
+  class ShadowContext {
+    constructor() { this.state = 'suspended'; this.currentTime = 0; this.destination = new Node('out'); }
+    async resume() { log.push('shadow:resume'); }
+    async close() { this.state = 'closed'; log.push('shadow:close'); }
+    createMediaStreamSource() { return new Node('source'); }
+    createDelay() { const node = new Node('delay'); node.delayTime = new Param(); log.push('shadow:delay'); return node; }
+    createGain() { const node = new Node('gain'); node.gain = new Param(); return node; }
+  }
+  try {
+    const audioTrack = { readyState: 'live', getSettings: () => ({ sampleRate: 48000, channelCount: 2 }),
+      addEventListener() {}, removeEventListener() {}, stop() { log.push('audio:stop'); } };
+    const videoTrack = { readyState: 'live', getSettings: () => ({ width: 1280, height: 720, frameRate: 30 }),
+      applyConstraints: async () => {}, addEventListener() {}, removeEventListener() {}, stop() { log.push('video:stop'); } };
+    const stream = { getTracks: () => [audioTrack, videoTrack], getAudioTracks: () => [audioTrack], getVideoTracks: () => [videoTrack] };
+    engine = new AVEngine({
+      mediaDevices: { getUserMedia: async () => stream },
+      openViewer: async () => 9,
+      createContext: () => new ShadowContext(),
+    });
+    await engine.start({ streamId: 's', tabId: 8, tabTitle: 't', sessionId: 'one', delay: 30,
+      quality: '720p30', region: 'tab', alignAudio: true });
+    await engine.cleanupPromise; // stop() runs concurrently; drain its release
+    // The pre-warm graph is wired even though the context never started.
+    assert.ok(log.includes('shadow:delay'));
+    // Stopping the session releases the late-starting context and all tracks.
+    assert.ok(log.includes('disconnect:gain'));
+    assert.ok(log.includes('shadow:close'));
+    assert.ok(log.includes('audio:stop'));
+    assert.ok(log.includes('video:stop'));
+    assert.equal(engine.session, null);
+  } finally { globalThis.BroadcastChannel = oldChannel; }
+});
+
+test('handoffToAudio adopts a wired shadow graph whose context has not started yet', async () => {
+  const audioTrack = { readyState: 'live', enabled: true, stop() { assert.fail('Handoff ended audio'); } };
+  const videoTrack = { readyState: 'live', enabled: true, stop() { assert.fail('Stopping video ends Chrome tab capture'); } };
+  const shadowContext = { state: 'suspended', async close() { assert.fail('Wired shadow context must be adopted, not closed'); } };
+  const shadowGraph = { muted: true, disconnect() { assert.fail('Wired shadow graph must be adopted, not disconnected'); } };
+  const engine = new AVEngine({ mediaDevices: {} });
+  const session = {
+    listeners: [],
+    stream: { getTracks: () => [audioTrack, videoTrack], getAudioTracks: () => [audioTrack], getVideoTracks: () => [videoTrack] },
+    encoder: { async close() {} },
+    channel: { postMessage() {}, close() {} },
+    shadowContext,
+    shadowGraph,
+  };
+  engine.session = session;
+  engine.state = { ...idleState(30), active: true, mode: 'av', alignAudio: true, tabId: 8, tabTitle: 'Live', sessionId: 's1' };
+  const handoff = await engine.handoffToAudio();
+  assert.equal(handoff.context, shadowContext);
+  assert.equal(handoff.graph, shadowGraph);
+  assert.equal(handoff.stream, session.stream);
+  assert.equal(videoTrack.enabled, false);
+  assert.equal(audioTrack.enabled, true);
+});
+
 test('handoffToAudio preserves the original capture while disabling video and closing the encoder', async () => {
   const events = [];
   const audioTrack = { readyState: 'live', enabled: true, stop() { assert.fail('Handoff ended audio'); } };
