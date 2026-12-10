@@ -90,6 +90,7 @@ export function ima(options: ImaOptions) {
 
   return (): AdEngine => {
     if (typeof document !== "undefined") loadSdk(sdkUrl);
+    let alive = true;
     let manager: ImaManager | null = null;
     let host: AdHost | null = null;
     let display: InstanceType<Ima["AdDisplayContainer"]> | null = null;
@@ -102,9 +103,9 @@ export function ima(options: ImaOptions) {
         return manager ? Math.max(duration - manager.getRemainingTime(), 0) : 0;
       },
       prepare(next) {
-        host = next;
         const sdk = imaOf();
         if (!sdk) throw new Error("The IMA SDK didn't load.");
+        host = next;
         display = new sdk.AdDisplayContainer(next.container, next.video);
         display.initialize();
       },
@@ -128,14 +129,18 @@ export function ima(options: ImaOptions) {
               manager = loaded;
               const { AdEvent, AdErrorEvent, ViewMode } = sdk;
               loaded.addEventListener(AdEvent.Type.CONTENT_PAUSE_REQUESTED, () => {
+                // A timeout or source swap may have already released this engine.
+                if (!alive) return;
                 active.breakStart();
                 resolve();
               });
               loaded.addEventListener(AdEvent.Type.CONTENT_RESUME_REQUESTED, () => {
+                if (!alive) return;
                 active.breakEnd();
               });
               loaded.addEventListener(AdEvent.Type.ALL_ADS_COMPLETED, () => resolve());
               loaded.addEventListener(AdEvent.Type.STARTED, (started) => {
+                if (!alive) return;
                 const ad = started.getAd();
                 if (!ad) return;
                 duration = ad.getDuration();
@@ -149,6 +154,10 @@ export function ima(options: ImaOptions) {
                 });
               });
               loaded.addEventListener(AdErrorEvent.Type.AD_ERROR, (failed) => {
+                if (!alive) {
+                  resolve();
+                  return;
+                }
                 active.error(adError("ads-playback", failed));
                 active.breakEnd();
                 resolve();
@@ -168,21 +177,23 @@ export function ima(options: ImaOptions) {
         });
       },
       play() {
-        manager?.resume();
+        if (alive) manager?.resume();
       },
       pause() {
-        manager?.pause();
+        if (alive) manager?.pause();
       },
       skip() {
-        manager?.skip();
+        if (alive) manager?.skip();
       },
       setVolume(volume, muted) {
-        manager?.setVolume(muted ? 0 : volume);
+        if (alive) manager?.setVolume(muted ? 0 : volume);
       },
       contentEnded() {
-        loader?.contentComplete();
+        if (alive) loader?.contentComplete();
       },
       destroy() {
+        if (!alive) return;
+        alive = false;
         manager?.destroy();
         loader?.destroy();
         display?.destroy();

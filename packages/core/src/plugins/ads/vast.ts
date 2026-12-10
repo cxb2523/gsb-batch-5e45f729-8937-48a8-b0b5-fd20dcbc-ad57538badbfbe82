@@ -129,9 +129,11 @@ export function vast(options: VastOptions) {
 
   return (): AdEngine => {
     const controller = new AbortController();
+    let alive = true;
     let host: AdHost | null = null;
     let element: HTMLVideoElement | null = null;
     let finish: () => void = () => {};
+    let settleCurrent: (() => void) | null = null;
     let clicks: readonly string[] = [];
 
     const playAd = (ad: VastAd, info: AdInfo) =>
@@ -148,6 +150,8 @@ export function vast(options: VastOptions) {
         let started = false;
         clicks = ad.clicks;
         const done = () => {
+          if (!settleCurrent) return;
+          settleCurrent = null;
           scope.abort();
           finish = () => {};
           clicks = [];
@@ -155,6 +159,10 @@ export function vast(options: VastOptions) {
         };
         // A broken ad moves on, since the viewer must never be stuck behind it.
         const fail = (error: unknown) => {
+          if (!alive) {
+            done();
+            return;
+          }
           active.error(error);
           done();
         };
@@ -163,6 +171,12 @@ export function vast(options: VastOptions) {
           // Silent from this moment, not whenever the next ad or the content loads.
           video.pause();
           done();
+        };
+        settleCurrent = () => {
+          scope.abort();
+          finish = () => {};
+          clicks = [];
+          resolve();
         };
         video.addEventListener(
           "playing",
@@ -226,15 +240,19 @@ export function vast(options: VastOptions) {
       },
       async request() {
         const list = await loadAds(tag, maxRedirects, controller.signal);
-        if (controller.signal.aborted || list.length === 0 || !host || !element) return;
+        // A source change or timeout destroys the engine while the tag was in flight;
+        // its answer must never start a break over the new content.
+        if (!alive || controller.signal.aborted || list.length === 0 || !host || !element) return;
         const active = host;
         const video = element;
         video.hidden = false;
         video.muted = active.video.muted;
         video.volume = active.video.volume;
         active.breakStart();
+        if (!alive) return;
         const run = async () => {
           for (const [index, ad] of list.entries()) {
+            if (!alive) return;
             await playAd(ad, {
               duration: ad.duration,
               skipAfter: ad.skipAfter,
@@ -242,8 +260,9 @@ export function vast(options: VastOptions) {
               position: index + 1,
               total: list.length,
             });
-            if (controller.signal.aborted) return;
+            if (!alive || controller.signal.aborted) return;
           }
+          if (!alive) return;
           video.hidden = true;
           video.pause();
           video.removeAttribute("src");
@@ -254,25 +273,32 @@ export function vast(options: VastOptions) {
         void run();
       },
       play() {
+        if (!alive) return;
         return element?.play();
       },
       pause() {
+        if (!alive) return;
         element?.pause();
       },
       skip() {
-        finish();
+        if (alive) finish();
       },
       clicked() {
         ping(clicks);
       },
       setVolume(volume, muted) {
-        if (!element) return;
+        if (!alive || !element) return;
         element.volume = volume;
         element.muted = muted;
       },
       destroy() {
+        if (!alive) return;
+        alive = false;
         controller.abort();
         finish = () => {};
+        // Release an ad still playing without treating teardown as a viewer skip.
+        settleCurrent?.();
+        settleCurrent = null;
         element?.pause();
         element?.remove();
         host?.container.remove();

@@ -873,7 +873,8 @@ describe("vast", () => {
     expect(pings).toContain("https://track.test/complete");
     expect(media().provider).toBe("native");
     expect(player.video()?.paused).toBe(false);
-    expect(ad()?.hidden).toBe(true);
+    // The ad media and its container are released with the break, not left behind.
+    expect(ad()).toBeNull();
   });
 
   it("follows wrappers, adding their tracking", async () => {
@@ -966,7 +967,9 @@ describe("vast", () => {
       await player.commands.play();
     });
     await settle();
-    expect(root.querySelector('[data-part="ad-media"]')).toBeTruthy();
+    // The refused ad is torn down completely when the break fails open.
+    expect(root.querySelector('[data-part="ad-media"]')).toBeNull();
+    expect(root.querySelector('[data-part="ad-container"]')).toBeNull();
     expect(onError).toHaveBeenCalledOnce();
     expect(media().provider).toBe("native");
   });

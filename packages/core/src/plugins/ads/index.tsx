@@ -79,6 +79,13 @@ class AdProvider implements Provider {
   }
 }
 
+/** Everything one play gate invocation owns, so a source change can invalidate it all. */
+interface AdSession {
+  readonly engine: AdEngine;
+  /** Ends the whole session: provider, lock, engine, container and timer. Idempotent. */
+  dispose(): void;
+}
+
 /**
  * Ad breaks through a pluggable engine. Failing open is the rule: if an ad is blocked,
  * slow, or broken, the content plays and `onError` hears about it.
@@ -89,9 +96,8 @@ export const ads = definePlugin("ads", (options: AdsOptions) => {
   let requested = false;
   // Reloading a video mustn't show its pre-roll again.
   let requestedFor: string | null = null;
-  let inBreak = false;
-  let endBreak: () => void = () => {};
-  let adProvider: AdProvider | null = null;
+  let session: AdSession | null = null;
+  let generation = 0;
 
   const report = (
     context: { error(error: MediaErrorInfo): void },
@@ -127,27 +133,38 @@ export const ads = definePlugin("ads", (options: AdsOptions) => {
       requested = false;
       if (source.src === requestedFor) return;
       requestedFor = null;
+      // Any request still in flight belongs to a previous source and is dead from here.
+      generation += 1;
+      // A previous engine's overlay state must never open the new video on an ad screen.
+      context.set({ active: false, ad: null, ownsUi: false });
+      let current: AdEngine | null;
       try {
-        engine = options.engine(source);
+        current = options.engine(source);
       } catch (error) {
         report(context, "ads-setup", error);
-        engine = null;
+        current = null;
       }
-      const current = engine;
-      scope.add(() => {
-        endBreak();
-        current?.destroy();
-        if (engine === current) engine = null;
-      });
+      engine = current;
       if (!current) return;
-      context.set({ ownsUi: current.ownsUi ?? false });
+      const created = current;
+      context.set({ ownsUi: created.ownsUi ?? false });
       context.watch(
         scope,
         (media) => media.ended,
         (ended) => {
-          if (ended) current.contentEnded?.();
+          if (ended) created.contentEnded?.();
         }
       );
+      scope.add(() => {
+        // Invalidate first, so anything engine.destroy() resolves can't touch the player.
+        generation += 1;
+        if (session?.engine === created) {
+          session.dispose();
+        } else {
+          created.destroy();
+        }
+        if (engine === created) engine = null;
+      });
     },
     gates: {
       play(request, next, context) {
@@ -167,72 +184,126 @@ export const ads = definePlugin("ads", (options: AdsOptions) => {
         container.setAttribute("data-part", "ad-container");
         root.append(container);
 
+        const sessionGeneration = generation;
+        let inBreak = false;
+        let breakEnded = false;
+        let disposed = false;
+        let containerRemoved = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let adProvider: AdProvider | null = null;
+        let releaseProvider: (() => void) | null = null;
+        let unlock: (() => void) | null = null;
+
+        const stale = () => disposed || generation !== sessionGeneration;
+
+        const removeContainer = () => {
+          if (containerRemoved) return;
+          containerRemoved = true;
+          container.remove();
+        };
+
+        const finishBreak = () => {
+          if (!inBreak) return;
+          inBreak = false;
+          releaseProvider?.();
+          releaseProvider = null;
+          unlock?.();
+          unlock = null;
+          adProvider = null;
+          context.set({ active: false, ad: null });
+        };
+
+        const active: AdSession = {
+          engine: current,
+          dispose() {
+            if (disposed) return;
+            disposed = true;
+            clearTimeout(timer);
+            finishBreak();
+            current.destroy();
+            if (engine === current) engine = null;
+            removeContainer();
+            if (session === active) session = null;
+          },
+        };
+        session = active;
+
         const host: AdHost = {
           video,
           container,
           breakStart() {
-            if (inBreak) return;
+            if (stale() || inBreak || containerRemoved) return;
             inBreak = true;
+            // A pre-roll that actually started can no time out later.
+            clearTimeout(timer);
             context.commands.pause();
-            const unlock = context.lock("ads", ["seek", "rate"]);
             const provider = new AdProvider(current);
             adProvider = provider;
-            const release = context.pushProvider(provider);
+            unlock = context.lock("ads", ["seek", "rate"]);
+            releaseProvider = context.pushProvider(provider);
             context.set({ active: true });
-            endBreak = () => {
-              if (!inBreak) return;
-              inBreak = false;
-              endBreak = () => {};
-              adProvider = null;
-              release();
-              unlock();
-              context.set({ active: false, ad: null });
-            };
           },
           adStart(ad) {
+            if (stale() || !inBreak) return;
             adProvider?.show(ad.duration);
             context.set({ ad });
           },
           error(error) {
+            if (stale()) return;
             report(context, "ads-playback", error);
           },
           breakEnd() {
-            if (!inBreak) return;
-            endBreak();
-            void context.commands.play();
+            if (stale() || !inBreak) return;
+            // Read the viewer's choices before releasing the ad provider.
+            const { paused, volume, muted } = context.media();
+            finishBreak();
+            breakEnded = true;
+            // The engine has drawn its last frame; release the ad overlay now rather
+            // than leaving it over the content until the next source swap.
+            current.destroy();
+            if (engine === current) engine = null;
+            removeContainer();
+            if (session === active) session = null;
+            // Volume and mute changes made on the ad element don't reach the content
+            // element on their own, so hand the viewer's choices back to it.
+            video.volume = volume;
+            video.muted = muted;
+            // A pause made during the break stays the content's state; otherwise the
+            // content resumes, preserving the play intent that opened the gate.
+            if (!paused) void context.commands.play();
           },
-        };
-
-        const failOpen = (error: unknown) => {
-          report(context, "ads-request", error);
-          if (inBreak) host.breakEnd();
         };
 
         try {
           current.prepare(host);
         } catch (error) {
           report(context, "ads-setup", error);
-          container.remove();
+          active.dispose();
           return next(request);
         }
 
-        let timer: ReturnType<typeof setTimeout> | undefined;
         const expiry = new Promise<"expired">((resolve) => {
           timer = setTimeout(() => resolve("expired"), timeout);
         });
         return Promise.race([current.request(), expiry])
-          .catch(failOpen)
+          .catch((error) => {
+            if (stale()) return;
+            clearTimeout(timer);
+            report(context, "ads-request", error);
+            // A failure once a break is running still has to close that break cleanly.
+            if (inBreak) host.breakEnd();
+          })
           .then((outcome) => {
+            if (stale()) return;
             clearTimeout(timer);
             // The content starts now, so a pre-roll arriving late mustn't interrupt it.
-            if (outcome === "expired" && !inBreak) {
+            if (outcome === "expired" && !inBreak && !breakEnded) {
               report(context, "ads-timeout", new Error("Timed out waiting for a pre-roll."));
-              current.destroy();
-              engine = null;
-              container.remove();
+              active.dispose();
             }
-            // The break's end starts the content, unless there wasn't a break.
-            return inBreak ? undefined : next(request);
+            // A break that ran resumes the content itself through breakEnd.
+            if (inBreak || breakEnded) return;
+            return next(request);
           });
       },
     },
