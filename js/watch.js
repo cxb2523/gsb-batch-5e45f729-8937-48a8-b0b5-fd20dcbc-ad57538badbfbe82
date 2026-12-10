@@ -5,7 +5,7 @@ import { esc, icon, titleOf, tint, wideStill, overlay, toast, cleanDesc, poster 
 import { media, remember, rateBox } from './components.js';
 import { detail } from './api.js';
 import { sourceFor, episodeList, airedCount, playable } from './sources.js';
-import { saveProgress, episodeState, titleState, resumePoint, DONE_AT } from './history.js';
+import { saveProgress, episodeState, titleState, resumePoint, DONE_AT, flushHistory } from './history.js';
 import { recommend } from './recs.js';
 import { leaveWatch, watchHref, takeWatchOrigin } from './nav.js';
 import { prefetchStream, startEstimate, rememberBandwidth, warmedBitrate, fastStartIndex, codecReady, playbackUrl, ensureBandwidth } from './prefetch.js';
@@ -69,6 +69,28 @@ const clock = (s) => {
   return h ? `${h}:${String(m).padStart(2, '0')}:${x}` : `${m}:${x}`;
 };
 const lang2 = (l) => String(l || '').slice(0, 2).toLowerCase();
+// Some manifests omit the RFC 5646 LANGUAGE attribute and only encode the language in the
+// track name ("[iKaos] English [Original Mix]"), or use a 3-letter code ("jpn"). Infer a
+// stable two-letter key so a viewer's chosen language relays to the next episode even when
+// track metadata is incomplete.
+const LANG3 = { eng: 'en', jpn: 'ja', fra: 'fr', fre: 'fr', deu: 'de', ger: 'de', spa: 'es', kor: 'ko', zho: 'zh', chi: 'zh', por: 'pt', ita: 'it', rus: 'ru', ara: 'ar', nld: 'nl', dut: 'nl', pol: 'pl', tur: 'tr', tha: 'th', vie: 'vi', ind: 'id', hin: 'hi' };
+const LANG_WORDS = [
+  ['english', 'en'], ['japanese', 'ja'], ['français', 'fr'], ['french', 'fr'], ['german', 'de'], ['deutsch', 'de'],
+  ['español', 'es'], ['spanish', 'es'], ['korean', 'ko'], ['chinese', 'zh'], ['portuguese', 'pt'], ['italian', 'it'],
+  ['russian', 'ru'], ['arabic', 'ar'], ['dutch', 'nl'], ['polish', 'pl'], ['turkish', 'tr'], ['thai', 'th'],
+  ['vietnamese', 'vi'], ['indonesian', 'id'], ['hindi', 'hi'],
+];
+const trackLang = (t = {}) => {
+  const raw = String(t.lang ?? t.language ?? '').toLowerCase();
+  if (raw) {
+    const head = raw.split(/[-_]/)[0];
+    if (LANG3[head]) return LANG3[head];
+    if (head.length >= 2) return head.slice(0, 2);
+  }
+  const text = String(t.label || t.name || '').toLowerCase();
+  for (const [word, code] of LANG_WORDS) if (text.includes(word)) return code;
+  return '';
+};
 const isTouch = () => matchMedia('(hover: none)').matches;
 
 /* ---------- Markup ---------- */
@@ -426,7 +448,9 @@ void main(){
     const tok = ++S.token;
     persist(true);
     teardown();
-    Object.assign(S, { id, ep: ep || 1, nextDismissed: false, ended: false, src: null, next: null });
+    // Track keys (s0/h1/…) are only valid for the previous source's option list; drop them
+    // so a stale key can never be applied to the new episode's tracks before pickDefault* runs.
+    Object.assign(S, { id, ep: ep || 1, nextDismissed: false, ended: false, src: null, next: null, subsKey: null });
     el.dataset.state = 'loading';
     closePanel();
     closeSheet();
@@ -457,9 +481,10 @@ void main(){
     S.src = await sourceFor(m, ep, S.edition);
     if (tok !== S.token) return;
     if (!S.src && S.edition === 'dub') {
-      // The viewer prefers dubs, but this episode has none: keep them watching rather than bounce them.
+      // The viewer prefers dubs, but THIS episode has none: play the subtitled edition for
+      // this episode only. Keep the session's dub preference in prefs so the next episode that
+      // carries a dub still applies it (the fallback is per-episode, not a reset of the choice).
       S.edition = 'sub';
-      prefs.set('edition', 'sub');
       S.src = await sourceFor(m, ep, 'sub');
       if (tok !== S.token) return;
       if (S.src) pill('English dub isn’t available — playing subtitled.');
@@ -546,11 +571,17 @@ void main(){
     S.decodeCap = Infinity;
     clearInterval(S.countdown);
     S.countdown = null;
+    // Stop the shared element right away so a superseded session can never keep emitting
+    // sound/picture during the switch window (the decoder destroy below releases the pipeline).
+    try { v.pause(); } catch {}
     // Only trust the player's estimate if no real measurement exists (cache hits inflate it).
     try {
       if (!localStorage.getItem('yoru:bw:v1')) rememberBandwidth(S.hls?.bandwidthEstimate);
     } catch {}
-    S.hls?.destroy();
+    if (S.hls) {
+      try { S.hls.destroy(); } catch {}
+      if (v._hls === S.hls) v._hls = null;
+    }
     S.hls = null;
     v.removeAttribute('src');
     v.querySelectorAll('track').forEach((t) => t.remove());
@@ -617,6 +648,10 @@ void main(){
     v.volume = prefs.get('vol');
     v.muted = prefs.get('muted');
     v.playbackRate = 1;
+    // attach() is re-entered by the fatal-error recovery paths (HEVC → H.264, force-top rung)
+    // without a full teardown; drop any tracks a previous attempt appended so subtitle tracks
+    // and their TextTracks never accumulate across recoveries.
+    v.querySelectorAll('track').forEach((t) => t.remove());
     for (const s of src.subtitles || []) {
       const t = document.createElement('track');
       Object.assign(t, { kind: 'subtitles', src: s.src, srclang: s.lang, label: s.label || s.lang });
@@ -1020,14 +1055,14 @@ void main(){
   // or every native text track when the browser plays HLS itself (n*).
   const sidecars = () => [...v.querySelectorAll('track')].map((t) => t.track);
   function subOptions() {
-    const side = [...v.querySelectorAll('track')].map((t, i) => ({ key: 's' + i, label: t.label, lang: t.srclang, track: t.track }));
+    const side = [...v.querySelectorAll('track')].map((t, i) => ({ key: 's' + i, label: t.label, lang: trackLang({ lang: t.srclang, label: t.label }) || lang2(t.srclang), track: t.track }));
     if (S.hls) {
       const names = S.src?.tracks || {};
       const inHls = (S.hls.subtitleTracks || [])
         .map((t, i) => {
           const fix = names[t.name];
           if (fix === null) return null;
-          return { key: 'h' + i, label: fix?.[0] || t.name || t.lang, lang: fix?.[1] || t.lang };
+          return { key: 'h' + i, label: fix?.[0] || t.name || t.lang, lang: fix?.[1] || trackLang(t) };
         })
         .filter(Boolean);
       return [...side, ...inHls];
@@ -1035,7 +1070,7 @@ void main(){
     const own = new Set(sidecars());
     const native = [...v.textTracks]
       .filter((t) => (t.kind === 'subtitles' || t.kind === 'captions') && !own.has(t))
-      .map((t, i) => ({ key: 'n' + i, label: t.label || t.language, lang: t.language, track: t }));
+      .map((t, i) => ({ key: 'n' + i, label: t.label || t.language, lang: trackLang({ lang: t.language, label: t.label }), track: t }));
     return [...side, ...native];
   }
 
@@ -1062,7 +1097,17 @@ void main(){
     const want = prefs.get('subs');
     const opts = subOptions();
     if (!opts.length) return;
-    const pick = want === 'off' ? null : opts.find((o) => lang2(o.lang) === want) || opts.find((o) => lang2(o.lang) === 'en');
+    if (want === 'off') {
+      setSubs(null, false);
+      return;
+    }
+    // Relay the viewer's chosen language; if this content lacks it, fall back to English and
+    // then to the first available track — never leave the subtitle layer blank. The automatic
+    // pick is not remembered, so the explicit preference stays for the next episode.
+    const pick = opts.find((o) => o.lang && o.lang === want)
+      || opts.find((o) => lang2(o.lang) === want)
+      || opts.find((o) => o.lang === 'en')
+      || opts[0];
     setSubs(pick?.key || null, false);
   }
 
@@ -1099,7 +1144,7 @@ void main(){
     if (S.hls?.audioTracks?.length) {
       const seen = new Set();
       return S.hls.audioTracks
-        .map((t, i) => ({ i, label: t.name || t.lang, lang: t.lang, on: S.hls.audioTrack === i }))
+        .map((t, i) => ({ i, label: t.name || t.label || t.lang, lang: trackLang(t) || lang2(t.lang), on: S.hls.audioTrack === i }))
         .filter((o) => {
           const k = `${o.label}|${o.lang}`;
           if (seen.has(k)) return false;
@@ -1107,7 +1152,7 @@ void main(){
           return true;
         });
     }
-    if (v.audioTracks?.length) return [...v.audioTracks].map((t, i) => ({ i, label: t.label || t.language, lang: t.language, on: t.enabled }));
+    if (v.audioTracks?.length) return [...v.audioTracks].map((t, i) => ({ i, label: t.label || t.language, lang: trackLang({ lang: t.language, label: t.label }), on: t.enabled }));
     return [];
   }
 
@@ -1116,9 +1161,10 @@ void main(){
     else if (v.audioTracks) [...v.audioTracks].forEach((t, k) => (t.enabled = k === i));
     const o = audioOptions().find((x) => x.i === i);
     if (remember && o) {
-      const lang = lang2(o.lang);
+      const lang = trackLang(o) || lang2(o.lang);
       prefs.set('audio', lang);
       if (S.src?.provider === 'anizone') {
+        // AniZone packs Japanese and English renditions in one manifest: the chosen language is the edition.
         const edition = lang === 'en' ? 'dub' : 'sub';
         S.edition = edition;
         prefs.set('edition', edition);
@@ -1155,10 +1201,15 @@ void main(){
 
   function pickDefaultAudio() {
     const opts = audioOptions();
+    if (!opts.length) return;
     // Zoko exposes one audio rendition per stream, so its edition decides the language. AniZone carries every
-    // language in the same manifest; the viewer's audio choice is the edition.
+    // language in the same manifest; the viewer's audio choice is the edition. Match the remembered language
+    // (including name-inferred codes), then keep the track the engine already selected, then the first option.
     const want = S.edition === 'dub' ? 'en' : prefs.get('audio');
-    const o = opts.find((x) => lang2(x.lang) === want);
+    const o = opts.find((x) => x.lang && x.lang === want)
+      || opts.find((x) => lang2(x.lang) === want)
+      || opts.find((x) => x.on)
+      || opts[0];
     if (o && !o.on) setAudio(o.i, false);
   }
 
@@ -1493,6 +1544,9 @@ void main(){
     const credits = S.src?.credits;
     // Reaching the credits counts as finishing the episode.
     saveProgress(S.m, S.ep, v.currentTime, v.duration, { credits: credits && credits < v.duration ? credits : v.duration * DONE_AT, thumb: S.eps.find((e) => e.n === S.ep)?.thumb });
+    // Force saves happen at episode end / switch / teardown: make the localStorage write immediate
+    // instead of waiting on history's 400 ms debounce, so record readers see the final归属 at once.
+    if (force) flushHistory();
   }
 
   /* ---------- Idle / nap ---------- */

@@ -26,6 +26,10 @@ function persist(now = false) {
 }
 addEventListener('pagehide', () => persist(true));
 
+/** Immediately write the in-memory history to localStorage (used after a force-save such as
+ *  episode end / switch / teardown, so a probe or the next page read sees the final record). */
+export const flushHistory = () => persist(true);
+
 const emit = (id) => dispatchEvent(new CustomEvent('yoru:history', { detail: { id } }));
 const snap = (m) => Object.fromEntries(FIELDS.filter((k) => k in m).map((k) => [k, m[k]]));
 
