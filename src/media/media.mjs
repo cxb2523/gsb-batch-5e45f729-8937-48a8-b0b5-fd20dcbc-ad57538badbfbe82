@@ -127,8 +127,13 @@ export async function sendMedia(token, req, res, origin, params) {
   res.once('close', abort);
   try {
     if (grant.compatible) {
-      const start = Number(params?.get('start') ?? 0);
-      if (!Number.isFinite(start) || start < 0 || start >= grant.compatible.duration) return res.writeHead(400).end();
+      const requestedStart = Number(params?.get('start') ?? 0);
+      const duration = Number(grant.compatible.duration);
+      // Seeks near/beyond the end (slider rounding, probes, stale progress) are
+      // clamped into the playable window instead of failing the whole request.
+      let start = Number.isFinite(requestedStart) && requestedStart > 0 ? requestedStart : 0;
+      if (Number.isFinite(duration) && duration > 0) start = Math.min(start, Math.max(0, duration - 0.05));
+      start = Math.max(0, start);
       if (req.method === 'HEAD')
         return res
           .writeHead(200, {

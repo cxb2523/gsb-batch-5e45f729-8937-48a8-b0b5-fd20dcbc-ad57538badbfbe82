@@ -1441,7 +1441,9 @@ export function WatchPage() {
   function handleSeekCommit(val: number) {
     const video = videoRef.current;
     if (previewingSeekRef.current && video && canSeek && video.readyState >= video.HAVE_METADATA) {
-      video.currentTime = val;
+      const upper = rangeMax > rangeMin ? rangeMax : Number.isFinite(video.duration) ? video.duration : val;
+      const clamped = Number.isFinite(val) ? Math.min(upper, Math.max(rangeMin, val)) : video.currentTime;
+      video.currentTime = clamped;
     }
     previewingSeekRef.current = false;
     showControls();

@@ -26,11 +26,41 @@ export function visibleSubtitleTrack(track: TextTrack, hls: unknown): boolean {
 }
 
 function cueTime(value: string): number {
-  return value.split(':').reduce((seconds, part) => seconds * 60 + Number(part), 0);
+  // FFmpeg's WebVTT muxer emits MM:SS.mmm for sub-hour content, while other
+  // sources use the full HH:MM:SS.mmm form; SRT may use a comma fraction.
+  const parts = value.trim().replace(',', '.').split(':');
+  if (parts.length < 2 || parts.length > 3) return Number.NaN;
+  const numbers = parts.map(part => Number(part));
+  if (!numbers.every(Number.isFinite)) return Number.NaN;
+  return numbers.reduce((total, part) => total * 60 + part, 0);
+}
+
+/** Parse one SRT/WebVTT block into a cue; returns null when the block has no timing line. */
+export function parseSubtitleBlock(block: string): { from: number; to: number; text: string } | null {
+  const lines = block.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const timing = lines.findIndex(line => line.includes(' --> '));
+  if (timing < 0) return null;
+  const [start, finish] = lines[timing].split(' --> ');
+  const from = cueTime(start ?? '');
+  const to = cueTime((finish ?? '').split(/\s+/)[0] ?? '');
+  if (!(from >= 0 && to > from && Number.isFinite(to))) return null;
+  const text = lines
+    .slice(timing + 1)
+    .join('\n')
+    .trim();
+  if (!text) return null;
+  return { from, to, text };
 }
 
 export type SubtitleWriter = (bytes?: Uint8Array) => void;
 
+/**
+ * Build the per-language subtitle channel. The TextTrack is created once per
+ * playback session and reused across every seek restart; the dedupe set lives on
+ * the track closure so cues re-emitted by a new seek stream (same absolute
+ * timeline) are never added twice, while the currently displayed cue is never
+ * cleared during a re-fetch.
+ */
 export function embeddedSubtitles(
   video: HTMLVideoElement,
   subtitles: SubtitleTrackSpec[],
@@ -46,25 +76,33 @@ export function embeddedSubtitles(
     return () => {
       const decoder = new TextDecoder();
       let pending = '';
-      return (bytes?: Uint8Array) => {
-        pending += decoder.decode(bytes, { stream: Boolean(bytes) });
-        let end: number;
-        while ((end = pending.indexOf('\n\n')) !== -1 || (!bytes && pending)) {
-          const block = end === -1 ? pending : pending.slice(0, end);
-          pending = end === -1 ? '' : pending.slice(end + 2);
-          const lines = block.trim().split('\n');
-          const timing = lines.findIndex(line => line.includes(' --> '));
-          if (timing < 0) continue;
-          const [start, finish] = lines[timing].split(' --> ');
-          const from = cueTime(start);
-          const to = cueTime(finish.split(' ')[0]);
-          if (!(from >= 0 && to > from && Number.isFinite(to))) continue;
-          const text = lines.slice(timing + 1).join('\n');
-          const key = `${from}/${to}/${text}`;
-          if (seen.has(key)) continue;
-          track.addCue(new VTTCue(from, to, text));
-          seen.add(key);
+      const addCue = (cue: { from: number; to: number; text: string }) => {
+        const key = `${cue.from.toFixed(3)}/${cue.to.toFixed(3)}/${cue.text}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        track.addCue(new VTTCue(cue.from, cue.to, cue.text));
+      };
+      const ingest = (chunk: string, flush: boolean) => {
+        pending += chunk.replace(/\r\n?/g, '\n');
+        let separator: number;
+        while ((separator = pending.indexOf('\n\n')) !== -1) {
+          const block = pending.slice(0, separator);
+          pending = pending.slice(separator + 2);
+          const cue = parseSubtitleBlock(block);
+          if (cue) addCue(cue);
         }
+        if (flush && pending.trim()) {
+          const cue = parseSubtitleBlock(pending);
+          pending = '';
+          if (cue) addCue(cue);
+        }
+      };
+      return (bytes?: Uint8Array) => {
+        if (bytes === undefined) {
+          ingest(decoder.decode(), true);
+          return;
+        }
+        ingest(decoder.decode(bytes, { stream: true }), false);
       };
     };
   });

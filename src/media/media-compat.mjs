@@ -13,6 +13,41 @@ const ffmpeg =
     }
   })();
 
+// Every transcode subprocess spawned by this module is tracked by its child handle so
+// request cancellation / page leave can be verified and so teardown never depends on
+// the pipeline signal alone.
+const activeChildren = new Set();
+
+export function activeTranscodeCount() {
+  return activeChildren.size;
+}
+
+function killChild(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  try {
+    child.kill();
+  } catch {
+    // The process may already be gone; the close handler removes the registry entry.
+  }
+  // On Windows child.kill() terminates the direct ffmpeg.exe handle immediately; the
+  // SIGKILL backstop only covers platforms where SIGTERM is handled gracefully.
+  const backstop = setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill('SIGKILL');
+      } catch {}
+    }
+  }, 1500);
+  backstop.unref?.();
+  child.once('close', () => clearTimeout(backstop));
+}
+
+function trackChild(child) {
+  activeChildren.add(child);
+  child.once('close', () => activeChildren.delete(child));
+  return child;
+}
+
 function openMedia(url, signal, input = [], output = [], subtitleCount = 0) {
   return spawn(
     ffmpeg,
@@ -201,6 +236,9 @@ export async function sendFlvRemux(sourceStream, signal, res) {
 
 async function sendEncodedMedia(child, subtitles, contentType, signal, res, startedAt) {
   child.stderr.resume();
+  trackChild(child);
+  const abortKill = () => killChild(child);
+  if (signal && !signal.aborted) signal.addEventListener('abort', abortKill, { once: true });
   const closed = new Promise((resolve, reject) => {
     child.once('error', reject);
     child.once('close', resolve);
@@ -211,7 +249,34 @@ async function sendEncodedMedia(child, subtitles, contentType, signal, res, star
     const chunks = subtitles.length
       ? multiplex([child.stdout, ...child.stdio.slice(3)])
       : child.stdout[Symbol.asyncIterator]();
-    const first = await chunks.next();
+    // Do not block the response indefinitely while a superseded request is torn down.
+    const first = await new Promise((resolve, reject) => {
+      if (signal.aborted) {
+        reject(signal.reason ?? new Error('媒体流已取消。'));
+        return;
+      }
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        reject(signal.reason ?? new Error('媒体流已取消。'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      chunks.next().then(
+        value => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          resolve(value);
+        },
+        error => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          reject(error);
+        },
+      );
+    });
     if (first.done) {
       await closed;
       throw new Error('原画转换没有产生数据。');
@@ -229,7 +294,8 @@ async function sendEncodedMedia(child, subtitles, contentType, signal, res, star
       { signal },
     );
   } finally {
-    if (child.exitCode === null && child.signalCode === null) child.kill();
+    signal?.removeEventListener('abort', abortKill);
+    killChild(child);
   }
 }
 
@@ -245,7 +311,9 @@ async function* multiplex(streams) {
   const next = index =>
     iterators[index].next().then(
       result => enqueue({ index, ...result }),
-      error => enqueue({ error }),
+      // The video channel (index 0) is fatal; a subtitle pipe failing must not
+      // tear down the whole playback — that channel simply ends early.
+      error => enqueue(index === 0 ? { error } : { index, done: true }),
     );
   iterators.forEach((_, index) => next(index));
   while (open) {
