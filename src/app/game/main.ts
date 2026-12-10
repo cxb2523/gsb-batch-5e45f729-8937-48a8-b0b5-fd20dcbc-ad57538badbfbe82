@@ -274,7 +274,7 @@ async function main(): Promise<void> {
     kb.release(s); intro?.key(s | 0x80);
     e.preventDefault();
   });
-  window.addEventListener('blur', () => kb.clear());
+  window.addEventListener('blur', () => { kb.clear(); sound?.pause(); });
 
   const frontPalette = paletteToRgba(decodePalette(await files.read('INTRO.PAL')));
   let palette = frontPalette;
@@ -415,6 +415,8 @@ async function main(): Promise<void> {
   function stepRaceFrame(now: number): 'running' | 'over' | 'error' {
     acc += Math.min(0.1, (now - last) / 1000); last = now;
     if (race!.paused) {                                  // the tick counters keep running while paused
+      sound?.drainCalls(race!.sounds);                   // the pause flow's ah=6 stop calls land now
+      race!.sounds.length = 0;
       while (acc >= TICK) {
         acc -= TICK;
         ticks++;
@@ -434,7 +436,11 @@ async function main(): Promise<void> {
           const blink = Math.floor(ticks);
           ds.w8(0x26D0, blink & 0x1F); ds.w8(0x26CF, (blink >> 5) & 1);
           race!.stepPhysics(ds.r8(0x107D), ds.r8(0x107C));
-          if (race!.paused) { pausedFrame(); return 'running'; }   // fn 35f0: the page drives the pause
+          if (race!.paused) {                          // fn 35f0: the page drives the pause
+            sound?.drainCalls(race!.sounds);            // fn35f0 queued ah=6: silence and retire now
+            race!.sounds.length = 0;
+            pausedFrame(); return 'running';
+          }
           if (race!.over) {
             race = undefined; renderer = undefined;
             sound?.stopAll();                          // fn 3104: silence at the end of a race
@@ -445,13 +451,7 @@ async function main(): Promise<void> {
           }
           if (race!.rendersThisStep) frame = renderer!.render(() => race!.renderSideEffects());
           race!.stepPost(); steps++;
-          if (sound) {                                 // the ah=5, ah=8 and ah=0a calls the race made
-            for (const { fn, arg } of race!.sounds) {
-              if (fn === 8) { sound.play(arg, true); continue; }
-              if (fn === 0x0A && sound.isPlaying(arg)) continue;
-              sound.play(arg);
-            }
-          }
+          sound?.drainCalls(race!.sounds);              // the ah=5/6/7/8/0a calls the race made
           race!.sounds.length = 0;
         }
       }
@@ -477,6 +477,10 @@ async function main(): Promise<void> {
 
   const tick = (now: number): void => {
     if (stopped) return;
+    // One hold switch for every source: the race's Paused! state and a hidden/background tab. While held
+    // SoundOutput renders no chunks and ticks the driver not at all, so pausing cannot consume or pile up
+    // the queue; the next frame clears it as soon as the race resumes or the tab is visible again.
+    sound?.setPaused(Boolean(race?.paused) || document.hidden);
     ds.w16(0x2625, BrowserDevices.joystickCount());    // fn 3a12, kept up to date as pads come and go
     sound?.pump();
     if (intro) {                                       // SM.EXE, one frame per vertical retrace
@@ -563,6 +567,14 @@ async function main(): Promise<void> {
   const loop = (now: number): void => {
     try { tick(now); } catch (e) { fail(e); }
   };
+
+  // rAF stops in a hidden tab, so the per-frame pause sync above cannot run there: apply the hold on the
+  // visibility edge itself and release on return. Focus returning from a window blur is covered the same way.
+  const syncAudioHold = (): void => {
+    sound?.setPaused(Boolean(race?.paused) || document.hidden);
+  };
+  document.addEventListener('visibilitychange', syncAudioHold);
+  window.addEventListener('focus', syncAudioHold);
 
   present(fe.vram);
   requestAnimationFrame(loop);

@@ -179,10 +179,18 @@ export class SoundDriver {
     return true;
   }
 
-  /** fn 0492 (ah=4): ask for a song. The next tick stops whatever is playing and starts this one. */
+  /** fn 0492 (ah=4): ask for a song. The next tick stops whatever is playing and starts this one. The
+   *  game's FrontEnd only calls this after ah=9 says the song differs, so a same-song request is a no-op. */
   setSong(song: number): void {
     if (this.byte(CURRENT_SONG) !== song) this.data[REQUESTED_SONG] = song & 0xFF;
   }
+
+  /**
+   * The output layer's explicit boundary request: arm the song unconditionally. SoundOutput has just
+   * retired the already scheduled PCM and hushed the chip, so even a re-request of the song currently
+   * marked playing must restart it from its first track rather than leave the hushed driver silent.
+   */
+  requestSong(song: number): void { this.data[REQUESTED_SONG] = song & 0xFF; }
 
   /** fn 08f1 (ah=9): zero when that song is the one playing. */
   songPlaying(song: number): boolean { return this.byte(CURRENT_SONG) === song; }
@@ -198,6 +206,23 @@ export class SoundDriver {
 
   /** fn 021a: one tick of the sequencer, called at 70.086 Hz by the game's int 8 handler. */
   tick(): void {
+    this.processControls();
+    this.musicAccum += this.musicRate;
+    this.effectAccum += this.effectRate;
+    const musicTicks = this.musicAccum >>> 16, effectTicks = this.effectAccum >>> 16;
+    this.musicAccum &= 0xFFFF; this.effectAccum &= 0xFFFF;
+    for (const s of this.slots) this.advance(s, s.state === 2 ? effectTicks : musicTicks);
+  }
+
+  /**
+   * Apply the deferred control half of a tick right now: the ah=6/7 stop flags, the ah=4 song start and
+   * the two request queues. A normal tick runs this before advancing the sequencers. The Web Audio output
+   * calls it at a queue boundary (pause/switch/stop) so the driver and chip state match the buffers it is
+   * about to render instead of waiting for the next audio-sample-driven tick.
+   */
+  applyPending(): void { this.processControls(); }
+
+  private processControls(): void {
     if (this.stopEverything) {
       this.effects.fill(0);
       this.silence();
@@ -215,11 +240,19 @@ export class SoundDriver {
     this.startSong();
     this.runQueue(this.music);
     this.runQueue(this.effects);
-    this.musicAccum += this.musicRate;
-    this.effectAccum += this.effectRate;
-    const musicTicks = this.musicAccum >>> 16, effectTicks = this.effectAccum >>> 16;
-    this.musicAccum &= 0xFFFF; this.effectAccum &= 0xFFFF;
-    for (const s of this.slots) this.advance(s, s.state === 2 ? effectTicks : musicTicks);
+  }
+
+  /**
+   * Output-layer hard boundary for a song switch whose already scheduled PCM is being discarded: run the
+   * chip's silence list (key-offs and the fastest release/attack registers) and drop every slot and queued
+   * request, so the previous stream cannot ring into the new one. A song request already sitting in
+   * REQUESTED_SONG is untouched and is started by the next {@link processControls} or tick.
+   */
+  hush(): void {
+    this.effects.fill(0);
+    this.music.fill(0);
+    this.silence();
+    for (const s of this.slots) { s.state = 0; s.sound = 0; }
   }
 
   /** fn 0606: start the song ah=4 asked for, one slot per track. */

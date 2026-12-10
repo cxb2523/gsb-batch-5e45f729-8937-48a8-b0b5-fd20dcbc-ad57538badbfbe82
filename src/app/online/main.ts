@@ -406,12 +406,8 @@ function runLeg(wire: NetTransport, files: RaceFiles, deal: Deal, mine: number, 
       const packet = outbox.packet(gen);
       if (packet) wire.send(packet);
       if (sound) {
-        // The ah=5, ah=8 and ah=0a calls the race made, exactly as the single player page drains them.
-        for (const { fn, arg } of r.sounds) {
-          if (fn === 8) { sound.play(arg, true); continue; }
-          if (fn === 0x0A && sound.isPlaying(arg)) continue;
-          sound.play(arg);
-        }
+        // The ah=5, ah=6/7, ah=8 and ah=0a calls the race made, exactly as the single player page drains them.
+        sound.drainCalls(r.sounds);
         r.sounds.length = 0;
         sound.pump();
       }
@@ -593,6 +589,12 @@ async function main(): Promise<void> {
       try {
         sound = new SoundOutput(await g.read('DRIVER1.BIN'));
         sound.start();
+        // This page's clock keeps beating from a worker while the tab is hidden (the netcode needs it), and
+        // its tick calls pump() even then. Hold the audio on hide so the queue is not topped up against a
+        // clock the user cannot hear, and release it on return; SoundOutput suspends the context too.
+        document.addEventListener('visibilitychange', () => {
+          sound?.setPaused(document.hidden);
+        });
       } catch { sound = undefined; }          // no audio on this machine: the race is silent, not broken
     };
 
