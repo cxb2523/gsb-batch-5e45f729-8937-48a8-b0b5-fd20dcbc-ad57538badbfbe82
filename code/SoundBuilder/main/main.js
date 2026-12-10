@@ -138,22 +138,31 @@ window.onload = () => {
                 controls.exception.title = customTitle;
             }; //setExceptionMessage
             const clearException = () => setExceptionMessage(undefined);
+            const resetTables = () => {
+                // Reset every table to its built-in rows/values before
+                // filling it from the loaded model; otherwise rows or
+                // checkbox/slider state from the previous timbre could
+                // survive for fields absent from the new file.
+                for (let tableIndex in controls.tables)
+                    if (controls.tables[tableIndex].reset)
+                        controls.tables[tableIndex].reset();
+            }; //resetTables
             const apply = fromView => {
                 try {
                     clearException();
                     if (fromView)
                         singleton.viewToModel();
                     instrument.data = singleton.model;
-                    controls.fileIO.buttonApply.disabled = true;    
+                    controls.fileIO.buttonApply.disabled = true;
                 } catch (ex) {
                     setExceptionMessage(ex, "Failed to interpret instrument data, might need upgrade to newer format version");
                 } //exception
             }; //apply
             (() => { // setup default instrument
                 singleton.model = defaultInstrument;
-                singleton.model.header = singleton.createHeader(); 
+                singleton.model.header = singleton.createHeader();
                 singleton.modelToView();
-                apply();    
+                apply();
             })();
             apply(true);
             const onChangeHandler = () => { controls.fileIO.buttonApply.disabled = false; clearException(); };
@@ -166,13 +175,14 @@ window.onload = () => {
             //
             const loadModel = (fileName, text) => {
                 clearException();
+                let model;
                 try {
-                    singleton.model = JSON.parse(text);
-                    if (!singleton.model.header)
+                    model = JSON.parse(text);
+                    if (!model.header)
                         throw new Error(`header should be specified`);
-                    const loadedFormatVersion = parseFloat(singleton.model.header.formatVersion);
+                    const loadedFormatVersion = parseFloat(model.header.formatVersion);
                     if (Number.isNaN(loadedFormatVersion))
-                        throw new Error(`invalid format version: "${singleton.model.header.formatVersion}"`);
+                        throw new Error(`invalid format version: "${model.header.formatVersion}"`);
                     const currentFormatVersion = parseFloat(definitionSet.formatVersion);
                     if ((currentFormatVersion >= loadedFormatVersion) != true) //sic!
                         throw new Error(
@@ -182,15 +192,18 @@ window.onload = () => {
                     setExceptionMessage(ex, "Error loading file");
                     return;
                 } //exception
-                (() => { //resetTables:
-                    for (let tableIndex in controls.tables)
-                        if (controls.tables[tableIndex].reset)
-                            controls.tables[tableIndex].reset();
-                })();
-                setTimeout(() => {
-                    singleton.modelToView();
-                    apply();
-                });
+                // Commit THIS parsed model synchronously and with its own
+                // reference. The previous implementation scheduled a
+                // setTimeout that re-read the shared singleton.model, so a
+                // burst of rapid loads could make every pending commit apply
+                // the last-loaded timbre (and leave the audio graph and the
+                // UI out of sync). Reset + view + audio commit now happen in
+                // the file-read task itself, in load order, with no deferred
+                // closure over mutable shared state.
+                resetTables();
+                singleton.model = model;
+                singleton.modelToView();
+                apply();
                 singleton.lastFileName = fileName;
             }; //loadModel
             const storeModel = () => {

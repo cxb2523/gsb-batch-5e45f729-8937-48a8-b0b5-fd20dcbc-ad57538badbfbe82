@@ -111,4 +111,21 @@ class Filter {
 
     set onchange(aHandler) { this.#implementation.onchange = aHandler; } // handler(control, value)
 
+    // Restore the built-in row state (only the first low-pass slot present,
+    // default cutoff/Q/gain). Called before filling from a loaded dataset so
+    // rows not described by the file cannot keep the previous timbre's
+    // checkbox or slider values.
+    reset() {
+        soundDefinitionSet.FilterType.forEach(member => {
+            if (member.ui.presence)
+                member.ui.presence.checked = member.index == 0;
+            if (member.ui.frequency)
+                member.ui.frequency.value = 350;
+            if (member.ui.Q)
+                member.ui.Q.value = Math.log10(1);
+            if (member.ui.gain)
+                member.ui.gain.value = 1;
+        }); //forEach
+    } //reset
+
 } //class Filter

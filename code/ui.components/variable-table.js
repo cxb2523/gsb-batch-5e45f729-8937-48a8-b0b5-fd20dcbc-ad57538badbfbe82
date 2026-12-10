@@ -116,8 +116,17 @@ class VariableTable {
     reset() {
         while (this.#implementation.tableBody.childElementCount > 1)
             this.#implementation.tableBody.removeChild(this.#implementation.tableBody.children[this.#implementation.tableBody.childElementCount - 1]);
+        // Drop every cell -> control association for the removed rows; otherwise
+        // the map keeps the detached rows (and their sliders/inputs) alive for
+        // the whole page lifetime, growing memory across hundreds of loads.
+        this.#implementation.map.clear();
         this.#implementation.addRow(true);
         this.#implementation.addRow(false);
+        // The constructor's row counter is otherwise updated only by a
+        // deferred timer; model filling that happens synchronously right
+        // after reset() must already see the single data row (index 0).
+        this.#implementation.metrics.rowFirst = 0;
+        this.#implementation.metrics.rowLast = 0;
         this.#implementation.updateLastRow();
     } //reset
 

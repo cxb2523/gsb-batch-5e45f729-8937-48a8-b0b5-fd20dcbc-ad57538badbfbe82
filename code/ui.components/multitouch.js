@@ -65,8 +65,8 @@ const setMultiTouch = (
                         sameElementHandler(element, touch, ev)
                         continue;
                     } //if same
-                addRemoveElement(touch, touchElement, false, ev);            
-                addRemoveElement(touch, element, truem, ev);
+                addRemoveElement(touch, touchElement, false, ev);
+                addRemoveElement(touch, element, true, ev);
             } else {
                 if (goodElement)
                     addRemoveElement(touch, element, goodElement, ev);

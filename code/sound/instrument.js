@@ -9,7 +9,19 @@
 
 class Instrument extends ModulatorSet {
 
-    #implementation = { sustain: soundDefinitionSet.playControl.minimalSustain, gainCompensation: { }, transposition: 0 };
+    #implementation = {
+        sustain: soundDefinitionSet.playControl.minimalSustain,
+        gainCompensation: { },
+        transposition: 0,
+        // Runtime "Play with" switch states, keyed by playControl.usage id.
+        // They are intentionally independent of instrument data and must
+        // survive loading another timbre so the heard graph matches the
+        // toggle buttons currently shown in the UI.
+        usageEnabled: Object.fromEntries(
+            Object.values(soundDefinitionSet.playControl.usage).map(usageId => [usageId, true])),
+        // index -> { on, frequency, dynamicGain } for keys currently held.
+        noteStates: new Map(),
+    };
 
     constructor(frequencySet, tonalSystem) { // frequencySet = { first, last, startingFrequency }
         super();
@@ -121,49 +133,90 @@ class Instrument extends ModulatorSet {
         this.#implementation.setGainCompensationUsage = enable => {
             if (enable && this.#implementation.savedGainCompensationValues)
                 this.#implementation.setGainCompensation(this.#implementation.savedGainCompensationValues, false);
-            else // now disable:
+            else if (!enable && typeof defaultInstrument !== "undefined")
+                // SoundBuilder provides the neutral default; other consumers
+                // of the shared engine may not load default-instrument.js.
                 this.#implementation.setGainCompensation(defaultInstrument.gainCompensation, false);
+            // Enabling without saved values (or disabling where no neutral
+            // default exists): leave the currently applied compensation.
         }; //this.#implementation.setGainCompensationUsage
         this.#implementation.setFilterChain = filterData => {
-            const filterSet = [];
-            for (let filterElement of filterData) {
-                if (!filterElement.present) continue;
-                const filter = new BiquadFilterNode(context);
-                filterSet.push(filter);
-                filter.type = filterElement.type;
-                filter.frequency.value = filterElement.frequency;
-                if (filterElement.Q != undefined) filter.Q.value = filterElement.Q;
-                if (filterElement.gain != undefined) filter.gain.value = filterElement.gain;
-            } //loop
-            this.#implementation.filterChain.populate(filterSet);
+            // ChainNode owns a stable pooled set of BiquadFilterNodes and
+            // performs the full route replacement itself.
+            this.#implementation.filterChain.populate(filterData);
         } //this.#implementation.setFilterChain
         this.#implementation.setFilterChain(soundDefinitionSet.defaultFilterSet);
+        // Re-apply every runtime enable switch to the freshly built graph.
+        this.#implementation.applyUsage = () => {
+            const usage = soundDefinitionSet.playControl.usage;
+            const enabled = this.#implementation.usageEnabled;
+            for (let [_, tone] of this.#implementation.tones) {
+                tone.frequencyModulationEnable = enabled[usage.frequencyModulation];
+                tone.amplitudeModulationEnable = enabled[usage.amplitudeModulation];
+                tone.gainEnvelopeEnable = enabled[usage.gainEnvelope];
+                tone.detuneEnvelopeEnable = enabled[usage.detuneEnvelope];
+                tone.frequencyModulationEnvelopeEnable = enabled[usage.frequencyModulationEnvelope];
+                tone.amplitudeModulationEnvelopeEnable = enabled[usage.amplitudeModulationEnvelope];
+            } //loop tones
+            // The instrument-level (absolute-frequency) modulator sets live
+            // on this ModulatorSet itself and must follow the same switches.
+            this.frequencyModulationEnable = enabled[usage.frequencyModulation];
+            this.amplitudeModulationEnable = enabled[usage.amplitudeModulation];
+            this.#implementation.filterChain.isEnabled = enabled[usage.filters];
+            this.#implementation.setGainCompensationUsage(enabled[usage.gainCompensation]);
+        }; //this.#implementation.applyUsage
+        // Re-trigger the current envelopes/modulation for notes still held
+        // after a dataset swap, so held voices immediately follow the new
+        // settings instead of keeping the previous automation timeline.
+        this.#implementation.refreshHeldNotes = () => {
+            for (let [index, state] of this.#implementation.noteStates) {
+                if (!state.on) continue;
+                const tone = this.#implementation.tones.get(index);
+                if (tone)
+                    tone.play(true, state.frequency, state.dynamicGain);
+            } //loop held notes
+        }; //this.#implementation.refreshHeldNotes
         this.#implementation.deactivate = _ => {
             for (let [_, tone] of this.#implementation.tones)
                 tone.deactivate();
             super.baseDeactivate();
             this.#implementation.filterChain.deactivate();
+            this.#implementation.noteStates.clear();
             this.#implementation.compensationMasterGainNode.disconnect();
             this.#implementation.masterGain.disconnect();
         }; //this.#implementation.deactivate
         this.#implementation.silence = _ => {
             for (let [_, tone] of this.#implementation.tones)
                 tone.play(false);
+            for (let state of this.#implementation.noteStates.values())
+                state.on = false;
         }; //this.#implementation.silence
     } //constructor
 
-    play(on, index, frequency, dynamicGain) { this.#implementation.tones.get(index).play(on, frequency, dynamicGain); }
-    pitchShift(index, frequency) { this.#implementation.tones.get(index).pitchShift(frequency); } 
+    play(on, index, frequency, dynamicGain) {
+        const state = this.#implementation.noteStates.get(index) || { on: false };
+        state.on = !!on;
+        if (on) {
+            state.frequency = frequency;
+            state.dynamicGain = dynamicGain;
+        } //if
+        this.#implementation.noteStates.set(index, state);
+        this.#implementation.tones.get(index).play(on, frequency, dynamicGain);
+    } //play
+    pitchShift(index, frequency) { this.#implementation.tones.get(index).pitchShift(frequency); }
 
     playWith(usage, enable) {
+        this.#implementation.usageEnabled[usage] = !!enable;
         switch (usage) {
             case soundDefinitionSet.playControl.usage.frequencyModulation:
                 for (let [_, tone] of this.#implementation.tones)
                     tone.frequencyModulationEnable = enable;
+                this.frequencyModulationEnable = enable; // absolute-frequency modulators of the instrument itself
                 return;
             case soundDefinitionSet.playControl.usage.amplitudeModulation:
                 for (let [_, tone] of this.#implementation.tones)
                     tone.amplitudeModulationEnable = enable;
+                this.amplitudeModulationEnable = enable;
                 return;
             case soundDefinitionSet.playControl.usage.gainEnvelope:
                 for (let [_, tone] of this.#implementation.tones)
@@ -193,19 +246,25 @@ class Instrument extends ModulatorSet {
             this.#implementation.setGainCompensation(dataset.gainCompensation, true);
         this.#implementation.setWaveform(dataset.oscillator);
         for (let [_, tone] of this.#implementation.tones) {
-            tone.gainEnvelope = dataset.gainEnvelope;    
-            tone.detuneEnvelope = dataset.detuneEnvelope;    
+            tone.gainEnvelope = dataset.gainEnvelope;
+            tone.detuneEnvelope = dataset.detuneEnvelope;
         } //loop
         super.frequencyModulationData = dataset.frequencyModulation.absoluteFrequency;
         super.amplitudeModulationData = dataset.amplitudeModulation.absoluteFrequency;
         for (let [_, tone] of this.#implementation.tones) {
+            // Tone.data installs the relative FM/AM datasets and their
+            // envelopes exactly once (the previous code also assigned the
+            // same relative datasets a second time, rebuilding every
+            // per-key modulator generation on each load).
             tone.data = dataset;
-            tone.frequencyModulationData = dataset.frequencyModulation.relativeFrequency;
-            tone.amplitudeModulationData = dataset.amplitudeModulation.relativeFrequency;
             tone.connectToAudioParameters(tone.frequencyModulatorTarget, tone.amplitudeModulatorTarget);
             super.connectToAudioParameters(tone.frequencyModulatorTarget, tone.amplitudeModulatorTarget);
         } //loop
         this.#implementation.setFilterChain(dataset.filter);
+        // Make the audible graph match the current toggle states and let
+        // notes still held follow the newly loaded settings immediately.
+        this.#implementation.applyUsage();
+        this.#implementation.refreshHeldNotes();
     } //set data
 
     get volume() { return this.#implementation.masterGain.gain.value; }

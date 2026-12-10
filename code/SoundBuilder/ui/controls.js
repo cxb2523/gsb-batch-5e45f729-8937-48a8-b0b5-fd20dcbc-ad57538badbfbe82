@@ -75,7 +75,7 @@ const findControls = () => {
                 { minGain: 0, maxGain: 1, dampingSustainParent: document.querySelector("#aspect-am-envelope div") }),
             filter: new Filter(document.querySelector("#aspect-filter > table")),
             compensation: {
-                masterGain: new Slider({ value: 400, min: 0, max: 10, step: 0.0001, indicatorWidth: "4.5em" },
+                masterGain: new Slider({ value: 1, min: 0, max: 10, step: 0.0001, indicatorWidth: "4.5em" },
                     document.querySelector("#aspect-gain-compensation div")),
                 middleFrequency: new Slider(
                     { value: defaultInstrument.gainCompensation.middleFrequency, min: 20, max: 8000, step: 0.1, indicatorWidth: "5.5em", indicatorSuffix: " Hz" },
