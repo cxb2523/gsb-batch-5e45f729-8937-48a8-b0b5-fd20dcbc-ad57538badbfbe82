@@ -4,11 +4,19 @@ import { AudioPlayer } from './audio-player.mjs';
 const throttleSpeed = params.throttle || '5mbps';
 const opusBitrate = params.opusBitrate || 96;
 
+// Optional overrides allow local/offline verification with a throttled local
+// audio server (e.g. #opusUrl=http://localhost:8123/audio/test.opus).
+// Defaults preserve the original hosted demo endpoints.
+const opusUrl = params.opusUrl ||
+  `https://fetch-stream-audio.anthum.com/${throttleSpeed}/opus/demo/${opusBitrate}kbit.opus`;
+const wavUrl = params.wavUrl ||
+  `https://fetch-stream-audio.anthum.com/${throttleSpeed}/house-41000hz-trim.wav`;
+
 const playerData = [
   {
     // url: 'https://fetch-stream-audio.local.com/72kbps/bubbles.opus',
     // url: 'https://fetch-stream-audio.local.com/2mbps/opus/panning-96kbit.opus',
-    url: `https://fetch-stream-audio.anthum.com/${throttleSpeed}/opus/demo/${opusBitrate}kbit.opus`,
+    url: opusUrl,
     mime: 'audio/ogg',
     codec: 'Opus',
     decoder: 'WebAssembly',
@@ -18,7 +26,7 @@ const playerData = [
   },
   {
     // url: 'https://fetch-stream-audio.local.com/2mbps/house-41000hz-trim.wav',
-    url: `https://fetch-stream-audio.anthum.com/${throttleSpeed}/house-41000hz-trim.wav`,
+    url: wavUrl,
     mime: 'audio/wav',
     codec: 'PCM',
     decoder: 'JavaScript',
@@ -38,13 +46,13 @@ export default (wrapper) => {
       onStateChange,
       url, mime, codec, readBufferSize, decoder
     });
-  
+
     wrapper.append(el);
     players.push(player);
 
     function onStateChange(playbackState) {
       if (playbackState === 'playing') {
-        for(let p of players) {
+        for (let p of players) {
           if (this !== p) {
             p.reset();
           }
@@ -52,4 +60,12 @@ export default (wrapper) => {
       }
     }
   });
+
+  // Observability hook for automated checks / debugging.  Each entry is the
+  // AudioPlayer; its `_audio` is the AudioStreamPlayer with getState().
+  try {
+    window.__audioPlayers = players;
+  } catch (_) { /* noop */ }
+
+  return players;
 };

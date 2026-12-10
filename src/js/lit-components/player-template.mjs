@@ -21,7 +21,7 @@ export default ({
     <div class="header">
       <div>
         <span class="status">
-          <button ?hidden=${playState !== 'init'}    @click=${onClick} data-action="start"  class="start">Start</button>
+          <button ?hidden=${playState !== 'init' && playState !== 'ended'}    @click=${onClick} data-action="start"  class="start">Start</button>
           <button ?hidden=${playState !== 'playing'} @click=${onClick} data-action="pause"  class="pause">Playing</button>
           <button ?hidden=${playState !== 'paused'}  @click=${onClick} data-action="resume" class="play">Paused</button>
         </span>

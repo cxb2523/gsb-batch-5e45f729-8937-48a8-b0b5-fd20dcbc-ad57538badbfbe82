@@ -6,19 +6,37 @@ const playbackBuffer = new DecodedAudioPlaybackBuffer({ onFlush });
 let sessionId, flushTimeoutId;
 
 function evalSessionId(newSessionId) {
-  // detect new session and reset decoder
+  // detect new session and reset decoder buffer / pending trailing flush
   if (sessionId && sessionId === newSessionId) {
     return;
   }
 
   sessionId = newSessionId;
+  if (flushTimeoutId) {
+    clearTimeout(flushTimeoutId);
+    flushTimeoutId = null;
+  }
   playbackBuffer.reset();
 }
 
 self.onmessage = async (evt) => {
-  evalSessionId(evt.data.sessionId);
+  const { decode, sessionId: incomingSessionId, done } = evt.data;
+  evalSessionId(incomingSessionId);
   await decoder.ready;
-  decoder.decode(new Uint8Array(evt.data.decode));
+
+  if (decode && decode.byteLength > 0) {
+    decoder.decode(new Uint8Array(decode));
+  }
+
+  // End of stream: flush any samples still coalesced in the playback buffer
+  // immediately instead of waiting for the 100ms trailing timer.
+  if (done) {
+    if (flushTimeoutId) {
+      clearTimeout(flushTimeoutId);
+      flushTimeoutId = null;
+    }
+    playbackBuffer.flush();
+  }
 };
 
 function onDecode({ left, right, samplesDecoded, sampleRate }) {
@@ -33,6 +51,10 @@ function onDecode({ left, right, samplesDecoded, sampleRate }) {
 }
 
 function onFlush({ left, right }) {
+  if (!left || !right || left.length === 0) {
+    return;
+  }
+
   const decoded = {
     channelData: [left, right],
     length: left.length,
@@ -53,6 +75,7 @@ function onFlush({ left, right }) {
 function scheduleLastFlush() {
   clearTimeout(flushTimeoutId);
   flushTimeoutId = setTimeout(_ => {
+    flushTimeoutId = null;
     playbackBuffer.flush();
   }, 100);
 }
