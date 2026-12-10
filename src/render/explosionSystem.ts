@@ -6,17 +6,32 @@ export interface ExplosionOptions {
   shakeStrength:number; shakeRadius:number; maxConcurrent:number;
 }
 export type ExplosionKind='grenade'|'bomb';
+export type ExplosionPhase='impact'|'residue';
 export const EXPLOSION_DEFAULTS:Readonly<ExplosionOptions>={
   duration:1,smokeDuration:2.8,scale:1.8,lightIntensity:330,lightDistance:12,
   shakeStrength:.14,shakeRadius:18,maxConcurrent:2,
 };
 const ELEMENTS_PER_BURST=38; // 闪光 1 + 火焰 6 + 尘环 1 + 烟/贴地尘 12 + 碎片/火星 18。
 const FRAGMENT_COUNT=18;
+/**
+ * 等待接力的请求上限。活动爆炸永远不超过 maxConcurrent；这里只缓存同一帧内
+ * 连续到达、暂时没有“可挤掉的残烟槽”的请求，避免极端连投时请求描述无限堆积。
+ * 队列只保存坐标快照与类型，不创建任何 GPU 资源。
+ */
+const MAX_PENDING_REQUESTS=16;
+/**
+ * 等待请求的最长有效等待（秒）。接力通常在最早爆炸进入残烟（<=duration，至多 1.5s）
+ * 时完成；超过该窗口说明请求来自早已结束的连投批次或被大步长跨越，应丢弃而不是在
+ * 若干秒后把旧爆炸“复活”。游戏伤害/音效由模拟层独立处理，不受表现队列影响。
+ */
+const PENDING_TTL=2;
+type PendingRequest={position:THREE.Vector3;occluded:boolean;kind:ExplosionKind;wait:number};
 type Puff={sprite:THREE.Sprite;angle:number;radius:number;seed:number};
 type Fragment={velocity:THREE.Vector3;spin:number;spark:boolean;};
-type Burst={root:THREE.Group;age:number;lifetime:number;strength:number;bomb:boolean;flash:THREE.Sprite;fire:Puff[];smoke:Puff[];
+type Burst={id:number;root:THREE.Group;age:number;lifetime:number;strength:number;bomb:boolean;flash:THREE.Sprite;fire:Puff[];smoke:Puff[];
  ring:THREE.Mesh<THREE.RingGeometry,THREE.MeshBasicMaterial>;fragments:THREE.InstancedMesh;
  debris:Fragment[];light:THREE.PointLight;cover:number;materials:Set<THREE.Material>};
+export type BurstSnapshot={id:number;kind:ExplosionKind;age:number;lifetime:number;phase:ExplosionPhase;light:boolean;x:number;y:number;z:number};
 
 /** 紧凑程序纹理：软边与中频空洞一起打散轮廓，不以不透明圆片叠加烟团。 */
 function effectTexture(kind:'flash'|'cloud'|'smoke'|'ring'):THREE.DataTexture{
@@ -36,10 +51,22 @@ function effectTexture(kind:'flash'|'cloud'|'smoke'|'ring'):THREE.DataTexture{
  texture.minFilter=texture.magFilter=THREE.LinearFilter;return texture;
 }
 
-/** 仅处理表现；固定双槽池，spawn/update 不创建 GPU 资源、不改变伤害或相机旋转。 */
+/**
+ * 仅处理表现；固定槽池，spawn/update 不创建 GPU 资源、不改变伤害或相机旋转。
+ *
+ * 接力规则（连续爆炸保持可读）：
+ * 1. 槽位未满时新爆炸立即入槽；
+ * 2. 槽满时只允许挤掉“最早进入残烟阶段”（age>=duration）的那次——强冲击阶段的
+ *    爆炸（闪光/火焰/尘环/碎片/灯光/震动仍在推进）绝不会被后来者无条件顶掉；
+ * 3. 若所有活动爆炸都还在强冲击阶段，新请求进入有界 FIFO 等待队列，在后续 update
+ *    中先补自然到期空出的槽，或等最早的爆炸进入残烟后按顺序接替；
+ * 4. 每种爆炸的残烟/光照只按自己的 age/lifetime 推进，与其它爆炸的结束无关。
+ */
 export class ExplosionSystem {
  readonly root=new THREE.Group();readonly options:ExplosionOptions;
- private bursts:Burst[]=[];private pool:Burst[]=[];private seed=21;private dummy=new THREE.Object3D();
+ private bursts:Burst[]=[];private pool:Burst[]=[];private pending:PendingRequest[]=[];
+ private seed=21;private nextId=1;private relayEvictionCount=0;private droppedRequestCount=0;
+ private dummy=new THREE.Object3D();
  private cameraPosition=new THREE.Vector3();private offset=new THREE.Vector3();private cameraQuaternion=new THREE.Quaternion();
  private textures=[effectTexture('flash'),effectTexture('cloud'),effectTexture('ring'),effectTexture('smoke')];
  private ringGeometry=new THREE.RingGeometry(.65,1,48);private planeGeometry=new THREE.PlaneGeometry(1,1);
@@ -87,15 +114,31 @@ export class ExplosionSystem {
   const light=new THREE.PointLight(0xffba70,0,this.options.lightDistance,2);light.name='blast-light';
   // 小范围、短寿命且支持遮挡关闭；不申请六面动态阴影，避免移动端瞬时尖峰。
   light.castShadow=false;light.position.y=.3;root.add(light);
-  return {root,age:0,lifetime:0,strength:1,bomb:false,flash,fire,smoke,ring,fragments,debris,light,cover:1,materials};
+  return {id:0,root,age:0,lifetime:0,strength:1,bomb:false,flash,fire,smoke,ring,fragments,debris,light,cover:1,materials};
  }
- spawn(position:THREE.Vector3,occluded=false,kind:ExplosionKind='grenade'):void{
-  if(this.disposed||![position.x,position.y,position.z].every(Number.isFinite))return;
-  if(this.bursts.length>=this.options.maxConcurrent)this.release(this.bursts.shift()!);
+ /** 残烟阶段边界与 diagnostics.residue 一致：冲击时钟 t=age/duration 走完。 */
+ private isResidue(b:Burst):boolean{return b.age>=this.options.duration;}
+ /** 接力受害者：按入槽顺序最早、且已经进入残烟阶段的那次；没有则返回 undefined（新请求必须等待）。 */
+ private findRelayVictim():Burst|undefined{
+  for(const b of this.bursts)if(this.isResidue(b))return b;
+  return undefined;
+ }
+ /** 释放活动槽的表现节点并把 Burst 留在固定池中等待复用；不销毁任何共享 GPU 资源。 */
+ private release(b:Burst):void{b.root.removeFromParent();b.light.intensity=0;}
+ /** 阶段合法的挤掉：仅由接力策略调用，并计入诊断计数。 */
+ private evict(b:Burst):void{
+  const index=this.bursts.indexOf(b);
+  if(index>=0)this.bursts.splice(index,1);
+  this.release(b);
+  this.relayEvictionCount++;
+ }
+ /** 把一个请求装入空闲池槽并重置全部表现状态；spawn/update 热路径不分配 GPU 资源。 */
+ private startBurst(request:PendingRequest):Burst{
   const b=this.pool.find(p=>!this.bursts.includes(p))!;
-  b.age=0;b.bomb=kind==='bomb';b.strength=b.bomb?1.8:1;
+  b.id=this.nextId++;
+  b.age=0;b.bomb=request.kind==='bomb';b.strength=b.bomb?1.8:1;
   b.lifetime=b.bomb?Math.min(5.6,this.options.smokeDuration*2):this.options.smokeDuration;
-  b.cover=occluded?(b.bomb?.18:.3):1;b.root.position.copy(position);b.root.scale.setScalar(this.options.scale*b.strength);
+  b.cover=request.occluded?(b.bomb?.18:.3):1;b.root.position.copy(request.position);b.root.scale.setScalar(this.options.scale*b.strength);
   b.light.distance=this.options.lightDistance*(b.bomb?2:1);this.root.add(b.root);
   for(const list of [b.fire,b.smoke])list.forEach((p,i)=>{
    p.angle=i/list.length*Math.PI*2+this.random()*.5;p.radius=.25+this.random()*.55;p.seed=this.random();
@@ -104,6 +147,34 @@ export class ExplosionSystem {
    p.velocity.set(Math.cos(a)*speed,1+this.random()*5,Math.sin(a)*speed);p.spin=this.random()*6;
   }
   this.bursts.push(b);this.animate(b,this.cameraQuaternion);
+  return b;
+ }
+ /**
+  * 帧末按 FIFO 接纳等待请求：先使用自然到期空出的槽；槽仍满时，只接力挤掉最早残烟。
+  * 若所有活动爆炸都还在强冲击阶段，保留队列等下一帧，绝不覆盖强冲击表现。
+  */
+ private drainPending():void{
+  while(this.pending.length>0){
+   if(this.bursts.length<this.options.maxConcurrent){
+    this.startBurst(this.pending.shift()!);continue;
+   }
+   const victim=this.findRelayVictim();
+   if(!victim)break;
+   this.evict(victim);
+   this.startBurst(this.pending.shift()!);
+  }
+ }
+ spawn(position:THREE.Vector3,occluded=false,kind:ExplosionKind='grenade'):void{
+  if(this.disposed)return;
+  // 边界：空引用或任一坐标非有限值（NaN/Infinity）的请求直接忽略，不触碰已有爆炸。
+  if(!position||![position.x,position.y,position.z].every(Number.isFinite))return;
+  const request:PendingRequest={position:position.clone(),occluded:occluded===true,kind:kind==='bomb'?'bomb':'grenade',wait:0};
+  if(this.bursts.length<this.options.maxConcurrent){this.startBurst(request);return;}
+  const victim=this.findRelayVictim();
+  if(victim){this.evict(victim);this.startBurst(request);return;}
+  // 两个槽都处于强冲击阶段：新爆炸排队等待最早进入残烟的那次，而不是无条件顶掉。
+  if(this.pending.length>=MAX_PENDING_REQUESTS){this.pending.shift();this.droppedRequestCount++;}
+  this.pending.push(request);
  }
  private animate(b:Burst,cameraQuaternion:THREE.Quaternion){
   const t=b.age/this.options.duration;
@@ -163,30 +234,50 @@ export class ExplosionSystem {
  }
  update(dt:number,camera:THREE.Camera):void{
   const step=Number.isFinite(dt)?Math.max(0,dt):0;camera.getWorldQuaternion(this.cameraQuaternion);
+  // 先让等待请求走过等待时钟；超时的旧请求直接丢弃，避免大步长后把历史爆炸重新放出。
+  for(let i=this.pending.length-1;i>=0;i--){const request=this.pending[i];request.wait+=step;
+   if(request.wait>=PENDING_TTL){this.pending.splice(i,1);this.droppedRequestCount++;}
+  }
+  // 再推进并回收自然到期的爆炸（各自独立寿命，互不影响），最后让等待队列按阶段接力。
   for(let i=this.bursts.length-1;i>=0;i--){const b=this.bursts[i];b.age+=step;
    if(b.age>=b.lifetime){this.bursts.splice(i,1);this.release(b);}else this.animate(b,this.cameraQuaternion);
   }
+  this.drainPending();
  }
  /** 控制器写入本帧基础位置后调用；不改 yaw/pitch/quaternion，残烟阶段严格为零。 */
  getShakeOffset(camera:THREE.Camera,out:THREE.Vector3):THREE.Vector3{
   out.set(0,0,0);camera.getWorldPosition(this.cameraPosition);
   for(const b of this.bursts){
+   // 残烟阶段（以及冲击衰减窗之后）不产生震动：被接力挤掉的只会是零震动的残烟爆炸，
+   // 因此槽位接替不会让镜头震动在两次爆炸之间跳变。
+   if(this.isResidue(b))continue;
    const t=b.age/this.options.duration,d=this.cameraPosition.distanceTo(b.root.position);
    const radius=this.options.shakeRadius*(b.bomb?5/3:1);
    const amplitude=this.options.shakeStrength*b.strength*Math.max(0,1-d/radius)**2*Math.max(0,1-t/.42)**2*b.cover;
    this.offset.set(Math.sin(t*157),Math.sin(t*193+1),Math.sin(t*139+2)).multiplyScalar(amplitude);out.add(this.offset);
   }
+  // 多爆炸叠加后仍严格限制在配置上限内；偏移每帧从零重建，不会累积漂移。
   return out.clampLength(0,this.options.shakeStrength);
  }
- private release(b:Burst):void{b.root.removeFromParent();b.light.intensity=0;}
- reset():void{for(const b of this.bursts)this.release(b);this.bursts.length=0;}
+ reset():void{
+  for(const b of this.bursts)this.release(b);
+  this.bursts.length=0;
+  this.pending.length=0;
+ }
  dispose():void{
   if(this.disposed)return;this.disposed=true;this.reset();
   for(const b of this.pool){b.fragments.dispose();b.light.dispose();b.materials.forEach(m=>m.dispose());b.root.clear();}
   this.pool.length=0;this.ringGeometry.dispose();this.planeGeometry.dispose();this.textures.forEach(t=>t.dispose());this.root.removeFromParent();
  }
- diagnostics(){return {active:this.bursts.length,particles:this.bursts.length*ELEMENTS_PER_BURST,
-  lights:this.bursts.filter(b=>b.light.intensity>0).length,duration:this.options.duration,smokeDuration:this.options.smokeDuration,
-  pooled:this.pool.length,residue:this.bursts.filter(b=>b.age>=this.options.duration).length,
-  bombs:this.bursts.filter(b=>b.bomb).length,maxLifetime:Math.max(0,...this.bursts.map(b=>b.lifetime))};}
+ diagnostics(){
+  return {active:this.bursts.length,particles:this.bursts.length*ELEMENTS_PER_BURST,
+   lights:this.bursts.filter(b=>b.light.intensity>0).length,duration:this.options.duration,smokeDuration:this.options.smokeDuration,
+   pooled:this.pool.length,residue:this.bursts.filter(b=>this.isResidue(b)).length,
+   impact:this.bursts.filter(b=>!this.isResidue(b)).length,pending:this.pending.length,capacity:this.options.maxConcurrent,
+   relayEvictions:this.relayEvictionCount,droppedRequests:this.droppedRequestCount,
+   bombs:this.bursts.filter(b=>b.bomb).length,maxLifetime:Math.max(0,...this.bursts.map(b=>b.lifetime)),
+   bursts:this.bursts.map((b):BurstSnapshot=>({id:b.id,kind:b.bomb?'bomb':'grenade',age:b.age,lifetime:b.lifetime,
+    phase:this.phaseOf(b),light:b.light.intensity>0,x:b.root.position.x,y:b.root.position.y,z:b.root.position.z}))};
+ }
+ private phaseOf(b:Burst):ExplosionPhase{return this.isResidue(b)?'residue':'impact';}
 }

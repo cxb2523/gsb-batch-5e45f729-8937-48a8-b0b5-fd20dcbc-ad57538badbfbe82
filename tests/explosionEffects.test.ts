@@ -112,6 +112,9 @@ test('bomb upgrade expands dust and illumination but reuses the finite pool with
  bomb.spawn(new THREE.Vector3(),false,'bomb');const slots=new Set(bomb.root.children),both=resources(bomb.root);
  for(let i=0;i<40;i++)bomb.spawn(new THREE.Vector3(i,0,0),i%2===0,i%3===0?'grenade':'bomb');
  assert.deepEqual(new Set(bomb.root.children),slots);assert.deepEqual(resources(bomb.root),both);
- assert.equal(bomb.diagnostics().particles,76);assert.equal(bomb.diagnostics().lights,1);
+ assert.equal(bomb.diagnostics().particles,76);
+ // 接力策略不再无条件 FIFO 覆盖：循环前的两枚开放炸弹都还在强冲击/亮灯窗口，
+ // 40 次混投请求全部进入有界等待队列（覆盖参数只属于排队请求，不点亮活动槽）。
+ assert.equal(bomb.diagnostics().lights,2);assert.equal(bomb.diagnostics().active,2);
  bomb.update(6,c);assert.equal(bomb.diagnostics().active,0);grenade.dispose();bomb.dispose();
 });
