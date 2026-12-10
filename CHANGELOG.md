@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Unified the stop behavior of the manual, timer and worker buffer writing strategies across active stop, natural end of data and temporary data exhaustion.
+- A stop request now stops every data-producing strategy immediately, so no new audio frames are written after `stop()` is called even while buffered frames are still draining. The worker strategy now actually forwards the stop message to the worker, which previously kept filling the shared buffer after a stop.
+- Repeated and concurrent `stop()` calls are merged into a single completion: they return the same promise, which resolves exactly once, and the `StopEvent` is dispatched at most once regardless of the ending path.
+- Teardown is now idempotent. Fill timers are released as soon as a stop is requested or the data source ends, and background workers are terminated exactly once when playback fully stops. Repeated create/stop rounds no longer leave lingering timers or workers, and single-round teardown latency no longer grows with the number of rounds.
+- Temporary data exhaustion (underrun) no longer risks ending the stream: timer-based filling keeps running through the gap and resumes automatically when data is supplied again. Only an explicit end of data schedules a stop.
+- The AudioWorkletProcessor now honors the first stop request and ignores later stop messages, preventing a later frame-targeted stop from overriding an earlier immediate stop.
+- The worker-side fill timer no longer swallows an end-of-data report when the ring buffer is full, and reports the end of data at most once.
+
+### Changed
+
+- `BufferWriteStrategy` gains an idempotent `onStop(node)` hook, invoked once when a stop is requested, separate from `onStopped()`, which is invoked once when playback has completely stopped. Custom strategy implementations must add the new method.
+
 ## [2.0.3] - 2026-11-20
 
 ### Changed

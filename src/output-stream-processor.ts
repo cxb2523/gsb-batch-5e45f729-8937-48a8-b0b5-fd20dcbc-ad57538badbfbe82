@@ -25,11 +25,21 @@ class OutputStreamProcessor extends AudioWorkletProcessor {
 
   /**
    * Handles incoming messages from the audio node.
+   * The first stop request wins: an immediate stop can never be overridden by a
+   * later frame-targeted stop, and a previously scheduled frame position is
+   * never moved. This keeps concurrent stop requests from racing over the same
+   * teardown.
    * @param event - The message event from the audio node.
    */
   private handleMessage(event: MessageEvent<MessageToProcessor>): void {
     if (event.data.type !== 'stop') {
       throw new Error(`Unexpected message type: ${event.data.type}`)
+    }
+    // Strict first-write-wins: once any stop (immediate or frame-targeted) has
+    // been recorded, later stop messages are ignored. The node already merges
+    // duplicate stop requests before posting, so this is a defensive guard.
+    if (this._shouldStop || this._stopFramePosition !== undefined) {
+      return
     }
     const framePosition = event.data.framePosition
     if (framePosition <= 0) {

@@ -36,7 +36,9 @@
     "watch": "tsc --watch",
     "lint": "eslint .",
     "prepublishOnly": "npm run build",
-    "docs": "typedoc"
+    "docs": "typedoc",
+    "pretest": "tsc",
+    "test": "node --loader ./test/esm-loader.mjs --test --test-timeout=15000 test/lifecycle.test.mjs"
   },
   "devDependencies": {
     "@stylistic/eslint-plugin": "^5.10.0",

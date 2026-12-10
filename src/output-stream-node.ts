@@ -28,6 +28,13 @@ export class OutputStreamNode extends AudioWorkletNode {
   private readonly _totalReadFrames: BigUint64Array
   private readonly _strategy: BufferWriteStrategy
   private _state: StreamState = 'ready'
+  // Resolved once when playback has completely stopped and every resource is released.
+  // Every caller of stop(), regardless of the ending path, awaits this same promise.
+  private _stopPromise: Promise<void> | null = null
+  private _resolveStopPromise: (() => void) | null = null
+  // Guards the teardown so that the processor message, a strategy-driven stop and
+  // a user stop can never run the cleanup or dispatch the event more than once.
+  private _stoppedHandled = false
 
   /**
    * Creates an instance of OutputStreamNode.
@@ -81,6 +88,7 @@ export class OutputStreamNode extends AudioWorkletNode {
       case 'ready':
         this._state = 'started'
         if (!this._strategy.onStart(this)) {
+          // The strategy had no data to play. Stop after the (empty) written range.
           this.stop(this.totalWriteFrames)
         }
         return true
@@ -93,7 +101,14 @@ export class OutputStreamNode extends AudioWorkletNode {
 
   /**
    * Stop the node processing at a given frame position.
-   * Returns a Promise that resolves when the node has completely stopped.
+   * Returns a Promise that resolves when the node has completely stopped and all
+   * timers and background workers have been released.
+   *
+   * Stop requests from every ending path (active stop, natural end of data and
+   * data exhaustion) are merged: the first request wins, no further audio data
+   * is written after it, and repeated calls return the same promise that
+   * resolves exactly once.
+   *
    * The node is disconnected once stopping is complete.
    * @param framePosition - The frame position at which to stop the processing, in frames.
    *                   If framePosition is 0 or if the current playback frame position has already passed the specified value,
@@ -101,27 +116,27 @@ export class OutputStreamNode extends AudioWorkletNode {
    * @returns A promise that resolves when the node has stopped.
    */
   public stop(framePosition: bigint = BigInt(0)): Promise<void> {
-    switch (this._state) {
-      case 'started':
-        return new Promise((resolve) => {
-          this._state = 'stopping'
-          const message: MessageToProcessor = { type: 'stop', framePosition: framePosition }
-          this.port.postMessage(message)
-          this.addEventListener(StopEvent.type, () => {
-            resolve()
-          }, { once: true })
-        })
-      case 'ready':
-        this.handleStopped()
-        break
-      case 'stopped':
-        break
-      case 'stopping':
-        break
-      default:
-        throw new Error(`Cannot stop playback. Current state: ${this._state}`)
+    // A stop has already been requested (or completed): reuse the same completion.
+    if (this._stopPromise) {
+      return this._stopPromise
     }
-    return Promise.resolve()
+    this._stopPromise = new Promise<void>((resolve) => {
+      this._resolveStopPromise = resolve
+    })
+
+    if (this._state === 'ready') {
+      // Playback never started. There is nothing to drain, so tear down directly.
+      this.handleStopped()
+      return this._stopPromise
+    }
+
+    this._state = 'stopping'
+    // Stop every data-producing strategy immediately: no new audio data may be
+    // written after the stop request, even while buffered frames are draining.
+    this._strategy.onStop(this)
+    const message: MessageToProcessor = { type: 'stop', framePosition: framePosition }
+    this.port.postMessage(message)
+    return this._stopPromise
   }
 
   /**
@@ -130,10 +145,15 @@ export class OutputStreamNode extends AudioWorkletNode {
    */
   private handleMessage(event: MessageEvent<MessageToAudioNode>): void {
     switch (event.data.type) {
-      case 'stop':
+      case 'stop': {
+        // Only the first teardown dispatches the event and resolves the stop promise.
+        const wasAlreadyStopped = this._stoppedHandled
         this.handleStopped()
-        this.dispatchEvent(new StopEvent(event.data.totalProcessedFrames))
+        if (!wasAlreadyStopped) {
+          this.dispatchEvent(new StopEvent(event.data.totalProcessedFrames))
+        }
         break
+      }
       case 'underrun':
         this.dispatchEvent(new UnderrunEvent(event.data.underrunFrameCount))
         break
@@ -144,19 +164,28 @@ export class OutputStreamNode extends AudioWorkletNode {
 
   /**
    * Handles the stopping of the node.
-   * Disconnects the node and closes the port.
+   * Releases the strategy, disconnects the node and closes the port.
+   * Idempotent: safe to invoke from a processor message, a strategy-driven stop
+   * and a user stop without performing the teardown or resolving the promise
+   * more than once.
    */
-  private handleStopped() {
+  private handleStopped(): void {
+    if (this._stoppedHandled) {
+      return
+    }
+    this._stoppedHandled = true
+    this._state = 'stopped'
     this._strategy.onStopped()
     this.disconnect()
-    this.port.close()
     this.port.onmessage = null
-    this._state = 'stopped'
+    this.port.close()
+    this._resolveStopPromise?.()
+    this._resolveStopPromise = null
   }
 
   /**
    * Checks if playback has started.
-   * @returns A boolean indicating if playback has started.
+   * @returns A boolean indicating if playback is started.
    */
   public get isStart(): boolean {
     return this._state === 'started'

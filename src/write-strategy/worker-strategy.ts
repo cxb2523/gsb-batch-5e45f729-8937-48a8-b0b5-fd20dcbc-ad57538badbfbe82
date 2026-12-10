@@ -26,6 +26,7 @@ class Context<FillerParams> {
   private readonly _bufferContext: FillerFrameBufferContext
   private readonly _fillerParam: FillerParams
   private readonly _worker: Worker
+  private _stopRequested = false
 
   /**
    * Creates an instance of PlayContext.
@@ -52,10 +53,15 @@ class Context<FillerParams> {
 
   /**
    * Handles messages from the worker.
+   *
+   * A 'stop' message means the worker reached the end of its data. Once a stop
+   * has already been requested (for example by the user), the worker no longer
+   * produces data and such messages are ignored so that ending paths can never
+   * trigger a duplicated teardown.
    * @param ev - The message event from the worker.
    */
   private handleWorkerMessage(ev: MessageEvent<MessageToStrategy>): void {
-    if (ev.data.type === 'stop') {
+    if (ev.data.type === 'stop' && !this._stopRequested) {
       this._node.stop(ev.data.stopFrames)
     }
   }
@@ -93,9 +99,28 @@ class Context<FillerParams> {
   }
 
   /**
-   * Stops the worker and terminates it.
+   * Requests the worker to stop producing audio data.
+   * The worker clears its fill timer immediately, so no new audio data is
+   * written after this request even while the buffered frames are still
+   * draining. Idempotent.
+   */
+  public requestStop() {
+    if (this._stopRequested) {
+      return
+    }
+    this._stopRequested = true
+    const message: MessageToWorker<FillerParams> = {
+      type: 'stop',
+    }
+    this._worker.postMessage(message)
+  }
+
+  /**
+   * Terminates the worker once playback has completely stopped.
+   * Idempotent.
    */
   public stopped() {
+    this.requestStop()
     this._worker.onmessage = null
     this._worker.terminate()
   }
@@ -143,12 +168,22 @@ export class WorkerBufferWriteStrategy<FillerParam> implements BufferWriteStrate
   }
 
   /**
-   * Stops the strategy.
+   * Requests the strategy to stop producing audio data.
+   * Notifies the worker immediately so it stops filling the buffer, while the
+   * worker itself is kept alive until {@link onStopped} to let draining finish.
+   * Idempotent.
+   * @param node - The OutputStreamNode instance.
+   */
+  onStop(/* node: OutputStreamNode */): void {
+    this._context?.requestStop()
+  }
+
+  /**
+   * Notifies the strategy that playback has completely stopped.
+   * Terminates the background worker and releases the context. Idempotent.
    */
   onStopped(): void {
-    if (!this._context) {
-      throw new Error('Invalid state: context is null.')
-    }
-    this._context.stopped()
+    this._context?.stopped()
+    this._context = null
   }
 }

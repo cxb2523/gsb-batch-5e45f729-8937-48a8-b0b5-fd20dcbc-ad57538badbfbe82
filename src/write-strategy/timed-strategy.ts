@@ -10,6 +10,9 @@ import type { OutputStreamNode } from '../output-stream-node'
  */
 class PlayContext {
   private _timerId: number = 0
+  private readonly _node: OutputStreamNode
+  private readonly _writer: FrameBufferWriter
+  private readonly _filler: FrameBufferFiller
 
   /**
    * Creates an instance of PlayContext.
@@ -19,26 +22,50 @@ class PlayContext {
    * @param fillInterval - The interval in milliseconds for filling the buffer.
    */
   constructor(node: OutputStreamNode, writer: FrameBufferWriter, filler: FrameBufferFiller, fillInterval: number) {
+    this._node = node
+    this._writer = writer
+    this._filler = filler
     this._timerId = window.setInterval(() => {
-      if (!this._timerId || !node.isStart) {
-        return
-      }
-      try {
-        if (!filler.fill(writer)) {
-          node.stop(writer.totalFrames)
-        }
-      }
-      catch {
-        this.cleanup()
-        node.stop()
-      }
+      this.onTimer()
     }, fillInterval)
   }
 
   /**
-   * Cleans up the timer.
+   * Periodically fills the buffer.
+   * A temporary data exhaustion (underrun) does not stop playback: the timer
+   * simply waits for the next tick, and playback resumes automatically once the
+   * filler supplies frames again. Only an explicit end of data (the filler
+   * returning false) schedules a stop after the written frames have drained.
    */
-  public cleanup() {
+  private onTimer(): void {
+    // A callback that was already queued when the timer was cleared must be a no-op.
+    if (!this._timerId) {
+      return
+    }
+    let continuePlayback: boolean
+    try {
+      continuePlayback = this._filler.fill(this._writer)
+    }
+    catch {
+      // Stop producing immediately and let the node complete its teardown.
+      this.cleanup()
+      this._node.stop()
+      return
+    }
+    if (!continuePlayback) {
+      // End of data: no new frames will ever be produced, so release the timer
+      // immediately and stop after all already-written frames have played.
+      this.cleanup()
+      this._node.stop(this._writer.totalFrames)
+    }
+  }
+
+  /**
+   * Cleans up the timer.
+   * Idempotent: safe to call from a stop request, from natural end of data,
+   * and again when the node has completely stopped.
+   */
+  public cleanup(): void {
     if (this._timerId) {
       clearInterval(this._timerId)
       this._timerId = 0
@@ -94,7 +121,20 @@ export class TimedBufferWriteStrategy implements BufferWriteStrategy {
   }
 
   /**
-   * Stops the strategy.
+   * Requests the strategy to stop producing audio data.
+   * The fill timer is released immediately, so no new audio data is written
+   * after the stop request even while the buffered frames are still draining.
+   * Idempotent.
+   * @param node - The OutputStreamNode instance.
+   */
+  onStop(/* node: OutputStreamNode */): void {
+    this._context?.cleanup()
+    this._context = null
+  }
+
+  /**
+   * Notifies the strategy that playback has completely stopped.
+   * Releases the timer if it has not already been released. Idempotent.
    */
   onStopped(): void {
     this._context?.cleanup()

@@ -43,6 +43,15 @@ export class ManualBufferWriteStrategy implements BufferWriteStrategy {
   }
 
   /**
+   * Requests the strategy to stop producing audio data.
+   * Manual writing is driven entirely by the caller, so there is no internal
+   * data-producing resource to stop. After the node requests a stop, the caller
+   * must not write any more frames via {@link writer}.
+   * @param node - The OutputStreamNode instance.
+   */
+  onStop(/* node: OutputStreamNode */): void {}
+
+  /**
    * Stops the strategy.
    */
   onStopped(): void {}

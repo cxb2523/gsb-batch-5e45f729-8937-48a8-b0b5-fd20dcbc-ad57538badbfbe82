@@ -5,7 +5,7 @@ import tsEslint from 'typescript-eslint'
 
 export default [
   {
-    ignores: ['**/dist/*', '**/node_modules/*', '**/docs/*'],
+    ignores: ['**/dist/*', '**/node_modules/*', '**/docs/*', 'test/**'],
   },
   {
     files: ['**/*.ts'],

@@ -5,7 +5,7 @@ import { MessageToStrategy, MessageToWorker } from './message'
 
 /**
  * Context class
- * Manages the buffer filling process within a web worker.
+ * Manages the buffer filling process within the web worker.
  */
 class Context {
   private readonly _frameBufferWriter: FrameBufferWriter
@@ -13,6 +13,7 @@ class Context {
   private readonly _frameBufferFiller: FrameBufferFiller
   private readonly _fillInterval: number
   private _timerId: number = 0
+  private _stopped = false
 
   /**
    * Creates an instance ofContext.
@@ -28,25 +29,40 @@ class Context {
 
   /**
    * Starts the buffer filling process.
+   * If the data source was already exhausted before playback started, the end of
+   * data is reported immediately and no timer is created.
    */
   public start() {
+    if (this._stopped) {
+      return
+    }
     if (!this._isContinuePlayback) {
       this.stopFrames()
       return
     }
     this._timerId = self.setInterval(() => {
+      // A callback already queued when the timer was cleared must not run.
+      if (!this._timerId) {
+        return
+      }
       if (!this._frameBufferFiller.fill(this._frameBufferWriter)) {
+        // End of data: report it once, then mark stopped and release the timer.
+        // stopFrames() must run before stop(), whose stopped flag would
+        // otherwise suppress the end-of-data report.
         this.stopFrames()
-        self.clearInterval(this._timerId)
-        this._timerId = 0
+        this.stop()
       }
     }, this._fillInterval)
   }
 
   /**
-   * Stops the buffer filling process.
+   * Reports the end of data to the main thread.
+   * Sent at most once.
    */
   public stopFrames() {
+    if (this._stopped) {
+      return
+    }
     const message: MessageToStrategy = {
       type: 'stop',
       stopFrames: this._frameBufferWriter.totalFrames,
@@ -56,8 +72,10 @@ class Context {
 
   /**
    * Stops the buffer filling process and clears the interval timer.
+   * After this returns, no further audio data is written. Idempotent.
    */
   public stop() {
+    this._stopped = true
     if (this._timerId) {
       self.clearInterval(this._timerId)
       this._timerId = 0
@@ -141,11 +159,10 @@ export class BufferFillWorker<FillerParams> {
 
   /**
    * Stops the buffer filling process.
+   * A stop message may arrive more than once or before an initialized context
+   * exists, so this is defensive and never throws.
    */
   private stop(): void {
-    if (!this._context) {
-      throw new Error('Error: Context is not created.')
-    }
-    this._context.stop()
+    this._context?.stop()
   }
 }
