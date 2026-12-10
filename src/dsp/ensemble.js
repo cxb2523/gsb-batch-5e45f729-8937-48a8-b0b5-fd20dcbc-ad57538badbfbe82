@@ -119,12 +119,16 @@ export class Ensemble {
     this.ending = false;       // non-loop song past its end, tails ringing
     this.endSamples = 0;
 
-    // stop behaviour
-    this.stopHold = 1.5;       // s: tails ring freely after stop()
-    this.stopFade = 1.0;       // s: then fade out
-    this.maxEndTail = 12;      // s: a finished (non-loop) song stops at the latest this long after its end
-    this.segmentTail = 8;      // s: parts dropped at a queue switch ring this long before fading
-    this.fastStep = 1 / (0.008 * sampleRate);
+    // stop / hand-off behaviour
+    // stopHold/stopFade remain as configurable knobs for offline renders (render-song/render-jam set stopHold
+    // to their --tail). Interactive stop()/load() use the short `hushMs` hand-off instead: a clean, click-free
+    // relay so an old song (and every slot it left ringing) is fully silenced within a few tens of ms.
+    this.stopHold = 0;          // s: free-ring hold after stop() (0 = interactive short fade; tools set a tail)
+    this.stopFade = 0.05;       // s: fade used by the end-of-tail cap and configurable holds
+    this.hushMs = 0.08;         // s: interactive stop()/load() fade (≈3 audio quanta; short, click-free, no gap)
+    this.maxEndTail = 12;       // s: a finished (non-loop) song stops at the latest this long after its end
+    this.segmentTail = 8;       // s: parts dropped at a queue switch ring this long before fading
+    this.fastStep = 1 / (0.008 * sampleRate);   // ≈8 ms: hard stop (panic) and reset-before-reload hand-off
     this.voiceCap = 0;         // 0: patches' own polyphony; else every part is capped (CPU governor)
     this.smooth = 1 - Math.exp(-1 / (0.015 * sampleRate)); // gain smoothing (≈15 ms)
 
@@ -214,16 +218,21 @@ export class Ensemble {
   }
 
   /**
-   * Load a song (stops the current one; its tails ring out). Returns true when the song is loaded now,
-   * false when it waits for the part pool (it loads automatically once enough parts exist).
+   * Load a song: the previous song (and every slot it left ringing) is handed off cleanly so only one song is
+   * ever audible. Playing notes are released and every still-ringing slot gets the deterministic ≈8 ms fast
+   * hand-off the prepare path drives before reloading it — so a switch never waits on a long tail and the new
+   * song starts as soon as its parts are ready, continuing playback when the old song was playing. Returns true
+   * when the song is loaded now, false when it waits for the part pool (it loads automatically once built).
    */
   load(song) {
     const prep = this._prepare(song);
-    this.stop();
+    const wasPlaying = this._playing;
+    this.stop(false, true);
+    this._fastHush();          // ≈8 ms release + fade + reset on every slot, incl. switch orphans
     this._clearReservations();
     this.next = prep;
     this.nextMode = MODE_LOAD;
-    this.playReq = false;
+    this.playReq = wasPlaying; // demo-center switching calls load() without a separate play(): keep it playing
     return this._tryLoad();
   }
 
@@ -260,10 +269,15 @@ export class Ensemble {
   }
 
   /**
-   * Stop: release every note, let tails ring for `stopHold` s, then fade them out over `stopFade` s.
-   * hard: fade out within ≈8 ms (panic). A queued song is cancelled; the current song stays loaded.
+   * Stop: release every note. Interactive stop (the default, stopHold = 0) hushes every slot — including slots
+   * still ringing from an earlier switch — with a short click-free fade (`hushMs`), so silence returns within a
+   * few tens of ms. A configured stopHold (offline renders) keeps the legacy ring-then-fade tail. hard: fade
+   * within ≈8 ms (panic). A queued song is cancelled; the current song stays loaded.
+   * @param {boolean} [hard] panic: ≈8 ms fast fade on every slot
+   * @param {boolean} [fromLoad] internal: load() is taking over, so skip the stop hush — the prepare path runs
+   *   its own deterministic fast hand-off and playback continues without waiting on a tail
    */
-  stop(hard = false) {
+  stop(hard = false, fromLoad = false) {
     this.playReq = false;
     if (this.next && this.nextMode === MODE_QUEUE) { this._clearReservations(); this.next = null; }
     if (this.cur && this._playing) this.lastBeat = this.beat;
@@ -277,11 +291,14 @@ export class Ensemble {
         const s = p.slot;
         if (!s) continue;
         s.synth.allNotesOff(false);
-        this._scheduleFade(s, hard ? 0 : this.stopHold, hard);
+        if (hard) this._scheduleFade(s, 0, true);
+        else if (this.stopHold > 0) this._scheduleFade(s, this.stopHold, false);
       }
     }
     if (hard) {
       for (const s of this.slots) if (!s.quiet) this._scheduleFade(s, 0, true);
+    } else if (!fromLoad && this.stopHold <= 0) {
+      this._hush(); // short hand-off for every ringing slot (assigned parts and switch orphans alike)
     }
   }
 
@@ -338,6 +355,53 @@ export class Ensemble {
     if (fast) { s.holdLeft = -1; s.fadeStep = -this.fastStep; }
     else if (s.fadeStep >= 0) { s.holdLeft = Math.max(1, Math.round(holdSec * this.sr)); s.fadeStep = 0; }
     s.resetAtZero = true;
+  }
+
+  /**
+   * Fast (≈8 ms) hand-off for every still-ringing slot — used by load() so a song switch can reset and reuse
+   * every pool slot without waiting on a tail. Mirrors the prepare path's own fade (`fastStep`), releases held
+   * notes (including switch orphans that no part references, which stop() cannot reach), and resets each slot's
+   * FX once its fade reaches zero.
+   */
+  _fastHush() {
+    for (const s of this.slots) {
+      s.synth.allNotesOff(false);
+      if (s.quiet) continue;
+      s.holdLeft = -1;
+      s.fadeStep = -this.fastStep;
+      s.resetAtZero = true;
+    }
+  }
+
+  /**
+   * Interactive hand-off on stop(): release every slot's notes and fade its signal out over `hushMs`, then reset
+   * it at zero (FX tails cleared). Covers assigned parts *and* switch orphans — slots the current song's part
+   * list no longer references, which stop() cannot reach — so repeated rapid switches can never leave a part
+   * ringing behind. Re-arms even a slot already fading from an earlier stop/switch.
+   */
+  _hush() {
+    const step = -1 / Math.max(1, this.hushMs * this.sr);
+    for (const s of this.slots) {
+      s.synth.allNotesOff(false); // release held notes, or a fade alone cannot stick on a sustaining voice
+      if (s.quiet && s.fade >= 1 && s.fadeStep === 0) continue; // already silent and at unity: nothing to fade
+      s.holdLeft = -1;
+      s.fadeStep = step;
+      s.resetAtZero = true;
+    }
+  }
+
+  /**
+   * Tempo the host's own synth should follow right now. The prepared song's own BPM is read — the ensemble
+   * clock's `this.bpm` is only written when playback starts, so the song field is used while preparing. The
+   * tempo leads (a) while a load() is preparing, (b) while playing, and (c) while a start is requested — so the
+   * new tempo (arp, synced LFO/delay) is in force from the new song's first note. 0 when nothing is loaded or
+   * playback is stopped (the host then restores its own tempo). A queued (seamless) song keeps the current
+   * tempo until its boundary switch.
+   */
+  get followBpm() {
+    if (this.next && this.nextMode === MODE_LOAD) return this.next.bpm;
+    if (this.cur && (this._playing || this.playReq)) return this.cur.bpm;
+    return 0;
   }
 
   _clearReservations() {

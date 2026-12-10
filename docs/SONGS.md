@@ -281,8 +281,15 @@ ens.tap = (partIndex, L, R, n, offset) => …;   // offline: post-fader stems ·
   Memory ≈4 MB per part.
 * **Queue**: parts with an identical patch keep playing on the same synth across a switch (tails continue); dropped
   parts ring out ≈8 s then fade. Mixer settings carry over for parts with the same name.
-* **Stop**: notes are released, tails ring `stopHold` (1.5 s), then fade over `stopFade` (1 s). A one-shot song
-  (`loop: false`) ends when every part is silent (at most `maxEndTail` = 12 s after its last beat).
+* **Stop / switch relay**: an interactive `stop()` releases every note and hushes *all* pool slots — including
+  switch orphans no part references — with a short click-free fade (`hushMs`, ≈80 ms), then resets their FX, so
+  silence returns within a few hundred ms and repeated rapid switches can never leave a previous song's part
+  ringing behind. `load()` (a song switch) uses the deterministic ≈8 ms fast hand-off and auto-continues playback
+  when the old song was playing, so only one song is ever audible and the new song starts as soon as its parts are
+  ready. The tempo the host follows (`Ensemble.followBpm`) leads the pending/playing song and returns to 0 on
+  stop, when the host restores its own tempo. Offline tools keep the long natural tail by setting
+  `stopHold`/`maxEndTail` explicitly. A one-shot song (`loop: false`) ends when every part is silent (at most
+  `maxEndTail` = 12 s after its last beat); `stop(true)` is a ≈8 ms panic.
 
 ## 6. Checklist for a finished song
 

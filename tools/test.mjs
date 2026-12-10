@@ -2080,6 +2080,15 @@ async function jobEnsemble() {
     one.load(sc({})); one.play(); run(one, 0.2);
     const n2 = one.getState().parts[0].notes.join();
     if (n1 !== '60' || n2 !== '61') probs.push(`part scale lock: C# → ${n1} (C major lock), then ${n2} in the next song without a lock (want 60, 61)`);
+    // default interactive stop(): a short click-free hush (no 1.5 s hold); silence within a few hundred ms
+    const def = new E.Ensemble(sr, { eager: true });
+    def.load(song); def.play(); run(def, 0.8);
+    def.stop();
+    run(def, 0.15); // hush fade + reset window (≈80 ms + idle settle)
+    o = run(def, 0.15);
+    let pDef = 0; for (const x of o.L) pDef = Math.max(pDef, Math.abs(x));
+    if (pDef > 1e-5) probs.push(`default stop(): still ${dB(pDef).toFixed(0)} dBFS 150–300 ms in (want a short hush, not a long tail)`);
+    if (def.active) probs.push('default stop(): ensemble still active after the hush');
     add('stop tails / hard stop / one-shot end / mute / solo / reuse', probs);
   } catch (e) { add('stop / mixer', [`threw ${e.stack}`]); }
   // 5. SafetyBus: ceiling holds for a hot sum, bypass is transparent
@@ -2148,6 +2157,88 @@ async function jobEnsemble() {
       `ensemble + safety bus + getState@30 Hz: ${own.toFixed(0)} B per 128 samples (5 osc parts, all FX; a bare Synth + sequencer ≈ 30 B) · song "${SONGS[0].id}": ${real.toFixed(0)} B (from its part Synths)${gc ? '' : ' · gc not exposed'}` +
       (own > 160 ? '\n! allocation in Ensemble.process/getState → GC pauses in the AudioWorklet' : '')));
   } catch (e) { add('allocation', [`threw ${e.message}`]); }
+  // 7. clean relay on rapid switch/stop: one song audible at a time, no orphan parts, no residue build-up
+  try {
+    const probs = [];
+    // long reverb tails so any residue would be obvious; 4 parts on an 8-slot pool → every switch leaves orphans
+    const taily = shape => ({ params: { 'osc1.drift': 0, 'osc1.phase': 'reset', 'osc1.shape': shape, 'filter.on': false, 'aenv.a': 0, 'aenv.r': 0.4, 'reverb.on': true, 'reverb.decay': 7, 'reverb.mix': 0.45 }, macros: [] });
+    const songOf = (id, bpm, shape) => ({ id, bpm, lengthBeats: 8, loop: true,
+      parts: [0, 1, 2, 3].map(i => ({ name: `${id}-p${i}`, patch: taily(shape + i * 0.07), gain: -8,
+        events: [0, 1, 2, 3].map(b => ({ beat: b * 2, type: 'on', note: 50 + i * 4 + b, vel: 0.85, dur: 0.6 })) })) });
+    const peakOf = x => { let p = 0; for (const v of x) { const a = Math.abs(v); if (a > p) p = a; } return p; };
+    const ens = new E.Ensemble(sr, { eager: true });
+    ens.load(songOf('A', 88, 0)); ens.play();
+    run(ens, 1);
+    let maxPeak = 0;
+    const bl = new Float32Array(128), br = new Float32Array(128);
+    for (let r = 0; r < 15; r++) {
+      const id = String.fromCharCode(66 + (r % 5)); // B..F, then repeat
+      ens.load(songOf(id, 90 + (r % 4) * 11, 0.1 + (r % 3) * 0.2));
+      ens.play();
+      for (let k = 0; k < 12; k++) { bl.fill(0); br.fill(0); ens.process(bl, br, 128); maxPeak = Math.max(maxPeak, peakOf(bl), peakOf(br)); }
+    }
+    // (a) the new song starts and only its parts are assigned; every unassigned slot is quiet
+    if (!ens.playing || ens.getState().id !== 'F') probs.push(`after 15 switches: playing=${ens.playing} id=${ens.getState().id}`);
+    let orphans = 0;
+    for (const s of ens.slots) if (!s.part && !s.quiet) orphans++;
+    if (orphans) probs.push(`${orphans} orphan slot(s) still ringing after rapid switching`);
+    // (b) silence after a stop returns well within 0.3 s (default interactive hush ≈80 ms + idle settle), and
+    //     active goes false; measure the tail window only — nothing re-arms the ensemble after a bare stop()
+    ens.stop();
+    run(ens, 0.15); // hush fade + reset window
+    let o = run(ens, 0.15);
+    const pStop = Math.max(peakOf(o.L), peakOf(o.R));
+    if (pStop > 1e-5) probs.push(`${dB(pStop).toFixed(0)} dBFS still present 150–300 ms after stop()`);
+    if (ens.active) probs.push('ensemble still active 300 ms after stop()');
+    if (peakOf(o.L) > 1e-6 || peakOf(o.R) > 1e-6) probs.push('residual output after the stop fade completed');
+    // (c) no residue accumulation: measured again on a fresh, identical run — peaks must not grow round over round
+    const ens2 = new E.Ensemble(sr, { eager: true });
+    ens2.load(songOf('A', 88, 0)); ens2.play(); run(ens2, 1);
+    let peak2 = 0;
+    for (let r = 0; r < 15; r++) {
+      const id = String.fromCharCode(66 + (r % 5));
+      ens2.load(songOf(id, 90 + (r % 4) * 11, 0.1 + (r % 3) * 0.2)); ens2.play();
+      for (let k = 0; k < 12; k++) { bl.fill(0); br.fill(0); ens2.process(bl, br, 128); peak2 = Math.max(peak2, peakOf(bl), peakOf(br)); }
+    }
+    if (!(Math.abs(maxPeak - peak2) <= 0.02 * Math.max(maxPeak, 1e-6))) probs.push(`per-round peaks drift between runs: ${maxPeak.toFixed(4)} vs ${peak2.toFixed(4)} (residue accumulation)`);
+    if (maxPeak > SONG_CEIL) probs.push(`mix peak ${dB(maxPeak).toFixed(2)} dBFS exceeds the −0.3 dBFS safety ceiling during switching`);
+    add('rapid switch relay: no orphan parts / quick stop / no residue build-up', probs,
+      `15 switches · max mix peak ${dB(maxPeak).toFixed(2)} dBFS · stop residue ${dB(Math.max(pStop, 1e-9)).toFixed(0)} dBFS @150 ms`);
+  } catch (e) { add('rapid switch relay', [`threw ${e.stack}`]); }
+  // 8. tempo hand-off: followBpm leads once playback is requested/playing; the new tempo is in force at the
+  //    first note, and drops to 0 on stop so the host restores its own tempo
+  try {
+    const probs = [];
+    const ens = new E.Ensemble(sr, { eager: true });
+    if (ens.followBpm !== 0) probs.push(`idle followBpm ${ens.followBpm}, want 0`);
+    const slow = { bpm: 70, lengthBeats: 8, loop: true, parts: [{ name: 'p', patch: det(0), events: [{ beat: 0, type: 'on', note: 60, vel: 0.8, dur: 1 }] }] };
+    const fast = { bpm: 140, lengthBeats: 8, loop: true, parts: [{ name: 'q', patch: det(0.5), events: [{ beat: 0, type: 'on', note: 62, vel: 0.8, dur: 1 }] }] };
+    // a bare load() is stopped until play() is requested: don't steal the host's tempo while merely armed
+    ens.load(slow);
+    if (ens.followBpm !== 0) probs.push(`followBpm ${ens.followBpm} after a bare load() (no play), want 0`);
+    ens.play();
+    if (ens.followBpm !== 70) probs.push(`followBpm ${ens.followBpm} once start is requested, want 70 (lead the first note)`);
+    const bl = new Float32Array(128), br = new Float32Array(128);
+    for (let k = 0; k < 5; k++) { bl.fill(0); br.fill(0); ens.process(bl, br, 128); }
+    if (!(ens.playing && ens.bpm === 70)) probs.push(`first song: playing=${ens.playing} bpm=${ens.bpm}, want 70`);
+    // switching while playing: the new tempo leads immediately, even while its parts are still preparing
+    ens.load(fast);
+    if (ens.followBpm !== 140) probs.push(`followBpm ${ens.followBpm} while the new song prepares, want 140`);
+    let blocks = 0; // run until the new song starts; its part Synth must already run at 140 from its first tick
+    while (!ens.playing && blocks < 200) { bl.fill(0); br.fill(0); ens.process(bl, br, 128); blocks++; }
+    if (!ens.playing) probs.push('new song never started');
+    if (blocks > 12) probs.push(`new song took ${blocks} quanta to start (slow hand-off; want only the short fast fade + reload)`);
+    if (ens.bpm !== 140 || ens.followBpm !== 140) probs.push(`after start bpm ${ens.bpm}/follow ${ens.followBpm}, want 140`);
+    const partSynth = ens.cur.parts[0].slot.synth;
+    if (partSynth.bpm !== 140) probs.push(`part synth bpm ${partSynth.bpm} at start, want 140 (new tempo from the first note)`);
+    ens.stop();
+    if (ens.followBpm !== 0) probs.push(`followBpm ${ens.followBpm} after stop, want 0 (host restores its own tempo)`);
+    // a queued (seamless) song must not move the tempo before the boundary switch
+    ens.load(slow); ens.play(); run(ens, 0.3);
+    ens.queue({ ...fast, bpm: 160 });
+    if (ens.followBpm !== 70) probs.push(`followBpm ${ens.followBpm} with a song queued, want 70 until the boundary`);
+    add('tempo hand-off (followBpm: requested → playing → stop restore)', probs);
+  } catch (e) { add('tempo hand-off', [`threw ${e.stack}`]); }
   return rows;
 }
 

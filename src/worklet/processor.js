@@ -165,11 +165,15 @@ class AuroraProcessor extends AudioWorkletProcessor {
     this.warmStep = 0; // an interrupted warm-up patch restarts at the next idle moment
   }
 
-  /** Song tempo → user's synth (arp, synced LFOs/delays follow the song); remembered for restore. */
+  /**
+   * Keep the user's synth on the song tempo (arp, synced LFOs/delays follow). Follows the pending song too, so
+   * when a switch is still preparing its parts the new tempo — and key, applied per part on load — is already
+   * in force when the new song's first note sounds. Remembered for restore on stop.
+   */
   _followTempo() {
     const ens = this.ensemble, s = this.synth;
-    if (!ens.playing) return;
-    const bpm = ens.bpm;
+    const bpm = ens.followBpm;
+    if (bpm <= 0) return;
     if (bpm === this.songBpm) return;
     if (this.songBpm === 0) this.userBpm = s.base[I_BPM];
     this.songBpm = bpm;
