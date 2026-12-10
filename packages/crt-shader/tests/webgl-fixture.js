@@ -98,6 +98,37 @@ window.verify = async () => {
   assert(rejected, 'invalid dimensions rejected'); checkState();
   reusedImage.invalidate(source);const invalidated=reusedImage.stats.drawCalls;compare(base);
   assert(reusedImage.stats.drawCalls===invalidated+3,'image invalidation discards intermediate reuse');
+  // A reconstruction failure mid-frame must release the targets it pulled from
+  // the cache and any fresh source upload, so repeated failures cannot grow GPU
+  // memory. Count live GL objects across 40 forced failures.
+  {
+    const failing = new CRTRenderer({cacheBytes:0,targetBytes:1024**2,sourceBytes:1024**2});
+    const fgl = failing.gl;
+    let textures = 0, framebuffers = 0;
+    const createTexture = fgl.createTexture.bind(fgl), deleteTexture = fgl.deleteTexture.bind(fgl);
+    const createFramebuffer = fgl.createFramebuffer.bind(fgl), deleteFramebuffer = fgl.deleteFramebuffer.bind(fgl);
+    fgl.createTexture = () => { textures++; return createTexture(); };
+    fgl.deleteTexture = texture => { textures--; return deleteTexture(texture); };
+    fgl.createFramebuffer = () => { framebuffers++; return createFramebuffer(); };
+    fgl.deleteFramebuffer = framebuffer => { framebuffers--; return deleteFramebuffer(framebuffer); };
+    const out = document.createElement('canvas'), draw = failing.backend.draw.bind(failing.backend);
+    for (let attempt = 0; attempt < 40; attempt++) {
+      failing.backend.draw = () => { throw Error('reconstruction failed'); };
+      let threw = false;
+      try { failing.render(source,out,base,{width:160,height:120,sourceVersion:attempt}); } catch { threw = true; }
+      assert(threw,'reconstruction failure propagates');
+      failing.backend.draw = draw;
+      assert(textures===0,'each failed render releases its targets and uncached source');
+      assert(framebuffers===0,'each failed render releases its framebuffers');
+    }
+    assert(failing.stats.targetBytes===0,'failed renders retain no targets');
+    failing.render(source,out,base,{width:160,height:120,sourceVersion:99});
+    assert(textures===3,'one source plus two targets retained after recovery');
+    assert(framebuffers===2,'two framebuffers retained after recovery');
+    assert(out.getContext('2d').getImageData(0,0,160,120).data.some(Boolean),'renderer recovers after failures');
+    failing.dispose();
+    assert(textures===0&&framebuffers===0,'dispose releases the recovered resources');
+  }
   const recovery = new CRTRenderer({cacheBytes:0}), recoveryOut = document.createElement('canvas');
   const recoveryOptions = {width:160,height:120,sourceVersion:1};
   recovery.render(source,recoveryOut,base,recoveryOptions);

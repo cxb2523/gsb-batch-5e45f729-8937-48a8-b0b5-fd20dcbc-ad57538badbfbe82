@@ -45,7 +45,7 @@ try {
 ### Runtime methods
 
 - `loadImage(url, { crossOrigin = 'anonymous' } = {})`: returns a decoded image, deduplicates in-flight loads and caches decoded images within its budget. `crossOrigin` also accepts `'use-credentials'` or `null`.
-- `render({ source, output, preset = 'reference', settings = {}, width = output.width, height = output.height, view = null, sourceVersion = 0, signal })`: resolves to `{ width, height }` in physical pixels. Dimensions must be positive integers. The newest pending request for an output wins; superseded or aborted jobs reject with `AbortError`.
+- `render({ source, output, preset = 'reference', settings = {}, width = output.width, height = output.height, view = null, sourceVersion = 0, signal })`: resolves to `{ width, height }` in physical pixels. Dimensions must be positive integers. The newest request for an output always wins: every new call supersedes the pending one first, so a replaced job ends immediately even when the newer call is itself aborted or rejected, and a superseded or aborted job rejects with `AbortError` without painting.
 - `invalidate(source)`: clears texture/output caches for that source object. Request a render afterward.
 - `stats`: counters and retained-cache bytes; excludes GPU timings.
 - `dispose()`: cancels queued work and frees owned resources. Safe to call again; rendering afterward fails.
@@ -62,9 +62,11 @@ When source/version, crop, output size and retained targets match the last recon
 exposure/focus/color updates rerun optics only; beam/mask updates rerun vertical plus optics.
 The whole-frame cache still handles previously rendered settings. Interleaving other images or
 evicting targets can require a full reconstruction; cache budgets remain unchanged. `invalidate`
-also discards affected stage reuse. Failed renders clear reuse before resizing or uploading, and
-unversioned inputs or evicted resources are not retained for stage reuse. Revisions must be
-strings or finite numbers. React and the shared runtime use this same renderer.
+also discards affected stage reuse. Failed renders clear reuse before resizing or uploading, release
+the target/source resources they had taken but not yet retained so repeated failures cannot leak GPU
+memory, and leave any already-cached resources untouched. Unversioned inputs or evicted resources are
+not retained for stage reuse. Revisions must be strings or finite numbers. React and the shared runtime
+use this same renderer.
 
 ## React
 

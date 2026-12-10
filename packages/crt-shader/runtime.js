@@ -30,9 +30,12 @@ export function createRuntime({frameBudget=8,imageBytes=16*1024**2,...rendererOp
     render({source,output,preset='reference',settings={},width=output.width,height=output.height,view=null,sourceVersion=0,signal}={}){
       if(disposed)return Promise.reject(new Error('CRT runtime has been disposed.'));
       if(typeof document==='undefined')return Promise.reject(new Error('CRT rendering requires a browser.'));
+      // Any new request for this canvas displaces the pending one, even when the
+      // new request is itself aborted or invalid. A replaced request therefore
+      // ends immediately and can never paint over a newer request's result.
+      const previous=jobs.get(output);if(previous)settle(previous,cancelled());
       if(signal?.aborted)return Promise.reject(cancelled());
       let state;try{state=resolveSettings(preset,settings);}catch(error){return Promise.reject(error);}
-      const previous=jobs.get(output);if(previous)settle(previous,cancelled());
       return new Promise((resolve,reject)=>{
         const job={source,output,state,width,height,view:view?{origin:[...view.origin],size:[...view.size]}:null,sourceVersion,signal,resolve,reject};
         job.abort=()=>settle(job,cancelled());signal?.addEventListener('abort',job.abort,{once:true});jobs.set(output,job);

@@ -75,17 +75,32 @@ export class CRTRenderer {
     }
     const plan=planReconstruction(previous,sourceVersion===undefined?null:[source,sourceVersion,input,...targets],
       [sw,sh,width,height,...origin,...size],state,!resized);
-    renderReconstruction(plan,input.t,[...targets,null],state,this.backend);
-    if(gl.isContextLost()){this.dispose();throw new Error('CRT context was lost during rendering; recreate the renderer.');}
-    this.copy(this.canvas,output,width,height);this.counters.renders++;
-    if(!this.sources.set(id,input,sw*sh*4))gl.deleteTexture(input.t);
-    for(let i=0;i<targets.length;i++)if(!this.targets.set(targetKeys[i],targets[i],targets[i].width*targets[i].height*(this.floatTargets?8:4))){gl.deleteTexture(targets[i].texture);gl.deleteFramebuffer(targets[i].framebuffer);}
-    if(sourceVersion!==undefined&&this.sources.items.get(id)?.value===input&&targets.every((target,i)=>this.targets.items.get(targetKeys[i])?.value===target))
-      this.previous=plan;
-    if(key!==null&&width*height*4<=this.outputs.limit&&this.outputs.limit>0){
-      const canvas=document.createElement('canvas');canvas.width=width;canvas.height=height;canvas.getContext('2d').drawImage(output,0,0);
-      this.outputs.set(key,{canvas,sourceId:id},width*height*4);
-    }
+    // Targets taken above are no longer owned by the cache, and a fresh source
+    // texture is not registered yet. If reconstruction, the context check or
+    // the 2D copy throws, release only those unregistered resources so repeated
+    // failures cannot leak GPU memory; already-cached ones stay untouched.
+    const releaseUnregistered=()=>{
+      // A lost context already disposed every cache entry; skip redundant deletes.
+      if(this.disposed)return;
+      if(this.sources.items.get(id)?.value!==input)gl.deleteTexture(input.t);
+      for(let i=0;i<targets.length;i++){
+        const {texture,framebuffer}=targets[i];
+        if(this.targets.items.get(targetKeys[i])?.value!==targets[i]){gl.deleteTexture(texture);gl.deleteFramebuffer(framebuffer);}
+      }
+    };
+    try{
+      renderReconstruction(plan,input.t,[...targets,null],state,this.backend);
+      if(gl.isContextLost()){this.dispose();throw new Error('CRT context was lost during rendering; recreate the renderer.');}
+      this.copy(this.canvas,output,width,height);this.counters.renders++;
+      if(!this.sources.set(id,input,sw*sh*4))gl.deleteTexture(input.t);
+      for(let i=0;i<targets.length;i++)if(!this.targets.set(targetKeys[i],targets[i],targets[i].width*targets[i].height*(this.floatTargets?8:4))){gl.deleteTexture(targets[i].texture);gl.deleteFramebuffer(targets[i].framebuffer);}
+      if(sourceVersion!==undefined&&this.sources.items.get(id)?.value===input&&targets.every((target,i)=>this.targets.items.get(targetKeys[i])?.value===target))
+        this.previous=plan;
+      if(key!==null&&width*height*4<=this.outputs.limit&&this.outputs.limit>0){
+        const canvas=document.createElement('canvas');canvas.width=width;canvas.height=height;canvas.getContext('2d').drawImage(output,0,0);
+        this.outputs.set(key,{canvas,sourceId:id},width*height*4);
+      }
+    }catch(error){releaseUnregistered();throw error;}
   }
   dispose(){
     if(this.disposed)return;this.disposed=true;this.previous=null;

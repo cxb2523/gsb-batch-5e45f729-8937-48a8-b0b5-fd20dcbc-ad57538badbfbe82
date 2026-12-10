@@ -35,7 +35,9 @@ before(async () => {
       }));
     } }],
   });
-  files = new Map(result.outputFiles.map(file => [file.path.split('/').at(-1), file.text]));
+  // esbuild reports absolute paths with the host separator; split on either so
+  // the served bundle name matches on Windows (backslashes) and POSIX alike.
+  files = new Map(result.outputFiles.map(file => [file.path.split(/[\\/]/).at(-1), file.text]));
   html = (await readFile(new URL('../index.html', import.meta.url), 'utf8'))
     .replace('/src/main.js', '/main.js')
     .replace('</head>', '<link rel="stylesheet" href="/main.css"></head>');

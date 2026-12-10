@@ -6,7 +6,10 @@ import {fileURLToPath} from 'node:url';
 // Compile a real consumer of each subpath, not just the declarations in isolation.
 test('all public JavaScript APIs have usable TypeScript declarations',()=>{
   const root=process.env.CRT_TEST_PACKAGE_ROOT?`${process.env.CRT_TEST_PACKAGE_ROOT}/`:fileURLToPath(new URL('../',import.meta.url));
-  const filename=`${root}tests/consumer.mts`;
+  // TypeScript reports paths with forward slashes, while fileURLToPath returns
+  // backslashes on Windows; compare in one canonical form or the synthetic
+  // consumer never matches and the file is reported missing.
+  const filename=`${root}tests/consumer.mts`.replace(/\\/g,'/');
   const source=`
     import {createElement,createRef} from 'react';
     import {createRuntime,CRTRenderer,PRESETS,prepareInput,resolveSettings,type CRTSettings} from 'crt-shader';
