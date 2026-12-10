@@ -1,0 +1,16 @@
+Bone 2D
+Copyright (c) 2026 iamgatz and Bone 2D contributors
+
+The source code is licensed under the MIT License (see LICENSE).
+
+The name "Bone 2D", its logo and the fox character "Kit" are NOT covered by that license.
+They are reserved by this project. A fork, a modified version or a hosted service must use its own
+name and branding, and must not be presented as the official Bone 2D. Saying "based on Bone 2D"
+with a link to https://github.com/iamgatz/Bone-2D is allowed.
+
+The logo and the character "Kit" are not licensed under MIT from version 1.7.1 on: all rights reserved, except for the use TRADEMARK.md allows. This covers exactly: src/store/demo/ (the code and data that draw and rig Kit), docs/media/ and public/og.jpg. All other code stays under MIT. The name is reserved for every copy of the code, old or new.
+
+The full policy is in TRADEMARK.md. This notice must be kept together with the LICENSE file.
+
+Bone 2D is an independent project and is not affiliated with Esoteric Software.
+"Spine" is their product and trademark, named only to say which file format is read and written.
