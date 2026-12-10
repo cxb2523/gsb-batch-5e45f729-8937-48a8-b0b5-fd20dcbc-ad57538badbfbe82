@@ -1,31 +1,31 @@
-import { Suspense, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import { useAtom, useSetAtom, useAtomValue } from 'jotai';
 import {
   screenAtom,
   levelIndexAtom,
+  levelIndexDataAtom,
   selectedLevelInfoAtom,
   scaleAtom,
   type LevelIndexInfo,
   currentLevelIndexAtom,
-  playerStateAtom,
-  currentStepAtom,
-  startTimeAtom,
 } from '../atoms/gameAtoms';
 import { audioManager, scales, type ScaleName } from '../lib/audio';
-import { useMenuKeyboard } from '../hooks/useMenuKeyboard';
 import { useFullscreen } from '../hooks/useFullscreen';
 import { useScreenOrientation } from '../hooks/useScreenOrientation';
 
 function LevelList() {
   const levelIndex = useAtomValue(levelIndexAtom);
+  const setLevelIndexData = useSetAtom(levelIndexDataAtom);
   const setScreen = useSetAtom(screenAtom);
   const setSelectedLevelInfo = useSetAtom(selectedLevelInfoAtom);
   const setCurrentLevelIndex = useSetAtom(currentLevelIndexAtom);
-  const setPlayerState = useSetAtom(playerStateAtom);
-  const setCurrentStep = useSetAtom(currentStepAtom);
-  const setStartTime = useSetAtom(startTimeAtom);
   const { enterFullscreen } = useFullscreen();
   const { lockOrientation } = useScreenOrientation();
+
+  // Publish the resolved index synchronously for screens without Suspense.
+  useEffect(() => {
+    setLevelIndexData(levelIndex);
+  }, [levelIndex, setLevelIndexData]);
 
   const handleLevelSelect = async (levelInfo: LevelIndexInfo, index: number) => {
     // Start audio context on first user interaction
@@ -35,12 +35,8 @@ function LevelList() {
 
     await enterFullscreen();
     await lockOrientation('landscape');
-    
-    // Reset game state before starting a new level
-    setPlayerState([0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    setCurrentStep(0);
-    setStartTime(0);
-    
+
+    // useGameLogic resets the session when it sees the new game screen.
     setSelectedLevelInfo(levelInfo);
     setCurrentLevelIndex(index);
     setScreen('game');
@@ -62,7 +58,6 @@ function LevelList() {
 }
 
 function LevelSelectScreen() {
-  useMenuKeyboard(); // Enable keyboard sounds on this screen
   const [currentScale, setCurrentScale] = useAtom(scaleAtom);
   const [customScaleInput, setCustomScaleInput] = useState('C2 D2 E2 G2 A2 C3 D3 E3 G3');
   const [showCustomInput, setShowCustomInput] = useState(false);

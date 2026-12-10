@@ -4,7 +4,6 @@ import { audioManager } from './lib/audio';
 import { screenAtom } from './atoms/gameAtoms';
 import GameContainer from './components/GameContainer';
 import { useGameLogic } from './hooks/useGameLogic';
-import { useGlobalAudio } from './hooks/useGlobalAudio';
 import { useEffect, useState } from 'react';
 import TouchOverlay from './components/TouchOverlay';
 import { useScreenOrientation } from './hooks/useScreenOrientation';
@@ -13,7 +12,6 @@ import { useFullscreen } from './hooks/useFullscreen';
 const isTouchDevice = () => 'ontouchstart' in window || navigator.maxTouchPoints > 0;
 
 function App() {
-  useGlobalAudio(); // Mount the global audio handler
   const { isFullscreen, toggleFullscreen } = useFullscreen();
   const { lockOrientation, unlockOrientation } = useScreenOrientation();
   const [screen, setScreen] = useAtom(screenAtom);

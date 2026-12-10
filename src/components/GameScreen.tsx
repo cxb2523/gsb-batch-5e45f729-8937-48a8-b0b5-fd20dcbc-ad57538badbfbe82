@@ -1,9 +1,14 @@
 import { useAtomValue } from 'jotai';
-import { currentLevelAtom, playerStateAtom, currentStepAtom, startTimeAtom } from '../atoms/gameAtoms';
+import {
+  levelDataAtom,
+  levelErrorAtom,
+  playerStateAtom,
+  currentStepAtom,
+  startTimeAtom,
+} from '../atoms/gameAtoms';
 import { useEffect, useState, Suspense } from 'react';
 import Dot from './Dot';
-
-const KEY_LABELS = ['A', 'S', 'D', 'F', 'SPACE', 'J', 'K', 'L', ';'];
+import { KEY_LABELS } from '../lib/keyboard';
 
 function Timer() {
   const startTime = useAtomValue(startTimeAtom);
@@ -38,16 +43,25 @@ function GameScreen() {
 }
 
 function GameContent() {
-  const currentLevel = useAtomValue(currentLevelAtom);
+  const levelData = useAtomValue(levelDataAtom);
+  const levelError = useAtomValue(levelErrorAtom);
   const playerState = useAtomValue(playerStateAtom);
   const currentStep = useAtomValue(currentStepAtom);
 
-  if (!currentLevel) {
-    // This should not happen due to Suspense, but as a fallback
-    return <div>Error: Level data is missing.</div>;
+  if (levelError) {
+    return (
+      <div className="text-center p-8 bg-red-500/20 rounded-lg">
+        <h2 className="text-2xl font-bold mb-4">Loading Failed</h2>
+        <p>{levelError}</p>
+      </div>
+    );
   }
 
-  const targetPattern = currentLevel.patterns[currentStep];
+  if (!levelData) {
+    return <div className="text-center p-8">Loading level...</div>;
+  }
+
+  const targetPattern = levelData.patterns[currentStep] ?? [];
 
   const renderDots = (pattern: number[], isPlayer: boolean) => {
     return pattern.map((isPressedValue, index) => (
@@ -64,7 +78,7 @@ function GameContent() {
   return (
     <section className="w-[90%] max-w-3xl p-5 rounded-2xl bg-black/10 backdrop-blur-lg border border-white/20">
       <header className="flex justify-between items-center mb-5">
-        <h2 className="text-2xl font-bold">{currentLevel.name}</h2>
+        <h2 className="text-2xl font-bold">{levelData.name}</h2>
         <Timer />
       </header>
 
@@ -93,7 +107,7 @@ function GameContent() {
       </div>
 
       <div className="text-center text-lg font-bold mt-5">
-        Step {currentStep + 1} / {currentLevel.patterns.length}
+        Step {currentStep + 1} / {levelData.patterns.length}
       </div>
     </section>
   );

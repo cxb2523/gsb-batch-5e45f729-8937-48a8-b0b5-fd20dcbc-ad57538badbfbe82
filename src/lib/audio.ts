@@ -1,10 +1,16 @@
 import * as Tone from 'tone';
+import { NOTE_BY_INDEX } from './keyboard';
 
-let polySynth: Tone.PolySynth;
-let reverb: Tone.Reverb;
+let polySynth: Tone.PolySynth | null = null;
+let reverb: Tone.Reverb | null = null;
 let audioInitialized = false;
+let initializing: Promise<void> | null = null;
 
-const KEYS = ['a', 's', 'd', 'f', ' ', 'j', 'k', 'l', ';'];
+// Notes currently sustaining. Guards against re-triggering the same pitch while
+// it is already held (keyboard key repeat, two fingers on the same zone).
+const heldNotes = new Set<string>();
+
+const KEYS = NOTE_BY_INDEX;
 
 export const scales = {
   'C Major Chord': ['C2', 'E2', 'G2', 'A2', 'C3', 'G3', 'A3', 'C4', 'E4'],
@@ -31,14 +37,33 @@ currentScale = buildScaleMap('C Major Scale');
 
 async function initializeAudio() {
   if (audioInitialized) return;
-  
-  await Tone.start();
-  reverb = new Tone.Reverb(0.7).toDestination();
-  polySynth = new Tone.PolySynth(Tone.Synth, {
-    volume: 10,
-  }).connect(reverb);
-  audioInitialized = true;
-  console.log('Audio context started and initialized.');
+  if (initializing) return initializing;
+
+  initializing = (async () => {
+    await Tone.start();
+    reverb = new Tone.Reverb(0.7).toDestination();
+    polySynth = new Tone.PolySynth(Tone.Synth, {
+      volume: 10,
+    }).connect(reverb);
+    audioInitialized = true;
+    console.log('Audio context started and initialized.');
+  })();
+
+  try {
+    await initializing;
+  } finally {
+    initializing = null;
+  }
+}
+
+function stopAllSound() {
+  heldNotes.clear();
+  if (!audioInitialized || !polySynth) return;
+  try {
+    polySynth.releaseAll(Tone.now());
+  } catch (error) {
+    console.warn('Failed to release all notes:', error);
+  }
 }
 
 export const audioManager = {
@@ -54,22 +79,19 @@ export const audioManager = {
     currentScale = scaleMap;
   },
   playNote: (key: string) => {
-    if (!audioInitialized) return;
+    if (!audioInitialized || !polySynth) return;
     const note = currentScale[key];
-    if (note) {
-      polySynth.triggerAttack(note, Tone.now());
-    }
+    if (!note || heldNotes.has(note)) return;
+    heldNotes.add(note);
+    polySynth.triggerAttack(note, Tone.now());
   },
   releaseNote: (key: string) => {
-    if (!audioInitialized) return;
+    if (!audioInitialized || !polySynth) return;
     const note = currentScale[key];
-    if (note) {
-      polySynth.triggerRelease(note, Tone.now());
-    }
+    if (!note || !heldNotes.has(note)) return;
+    heldNotes.delete(note);
+    polySynth.triggerRelease(note, Tone.now());
   },
-  releaseAll: () => {
-    if (!audioInitialized) return;
-    polySynth.releaseAll();
-  },
+  releaseAll: stopAllSound,
   isInitialized: () => audioInitialized,
 };

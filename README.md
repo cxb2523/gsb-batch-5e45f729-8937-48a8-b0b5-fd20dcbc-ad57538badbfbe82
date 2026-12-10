@@ -93,6 +93,27 @@
     ```bash
     bun run build
     ```
+5.  运行输入逻辑自检：
+    ```bash
+    bun run check
+    ```
+
+## 🎯 输入与关卡生命周期
+
+键盘与触屏共用同一条输入链路，判定、高亮和声音都从同一份“按下状态”派生，因此不会出现画面高亮与实际判定错位：
+
+```
+键盘监听 ─┐
+触屏覆盖层 ─┴─> inputEngine ──> useGameLogic
+                                ├─ 声音 (playNote / releaseNote)
+                                ├─ playerStateAtom（九宫格高亮）
+                                └─ 判定（currentStepAtom）
+```
+
+*   **多指与滑动**：每个触点按 `touch:<id>` 追踪，同一区域多指按下时只有全部松开才视为抬起；手指滑出有效区域立即判为释放，不会残留按下状态。同一事件批次内的多个触点会合并后再判定，和弦关卡可以一次按齐。
+*   **中断清理**：`touchcancel`、窗口失焦、页面隐藏（`pagehide` / `visibilitychange`）都会清空所有按下状态与持续发声；页面隐藏期间不计入用时。
+*   **计时与步骤**：每次开始或重开都会把步骤归零，计时只在第一次有效按键时启动；切换关卡时先清空上一关状态，过期的关卡加载响应会被丢弃。
+*   **无累积开销**：关卡数据按文件缓存，重复进出关卡不会重复请求，按键到画面反馈的延迟不随进入次数增长。
 
 ## 📂 项目结构
 
@@ -101,7 +122,7 @@ src
 ├── atoms/         # Jotai atoms (全局状态)
 ├── components/    # React 组件
 ├── hooks/         # 自定义 React Hooks
-├── lib/           # 核心库 (例如 audio.ts)
+├── lib/           # 核心库 (inputEngine.ts / audio.ts / levelData.ts)
 └── App.tsx        # 应用主入口
 ```
 

@@ -1,111 +1,107 @@
-import { useState, useRef, useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
+import { useAtomValue } from 'jotai';
+import { playerStateAtom } from '../atoms/gameAtoms';
+import { inputEngine } from '../lib/inputEngine';
 
-const KEY_MAP: Record<number, string> = {
-  0: 'KeyA', 1: 'KeyS', 2: 'KeyD', 3: 'KeyF',
-  4: 'KeyJ', 5: 'KeyK', 6: 'KeyL', 7: 'Semicolon',
-  8: 'Space',
-};
-
-function dispatchKeyEvent(code: string, type: 'keydown' | 'keyup') {
-  window.dispatchEvent(new KeyboardEvent(type, { code, bubbles: true }));
-}
-
+/**
+ * Full-screen touch surface.
+ *
+ * It reports raw press/move/release transitions to the shared input engine and
+ * renders highlight from the same `playerStateAtom` the judgment uses, so a
+ * finger can never be shown as pressed on one key while a different key is
+ * actually being judged.
+ */
 function TouchOverlay() {
-  const [pressedZones, setPressedZones] = useState(Array(9).fill(false));
+  const playerState = useAtomValue(playerStateAtom);
   const zoneRefs = useRef<(HTMLDivElement | null)[]>([]);
-  const touchToZoneMap = useRef<Map<number, number>>(new Map());
   const overlayRef = useRef<HTMLDivElement>(null);
+  const touchToZoneMap = useRef<Map<number, number>>(new Map());
 
   const getZoneIndexFromCoordinates = useCallback((x: number, y: number) => {
     for (let i = 0; i < zoneRefs.current.length; i++) {
       const node = zoneRefs.current[i];
-      if (node) {
-        const rect = node.getBoundingClientRect();
-        if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
-          return i;
-        }
+      if (!node) continue;
+      const rect = node.getBoundingClientRect();
+      if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
+        return i;
       }
     }
     return -1;
   }, []);
 
+  const releaseTouch = useCallback((identifier: number) => {
+    if (!touchToZoneMap.current.has(identifier)) return;
+    touchToZoneMap.current.delete(identifier);
+    inputEngine.release(`touch:${identifier}`);
+  }, []);
+
   useEffect(() => {
     const overlayNode = overlayRef.current;
     if (!overlayNode) return;
+    const touchMap = touchToZoneMap.current;
 
     const handleTouchStart = (e: TouchEvent) => {
       e.preventDefault();
-      setPressedZones(currentPressed => {
-        const nextPressed = [...currentPressed];
-        for (const touch of Array.from(e.changedTouches)) {
-          const zoneIndex = getZoneIndexFromCoordinates(touch.clientX, touch.clientY);
-          if (zoneIndex !== -1 && !touchToZoneMap.current.has(touch.identifier)) {
-            touchToZoneMap.current.set(touch.identifier, zoneIndex);
-            dispatchKeyEvent(KEY_MAP[zoneIndex], 'keydown');
-            nextPressed[zoneIndex] = true;
-          }
-        }
-        return nextPressed;
-      });
+      // Only new touches in this event; a finger already down keeps its zone.
+      for (const touch of Array.from(e.touches)) {
+        if (touchMap.has(touch.identifier)) continue;
+        const zoneIndex = getZoneIndexFromCoordinates(touch.clientX, touch.clientY);
+        if (zoneIndex === -1) continue;
+        touchMap.set(touch.identifier, zoneIndex);
+        inputEngine.press(`touch:${touch.identifier}`, zoneIndex);
+      }
     };
 
     const handleTouchMove = (e: TouchEvent) => {
       e.preventDefault();
-      setPressedZones(currentPressed => {
-        const nextPressed = [...currentPressed];
-        for (const touch of Array.from(e.changedTouches)) {
-          const oldZoneIndex = touchToZoneMap.current.get(touch.identifier);
-          const newZoneIndex = getZoneIndexFromCoordinates(touch.clientX, touch.clientY);
+      for (const touch of Array.from(e.touches)) {
+        const oldZoneIndex = touchMap.get(touch.identifier);
+        const newZoneIndex = getZoneIndexFromCoordinates(touch.clientX, touch.clientY);
 
-          if (oldZoneIndex !== newZoneIndex) {
-            // Release the old key
-            if (oldZoneIndex !== undefined) {
-              dispatchKeyEvent(KEY_MAP[oldZoneIndex], 'keyup');
-              nextPressed[oldZoneIndex] = false;
-            }
-            // Press the new key
-            if (newZoneIndex !== -1) {
-              touchToZoneMap.current.set(touch.identifier, newZoneIndex);
-              dispatchKeyEvent(KEY_MAP[newZoneIndex], 'keydown');
-              nextPressed[newZoneIndex] = true;
-            } else {
-              // Finger moved out of any valid zone
-              touchToZoneMap.current.delete(touch.identifier);
-            }
+        if (oldZoneIndex === undefined) {
+          // Finger entered the surface from outside a zone and is over one now.
+          if (newZoneIndex !== -1) {
+            touchMap.set(touch.identifier, newZoneIndex);
+            inputEngine.press(`touch:${touch.identifier}`, newZoneIndex);
           }
+          continue;
         }
-        return nextPressed;
-      });
+
+        if (oldZoneIndex === newZoneIndex) continue;
+
+        if (newZoneIndex === -1) {
+          // Slid out of every valid zone: treat as a release, not a stale press.
+          releaseTouch(touch.identifier);
+        } else {
+          touchMap.set(touch.identifier, newZoneIndex);
+          // Releases the old key and presses the new one atomically.
+          inputEngine.move(`touch:${touch.identifier}`, newZoneIndex);
+        }
+      }
     };
 
     const handleTouchEndOrCancel = (e: TouchEvent) => {
       e.preventDefault();
-      setPressedZones(currentPressed => {
-        const nextPressed = [...currentPressed];
-        for (const touch of Array.from(e.changedTouches)) {
-          const zoneIndex = touchToZoneMap.current.get(touch.identifier);
-          if (zoneIndex !== undefined) {
-            touchToZoneMap.current.delete(touch.identifier);
-            dispatchKeyEvent(KEY_MAP[zoneIndex], 'keyup');
-            nextPressed[zoneIndex] = false;
-          }
-        }
-        return nextPressed;
-      });
+      for (const touch of Array.from(e.changedTouches)) {
+        releaseTouch(touch.identifier);
+      }
     };
 
-    overlayNode.addEventListener('touchstart', handleTouchStart as EventListener, { passive: false });
-    overlayNode.addEventListener('touchmove', handleTouchMove as EventListener, { passive: false });
-    overlayNode.addEventListener('touchend', handleTouchEndOrCancel as EventListener, { passive: false });
-    overlayNode.addEventListener('touchcancel', handleTouchEndOrCancel as EventListener, { passive: false });
+    overlayNode.addEventListener('touchstart', handleTouchStart, { passive: false });
+    overlayNode.addEventListener('touchmove', handleTouchMove, { passive: false });
+    overlayNode.addEventListener('touchend', handleTouchEndOrCancel, { passive: false });
+    overlayNode.addEventListener('touchcancel', handleTouchEndOrCancel, { passive: false });
 
     return () => {
-      overlayNode.removeEventListener('touchstart', handleTouchStart as EventListener);
-      overlayNode.removeEventListener('touchmove', handleTouchMove as EventListener);
-      overlayNode.removeEventListener('touchend', handleTouchEndOrCancel as EventListener);
-      overlayNode.removeEventListener('touchcancel', handleTouchEndOrCancel as EventListener);
+      overlayNode.removeEventListener('touchstart', handleTouchStart);
+      overlayNode.removeEventListener('touchmove', handleTouchMove);
+      overlayNode.removeEventListener('touchend', handleTouchEndOrCancel);
+      overlayNode.removeEventListener('touchcancel', handleTouchEndOrCancel);
+      // Leaving the game screen must not leave any finger "held" inside the engine.
+      touchMap.clear();
+      inputEngine.releaseAll('touch:');
     };
-  }, [getZoneIndexFromCoordinates]);
+  }, [getZoneIndexFromCoordinates, releaseTouch]);
 
   return (
     <div
@@ -117,17 +113,17 @@ function TouchOverlay() {
         {Array.from({ length: 8 }).map((_, i) => (
           <div
             key={i}
-            ref={el => { zoneRefs.current[i] = el; }}
+            ref={(el) => { zoneRefs.current[i] = el; }}
             className={`flex-1 h-full border-r border-white/10 ${
-              pressedZones[i] ? 'bg-white/30' : 'bg-transparent'
+              playerState[i] === 1 ? 'bg-white/30' : 'bg-transparent'
             } transition-colors duration-200`}
           />
         ))}
       </div>
       <div
-        ref={el => { zoneRefs.current[8] = el; }}
+        ref={(el) => { zoneRefs.current[8] = el; }}
         className={`h-1/5 border-t border-white/10 ${
-          pressedZones[8] ? 'bg-white/30' : 'bg-transparent'
+          playerState[8] === 1 ? 'bg-white/30' : 'bg-transparent'
         } transition-colors duration-200`}
       />
     </div>
