@@ -61,6 +61,14 @@ export function StrudelEditor() {
   useEffect(() => { composeModeRef.current = composeMode; }, [composeMode]);
   useEffect(() => () => { if (clearTimerRef.current) clearTimeout(clearTimerRef.current); }, []);
 
+  /* The voice engine is a module singleton shared by MIDI and the on-screen
+   * keyboard. When this editor surface unmounts (route change, file/workspace
+   * teardown), release every managed voice and fence pending async loads so
+   * no sounding unit is left behind a destroyed UI. */
+  useEffect(() => () => {
+    window.__lmcStopAllNotes?.();
+  }, []);
+
   const getView = useCallback(() => viewRef.current, []);
   const { midiConnected, midiDeviceName } = useMidiDeviceProfile();
 

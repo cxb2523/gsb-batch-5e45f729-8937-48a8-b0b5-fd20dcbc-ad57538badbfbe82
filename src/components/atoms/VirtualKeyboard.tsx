@@ -87,6 +87,16 @@ function VirtualKeyboard({
   const [internalPressed, setInternalPressed] = useState<Set<number>>(new Set())
   const containerRef = useRef<HTMLDivElement>(null)
 
+  /* Mirror of internalPressed for event handlers and blur/unmount cleanup
+   * without stale React state closures. */
+  const pressedNotesRef = useRef<Set<number>>(new Set())
+  /** Physical QWERTY key → MIDI note triggered at press time (octave-safe). */
+  const heldKeysRef = useRef<Map<string, number>>(new Map())
+  const onNoteOffRef = useRef(onNoteOff)
+  useEffect(() => {
+    onNoteOffRef.current = onNoteOff
+  }, [onNoteOff])
+
   /* Set of all currently lit notes — internal presses ∪ external activeNotes */
   const litNotes = useMemo(() => {
     const s = new Set(internalPressed)
@@ -128,6 +138,7 @@ function VirtualKeyboard({
   /* ── Note trigger helpers ── */
   const triggerNoteOn = useCallback(
     (note: number, velocity: number) => {
+      pressedNotesRef.current.add(note)
       setInternalPressed((prev) => {
         if (prev.has(note)) return prev
         const next = new Set(prev)
@@ -141,6 +152,7 @@ function VirtualKeyboard({
 
   const triggerNoteOff = useCallback(
     (note: number) => {
+      pressedNotesRef.current.delete(note)
       setInternalPressed((prev) => {
         if (!prev.has(note)) return prev
         const next = new Set(prev)
@@ -151,6 +163,41 @@ function VirtualKeyboard({
     },
     [onNoteOff]
   )
+
+  /* Release every note this keyboard currently holds — used when the window
+   * loses focus / the page hides (a keyup can be missed during Alt-Tab or
+   * when the OS steals focus) and on unmount. Idempotent and safe to call
+   * from event handlers or cleanup. */
+  const releaseAllPressed = useCallback(() => {
+    const notes = Array.from(pressedNotesRef.current)
+    const qwertyNotes = Array.from(heldKeysRef.current.values())
+    pressedNotesRef.current.clear()
+    heldKeysRef.current.clear()
+    if (notes.length > 0) {
+      setInternalPressed((prev) => {
+        if (prev.size === 0) return prev
+        const next = new Set(prev)
+        for (const note of notes) next.delete(note)
+        return next
+      })
+      for (const note of notes) {
+        try {
+          onNoteOffRef.current(note)
+        } catch {
+          /* A consumer callback must never break the keyboard's own cleanup */
+        }
+      }
+    }
+    /* QWERTY keys whose note was already released through triggerNoteOff are
+     * no longer in pressedNotesRef; the map values give their exact pitches
+     * (computed with the octave at press time). */
+    for (const note of qwertyNotes) {
+      if (notes.includes(note)) continue
+      try {
+        onNoteOffRef.current(note)
+      } catch { /* ignore */ }
+    }
+  }, [])
 
   /* ── Pointer handlers (mouse + touch via Pointer Events) ──
    * Velocity derives from Y position within the key — top = soft, bottom = loud.
@@ -182,16 +229,35 @@ function VirtualKeyboard({
   const handlePointerLeave = useCallback(
     (note: number) => () => {
       /* Only release if it was actually pressed via pointer (not via QWERTY) */
-      if (internalPressed.has(note)) triggerNoteOff(note)
+      if (pressedNotesRef.current.has(note)) triggerNoteOff(note)
     },
-    [internalPressed, triggerNoteOff]
+    [triggerNoteOff]
   )
+
+  /* ── Focus / visibility safety ──
+   * Release everything when the window loses focus or the page is hidden:
+   * a keyup/pointerup can be swallowed by an OS focus switch, which would
+   * otherwise leave the engine voice held until its watchdog timeout. The
+   * cleanup also releases held notes when the keyboard unmounts. */
+  useEffect(() => {
+    const handleWindowBlur = () => releaseAllPressed()
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') releaseAllPressed()
+    }
+    window.addEventListener('blur', handleWindowBlur)
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+    return () => {
+      window.removeEventListener('blur', handleWindowBlur)
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+      releaseAllPressed()
+    }
+  }, [releaseAllPressed])
 
   /* ── QWERTY keyboard binding ──
    * Listens at window level so the user can play without focusing the keyboard.
-   * Holds repeated keydown events get suppressed via the heldKeys set. */
-  const heldKeysRef = useRef<Set<string>>(new Set())
-
+   * Holds repeated keydown events get suppressed via the held-keys map, which
+   * records the exact MIDI note triggered for each physical key (so an octave
+   * shift while holding still releases the right pitch on keyup). */
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       /* Skip when the user is typing in an input/textarea/contenteditable */
@@ -206,18 +272,20 @@ function VirtualKeyboard({
       const pitch = QWERTY_MAP[key]
       if (pitch === undefined) return
       if (heldKeysRef.current.has(key)) return
-      heldKeysRef.current.add(key)
       const note = midiNote(baseOctave, pitch)
+      heldKeysRef.current.set(key, note)
       /* Default velocity for keyboard — comfortably loud */
       triggerNoteOn(note, 0.8)
     }
 
     const handleKeyUp = (e: KeyboardEvent) => {
       const key = e.key.toLowerCase()
-      const pitch = QWERTY_MAP[key]
-      if (pitch === undefined) return
+      /* Only release a pitch this listener actually triggered: a keyup for a
+       * QWERTY key pressed while focus was in the editor (keydown was ignored)
+       * must not stop an unrelated held note of the same pitch. */
+      const note = heldKeysRef.current.get(key)
+      if (note === undefined) return
       heldKeysRef.current.delete(key)
-      const note = midiNote(baseOctave, pitch)
       triggerNoteOff(note)
     }
 

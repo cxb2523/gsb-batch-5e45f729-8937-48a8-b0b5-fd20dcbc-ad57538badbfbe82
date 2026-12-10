@@ -81,4 +81,35 @@ describe('VirtualKeyboard', () => {
     render(<VirtualKeyboard onNoteOn={() => {}} onNoteOff={() => {}} />)
     expect(screen.getByRole('group', { name: /piano keyboard/i })).toBeInTheDocument()
   })
+
+  it('releases a QWERTY-held note when the window loses focus', () => {
+    const onNoteOn = vi.fn()
+    const onNoteOff = vi.fn()
+    render(<VirtualKeyboard startOctave={3} onNoteOn={onNoteOn} onNoteOff={onNoteOff} />)
+    fireEvent.keyDown(window, { key: 'a' })
+    expect(onNoteOn).toHaveBeenCalledWith(48, expect.any(Number))
+
+    fireEvent.blur(window)
+    expect(onNoteOff).toHaveBeenCalledWith(48)
+  })
+
+  it('ignores a keyup for a QWERTY key that this keyboard never triggered', () => {
+    const onNoteOff = vi.fn()
+    render(<VirtualKeyboard startOctave={3} onNoteOn={() => {}} onNoteOff={onNoteOff} />)
+    /* Simulates releasing 'a' after typing in the editor (keydown was skipped). */
+    fireEvent.keyUp(window, { key: 'a' })
+    expect(onNoteOff).not.toHaveBeenCalled()
+  })
+
+  it('suppresses auto-repeat keydown and releases once on keyup', () => {
+    const onNoteOn = vi.fn()
+    const onNoteOff = vi.fn()
+    render(<VirtualKeyboard startOctave={3} onNoteOn={onNoteOn} onNoteOff={onNoteOff} />)
+    fireEvent.keyDown(window, { key: 'a' })
+    fireEvent.keyDown(window, { key: 'a' })
+    expect(onNoteOn).toHaveBeenCalledTimes(1)
+    fireEvent.keyUp(window, { key: 'a' })
+    expect(onNoteOff).toHaveBeenCalledTimes(1)
+    expect(onNoteOff).toHaveBeenCalledWith(48)
+  })
 })

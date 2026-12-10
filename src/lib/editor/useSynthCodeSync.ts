@@ -243,6 +243,9 @@ export function useSynthCodeSync({
   const handleSelectPreset = useCallback((preset: SynthPreset) => {
     updateSynthParams(preset.params)
     setSynthActivePresetId(preset.id)
+    /* Push immediately so a timbre switch retires held voices on the old
+     * source synchronously; the store-effect push below is a no-op repeat. */
+    window.__lmcSetSynthParams?.(preset.params as unknown as Record<string, unknown>)
     const view = getView()
     if (!view || activeFileId === undefined) return
     const currentCode = view.state.doc.toString()
@@ -255,6 +258,9 @@ export function useSynthCodeSync({
   const handlePreviewPreset = useCallback((preset: SynthPreset) => {
     updateSynthParams(preset.params)
     setSynthActivePresetId(preset.id)
+    /* Apply the preset's timbre/filter/FX before the audition note so the
+     * preview reflects the selected sound instead of the previous params. */
+    window.__lmcSetSynthParams?.(preset.params as unknown as Record<string, unknown>)
     window.__lmcPlayNote?.(60, 0.75)
   }, [updateSynthParams, setSynthActivePresetId])
 

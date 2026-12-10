@@ -13,6 +13,19 @@
         and /dirt-samples/* proxy) with root-pitch detection
    Routes every voice through:
      Per-voice BiquadFilter -> ADSR Gain -> Shared FX Bus -> MasterGain
+
+   Lifecycle invariants (kept explicit so live playing stays self-consistent):
+     • Every hold note-on owns a monotonic PressSession per MIDI pitch.
+       A note-off, a newer re-press, a timbre switch, or stop-all marks the
+       press dead; an async sound/sample load that resolves afterwards is
+       discarded (its nodes are torn down) and never starts a voice.
+     • Switching the source timbre while keys are held gracefully releases
+       every held voice on the old source (using the NEW release time) and
+       fences in-flight loads of the old spec — old voices never linger.
+     • The voice registry is bounded: the polyphony cap steals the oldest
+       active voice, a hard ceiling reaps release tails, and every released
+       voice has both the source 'ended' callback and a wall-clock reaper
+       that disconnects its nodes. No timer or AudioNode survives a voice.
    ────────────────────────────────────────────────────────── */
 
 import { getMasterGain, getSharedContext } from './context'
@@ -31,26 +44,50 @@ export interface PlaySynthNoteOptions {
 }
 
 const MAX_POLYPHONY = 16
+/** Hard ceiling on live voice records (active voices + release tails). */
+const MAX_LIVE_VOICES = 48
 const MAX_CACHED_SAMPLES = 64
 const STUCK_NOTE_TIMEOUT_MS = 8000
-const STALE_ASYNC_LOAD_MS = 350
+/** Extra wall-clock margin after the scheduled stop before forced teardown. */
+const REAPER_TAIL_MARGIN_MS = 80
 
 let currentParams: SynthParams = { ...DEFAULT_SYNTH_PARAMS }
 
+/**
+ * A single physical key press (hold=true note-on). The session is the
+ * generation fence for asynchronous timbre resources: async loads capture
+ * their press and only start a voice while the session is still the latest
+ * live press for its pitch.
+ */
+interface NotePress {
+  id: number
+  pitch: number
+  live: boolean
+}
+
 interface ActiveVoice {
   id: number
+  pressId: number | null
   midiNote: number
+  /** True for keyboard/MIDI held notes; false for short audition one-shots. */
+  hold: boolean
   ac: AudioContext
+  source: BuiltSource
+  filter: BiquadFilterNode
   envGain: GainNode
   stopSource: (when: number) => void
-  cleanupNodes: () => void
   released: boolean
+  cleaned: boolean
   safetyTimer: ReturnType<typeof setTimeout> | null
+  reaperTimer: ReturnType<typeof setTimeout> | null
 }
 
 let nextVoiceId = 1
+let nextPressId = 1
+/** All voice records that have not yet been torn down (active + releasing). */
 const activeVoices = new Map<number, ActiveVoice>()
-const pendingAsyncNoteOff = new Map<number, number>()
+/** Latest still-open press per MIDI pitch — the async cancellation fence. */
+const latestPressByPitch = new Map<number, NotePress>()
 
 interface EffectsBus {
   input: GainNode
@@ -72,17 +109,40 @@ const effectsBusByCtx = new WeakMap<AudioContext, EffectsBus>()
 let dirtManifestPromise: Promise<Record<string, string[]>> | null = null
 const decodedSampleCache = new Map<string, Promise<AudioBuffer | null>>()
 
-/** Reset module caches cleanly — intended for isolated Vitest specs only. */
+/** Reset module caches and all live voices cleanly — intended for isolated Vitest specs only. */
 export function __resetSynthVoiceEngineForTests(): void {
   stopAllSynthNotes()
+  for (const voice of [...activeVoices.values()]) cleanupVoice(voice)
+  activeVoices.clear()
+  latestPressByPitch.clear()
+  nextVoiceId = 1
+  nextPressId = 1
   currentParams = { ...DEFAULT_SYNTH_PARAMS }
-  pendingAsyncNoteOff.clear()
   dirtManifestPromise = null
   decodedSampleCache.clear()
 }
 
 export function getVoiceEngineParams(): SynthParams {
   return { ...currentParams }
+}
+
+/** Number of voices still in their active (attack/sustain/held) phase. */
+export function getActiveVoiceCount(): number {
+  let count = 0
+  for (const voice of activeVoices.values()) {
+    if (!voice.released && !voice.cleaned) count += 1
+  }
+  return count
+}
+
+/** Total live voice records, including release tails awaiting teardown. */
+export function getManagedVoiceCount(): number {
+  return activeVoices.size
+}
+
+/** Number of hold presses that have not yet received a matching note-off. */
+export function getLivePressCount(): number {
+  return latestPressByPitch.size
 }
 
 export function setVoiceEngineParams(patch: Partial<SynthParams>): SynthParams {
@@ -92,12 +152,22 @@ export function setVoiceEngineParams(patch: Partial<SynthParams>): SynthParams {
   } else if (patch.sound && !patch.oscillator && isBasicWaveform(patch.sound)) {
     normalized.oscillator = patch.sound
   }
-  currentParams = clampSynthParams(normalized, currentParams)
+  const nextParams = clampSynthParams(normalized, currentParams)
+  const soundChanged = nextParams.sound !== currentParams.sound
+  currentParams = nextParams
+
   const ac = safeGetExistingCtx()
   if (ac) {
     const bus = effectsBusByCtx.get(ac)
     if (bus) syncEffectsBus(ac, bus, currentParams)
+    updateLiveVoiceFilters(currentParams)
   }
+
+  /* A source/timbre change is a lifecycle event for everything currently held
+   * on the old source: tail those voices out and cancel loads of the old spec.
+   * Continuous shaping params (filter/ADSR/FX) do not trigger this path. */
+  if (soundChanged) retireHeldVoicesForTimbreChange()
+
   return getVoiceEngineParams()
 }
 
@@ -149,6 +219,53 @@ function toBiquadType(ft: SynthParams['filterType']): BiquadFilterType {
 
 export function midiToFreq(note: number): number {
   return 440 * Math.pow(2, (note - 69) / 12)
+}
+
+/**
+ * Apply live filter parameter changes to voices that are still active.
+ * New notes already snapshot the params at creation; this keeps knob/CC
+ * movements audible on notes the player is currently holding.
+ */
+function updateLiveVoiceFilters(params: SynthParams): void {
+  const cutoff = Math.max(20, Math.min(20000, params.filterCutoff))
+  const q = 0.5 + Math.max(0, Math.min(1, params.filterResonance)) * 19.5
+  for (const voice of activeVoices.values()) {
+    if (voice.released || voice.cleaned) continue
+    try {
+      voice.filter.type = toBiquadType(params.filterType)
+      const freq = voice.filter.frequency
+      if (typeof freq.setTargetAtTime === 'function') {
+        freq.setTargetAtTime(cutoff, voice.ac.currentTime, 0.02)
+      } else {
+        freq.value = cutoff
+      }
+      const qParam = voice.filter.Q
+      if (qParam) {
+        if (typeof qParam.setTargetAtTime === 'function') {
+          qParam.setTargetAtTime(q, voice.ac.currentTime, 0.02)
+        } else {
+          qParam.value = q
+        }
+      }
+    } catch {
+      /* A node may already be torn down — the voice cleanup path owns it. */
+    }
+  }
+}
+
+/**
+ * Timbre switch while keys are held: release every held voice on the previous
+ * source with the NEW release tail, and fence every in-flight hold press so
+ * asynchronous loads of the old sound can never start after the switch.
+ */
+function retireHeldVoicesForTimbreChange(): void {
+  for (const voice of [...activeVoices.values()]) {
+    if (voice.hold && !voice.released && !voice.cleaned) {
+      releaseVoice(voice, currentParams.release)
+    }
+  }
+  for (const press of latestPressByPitch.values()) press.live = false
+  latestPressByPitch.clear()
 }
 
 function makeDriveCurve(amount: number): Float32Array<ArrayBuffer> {
@@ -494,6 +611,28 @@ function createBufferBuiltSource(
   }
 }
 
+/**
+ * Tear down every node and timer owned by a voice exactly once and remove it
+ * from the registry. Safe to call from the 'ended' event, the reaper timer,
+ * a failed release, or the test reset.
+ */
+function cleanupVoice(voice: ActiveVoice): void {
+  if (voice.cleaned) return
+  voice.cleaned = true
+  if (voice.safetyTimer) {
+    clearTimeout(voice.safetyTimer)
+    voice.safetyTimer = null
+  }
+  if (voice.reaperTimer) {
+    clearTimeout(voice.reaperTimer)
+    voice.reaperTimer = null
+  }
+  activeVoices.delete(voice.id)
+  try { voice.source.cleanup() } catch { /* node already gone */ }
+  try { voice.filter.disconnect() } catch { /* ignore */ }
+  try { voice.envGain.disconnect() } catch { /* ignore */ }
+}
+
 function scheduleVoiceStart(
   ac: AudioContext,
   midiNote: number,
@@ -501,7 +640,35 @@ function scheduleVoiceStart(
   params: SynthParams,
   source: BuiltSource,
   hold: boolean,
+  press: NotePress | null,
 ): ActiveVoice {
+  /* Polyphony cap — count only voices still in their active phase. Steal the
+   * oldest active voice; scheduling its release flips it to released and the
+   * reaper/ended path reclaims its nodes shortly after. */
+  let activeCount = 0
+  let oldestActive: ActiveVoice | null = null
+  for (const candidate of activeVoices.values()) {
+    if (!candidate.released && !candidate.cleaned) {
+      activeCount += 1
+      if (!oldestActive) oldestActive = candidate
+    }
+  }
+  if (activeCount >= MAX_POLYPHONY && oldestActive) {
+    releaseVoice(oldestActive, 0.03)
+  }
+
+  /* Hard registry ceiling — under a pathological burst (or a mock AudioContext
+   * that never delivers 'ended'), force-reclaim the oldest release tail so
+   * the map and the node graph cannot grow without bound. */
+  if (activeVoices.size >= MAX_LIVE_VOICES) {
+    for (const candidate of activeVoices.values()) {
+      if (candidate.released) {
+        cleanupVoice(candidate)
+        break
+      }
+    }
+  }
+
   const bus = getOrCreateEffectsBus(ac)
   const filter = ac.createBiquadFilter()
   filter.type = toBiquadType(params.filterType)
@@ -524,37 +691,25 @@ function scheduleVoiceStart(
   filter.connect(envGain)
   envGain.connect(bus.input)
 
-  /* Enforce polyphony cap by quickly releasing oldest active voice */
-  if (activeVoices.size >= MAX_POLYPHONY) {
-    const oldest = activeVoices.values().next().value
-    if (oldest) releaseVoice(oldest, 0.03)
-  }
-
   const id = nextVoiceId++
-  const cleanupNodes = () => {
-    if (voice.safetyTimer) {
-      clearTimeout(voice.safetyTimer)
-      voice.safetyTimer = null
-    }
-    activeVoices.delete(id)
-    source.cleanup()
-    try { filter.disconnect() } catch { /* ignore */ }
-    try { envGain.disconnect() } catch { /* ignore */ }
-  }
-
   const voice: ActiveVoice = {
     id,
+    pressId: press?.id ?? null,
     midiNote,
+    hold,
     ac,
+    source,
+    filter,
     envGain,
     stopSource: source.stop,
-    cleanupNodes,
     released: false,
+    cleaned: false,
     safetyTimer: null,
+    reaperTimer: null,
   }
 
   source.bindEnded(() => {
-    cleanupNodes()
+    cleanupVoice(voice)
   })
 
   activeVoices.set(id, voice)
@@ -566,7 +721,10 @@ function scheduleVoiceStart(
     releaseVoiceAt(voice, params.release, holdUntil)
   } else {
     voice.safetyTimer = setTimeout(() => {
-      releaseVoice(voice, params.release)
+      voice.safetyTimer = null
+      if (!voice.cleaned && !voice.released) {
+        releaseVoice(voice, params.release)
+      }
     }, STUCK_NOTE_TIMEOUT_MS)
   }
 
@@ -574,7 +732,7 @@ function scheduleVoiceStart(
 }
 
 function releaseVoiceAt(voice: ActiveVoice, releaseSeconds: number, startAt: number): void {
-  if (voice.released) return
+  if (voice.released || voice.cleaned) return
   voice.released = true
   if (voice.safetyTimer) {
     clearTimeout(voice.safetyTimer)
@@ -593,12 +751,28 @@ function releaseVoiceAt(voice: ActiveVoice, releaseSeconds: number, startAt: num
     g.exponentialRampToValueAtTime(0.0001, startAt + rel)
     voice.stopSource(stopAt)
   } catch {
-    voice.cleanupNodes()
+    cleanupVoice(voice)
+    return
   }
+
+  /* Deterministic reaper. Real AudioContext fires the source 'ended' event at
+   * stopAt and cleanup runs there; this timer is the backstop for environments
+   * where that event is absent (test doubles, unusual teardown races). It is
+   * always cleared by cleanupVoice, so no timer outlives its voice. */
+  const delayMs = Math.max(32, (stopAt - ac.currentTime) * 1000 + REAPER_TAIL_MARGIN_MS)
+  if (voice.reaperTimer) clearTimeout(voice.reaperTimer)
+  voice.reaperTimer = setTimeout(() => {
+    voice.reaperTimer = null
+    cleanupVoice(voice)
+  }, delayMs)
 }
 
 function releaseVoice(voice: ActiveVoice, releaseSeconds: number): void {
   releaseVoiceAt(voice, releaseSeconds, voice.ac.currentTime)
+}
+
+function isPressLive(press: NotePress): boolean {
+  return press.live && latestPressByPitch.get(press.pitch) === press
 }
 
 async function resolveAndPlayAsyncSound(
@@ -609,56 +783,59 @@ async function resolveAndPlayAsyncSound(
   spec: { name: string; index: number },
   explicitIndex: number | null,
   hold: boolean,
-  requestedAt: number,
+  press: NotePress | null,
 ): Promise<void> {
   let built: BuiltSource | null = null
 
-  const gmFonts = FLUID_GM_PRESETS[spec.name]
-  if (gmFonts && gmFonts.length > 0) {
-    try {
-      const { getFontBufferSource, setSoundfontUrl } = await import('@strudel/soundfonts')
-      setSoundfontUrl(getDefaultSoundfontBaseUrl())
-      const presetFile = gmFonts[spec.index % gmFonts.length]
-      const bufSource = await getFontBufferSource(presetFile, { note: midiNote }, ac)
-      built = createBufferBuiltSource(bufSource, bufSource.playbackRate?.value ?? 1)
-    } catch {
-      built = null
-    }
-  } else {
-    const manifest = await getDirtManifest()
-    const files = manifest[spec.name]
-    if (files && files.length > 0) {
-      const candidate = selectSampleCandidate(files, explicitIndex, midiNote)
-      const audioBuf = await loadSampleBuffer(ac, candidate.path)
-      if (audioBuf) {
-        const src = ac.createBufferSource()
-        src.buffer = audioBuf
-        const rate = Math.pow(2, (midiNote - candidate.rootMidi) / 12)
-        built = createBufferBuiltSource(src, rate)
+  try {
+    const gmFonts = FLUID_GM_PRESETS[spec.name]
+    if (gmFonts && gmFonts.length > 0) {
+      try {
+        const { getFontBufferSource, setSoundfontUrl } = await import('@strudel/soundfonts')
+        setSoundfontUrl(getDefaultSoundfontBaseUrl())
+        const presetFile = gmFonts[spec.index % gmFonts.length]
+        const bufSource = await getFontBufferSource(presetFile, { note: midiNote }, ac)
+        built = createBufferBuiltSource(bufSource, bufSource.playbackRate?.value ?? 1)
+      } catch {
+        built = null
+      }
+    } else {
+      const manifest = await getDirtManifest()
+      const files = manifest[spec.name]
+      if (files && files.length > 0) {
+        const candidate = selectSampleCandidate(files, explicitIndex, midiNote)
+        const audioBuf = await loadSampleBuffer(ac, candidate.path)
+        if (audioBuf) {
+          const src = ac.createBufferSource()
+          src.buffer = audioBuf
+          const rate = Math.pow(2, (midiNote - candidate.rootMidi) / 12)
+          built = createBufferBuiltSource(src, rate)
+        }
       }
     }
+  } catch {
+    built = null
   }
 
-  /* Check if user already released the key while an async soundfont/sample finished fetching */
-  const noteOffAt = pendingAsyncNoteOff.get(midiNote)
-  if (hold && noteOffAt !== undefined && noteOffAt >= requestedAt) {
-    pendingAsyncNoteOff.delete(midiNote)
-    if (Date.now() - requestedAt > STALE_ASYNC_LOAD_MS) {
-      built?.cleanup()
-      return
-    }
-    const source = built ?? createOscillatorSource(ac, midiNote, params.oscillator)
-    scheduleVoiceStart(ac, midiNote, velocity, params, source, false)
+  /* Cancellation fence: a hold press released (or superseded / retired by a
+   * timbre switch / stop-all) while the resource was loading must never start
+   * a voice. Tear down the freshly built source so no unmanaged node remains. */
+  if (press && !isPressLive(press)) {
+    built?.cleanup()
     return
   }
 
   const finalSource = built ?? createOscillatorSource(ac, midiNote, params.oscillator)
-  scheduleVoiceStart(ac, midiNote, velocity, params, finalSource, hold)
+  scheduleVoiceStart(ac, midiNote, velocity, params, finalSource, hold, press)
 }
 
 /**
  * Play a polyphonic note using the active SynthParams sound source,
  * biquad filter, ADSR envelope, and shared effects bus.
+ *
+ * `hold: true` (keyboard/MIDI) registers a cancellable press session and
+ * sustains until {@link stopSynthNote}; the default (`hold: false`) is a
+ * self-releasing audition note.
  */
 export function playSynthNote(
   midiNote: number,
@@ -670,45 +847,63 @@ export function playSynthNote(
     const resolvedOpts: PlaySynthNoteOptions =
       typeof options === 'string' ? { oscType: options } : (options ?? {})
     const hold = resolvedOpts.hold ?? false
+    const note = Math.round(midiNote)
     const params = currentParams
     const overrideSound = resolvedOpts.oscType ?? params.sound
     const hasExplicitIndex = overrideSound.includes(':') ? parseSoundSpec(overrideSound).index : null
     const spec = parseSoundSpec(overrideSound)
 
-    /* Clear any prior pending noteOff timestamp on fresh key down */
-    if (hold) pendingAsyncNoteOff.delete(midiNote)
+    /* Fresh key-down opens a new generation for this pitch. Any previous
+     * press session (e.g. an async load still in flight from a rapid
+     * re-trigger) is superseded by identity once the map entry is replaced. */
+    let press: NotePress | null = null
+    if (hold) {
+      press = { id: nextPressId++, pitch: note, live: true }
+      latestPressByPitch.set(note, press)
+    }
 
     if (isBasicWaveform(spec.name)) {
-      const source = createOscillatorSource(ac, midiNote, spec.name)
-      scheduleVoiceStart(ac, midiNote, velocity, params, source, hold)
+      const source = createOscillatorSource(ac, note, spec.name)
+      scheduleVoiceStart(ac, note, velocity, params, source, hold, press)
       return
     }
 
     if (spec.name === 'supersaw') {
-      const source = createSupersawSource(ac, midiNote)
-      scheduleVoiceStart(ac, midiNote, velocity, params, source, hold)
+      const source = createSupersawSource(ac, note)
+      scheduleVoiceStart(ac, note, velocity, params, source, hold, press)
       return
     }
 
-    const requestedAt = Date.now()
-    void resolveAndPlayAsyncSound(ac, midiNote, velocity, params, spec, hasExplicitIndex, hold, requestedAt)
+    void resolveAndPlayAsyncSound(ac, note, velocity, params, spec, hasExplicitIndex, hold, press)
   } catch { /* audio subsystem unavailable — drop note silently */ }
 }
 
 /** Transition held voices for `midiNote` into the ADSR Release phase. */
 export function stopSynthNote(midiNote: number): void {
   const note = Math.round(midiNote)
-  pendingAsyncNoteOff.set(note, Date.now())
+
+  /* Close the press generation first so async loads tied to this key-down
+   * are fenced even if their voice has not been created yet. */
+  const press = latestPressByPitch.get(note)
+  if (press) {
+    press.live = false
+    latestPressByPitch.delete(note)
+  }
+
   for (const voice of activeVoices.values()) {
-    if (voice.midiNote === note && !voice.released) {
+    if (voice.midiNote === note && !voice.released && !voice.cleaned) {
       releaseVoice(voice, currentParams.release)
     }
   }
 }
 
-/** Release every currently sounding synth voice gracefully. */
+/** Release every currently sounding synth voice gracefully and fence all pending loads. */
 export function stopAllSynthNotes(): void {
+  for (const press of latestPressByPitch.values()) press.live = false
+  latestPressByPitch.clear()
   for (const voice of [...activeVoices.values()]) {
-    releaseVoice(voice, Math.min(0.08, currentParams.release))
+    if (!voice.released && !voice.cleaned) {
+      releaseVoice(voice, Math.min(0.08, currentParams.release))
+    }
   }
 }
