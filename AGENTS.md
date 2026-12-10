@@ -24,7 +24,7 @@ src/
   _jitter.ts        # Random rate / gain / detune variation per play
   _a11y.ts          # prefers-reduced-motion auto-mute
   _persist.ts       # localStorage volume + mute persistence
-  _render.ts        # OfflineAudioContext render-to-WAV
+  _render.ts        # OfflineAudioContext render-to-WAV (mix-faithful: bus/master state, fades, pan, loop, bounds)
   _analyser.ts      # AnalyserNode tap on master (waveform / spectrum)
   presets/          # One file per built-in preset
     _meta.ts        # PresetEntry type + asHandle/callGain/noiseBurst helpers

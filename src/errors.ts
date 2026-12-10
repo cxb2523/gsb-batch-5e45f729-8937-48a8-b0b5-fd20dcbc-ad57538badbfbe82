@@ -19,3 +19,10 @@ export class DecodeError extends SeslenError {
 export class LoadError extends SeslenError {
   override name = "LoadError"
 }
+
+/** Thrown when an offline export cannot be created, rendered or encoded.
+ *  Callers can `instanceof SeslenError` (or `RenderError`) to show a
+ *  recognisable failure instead of receiving an empty WAV. */
+export class RenderError extends SeslenError {
+  override name = "RenderError"
+}

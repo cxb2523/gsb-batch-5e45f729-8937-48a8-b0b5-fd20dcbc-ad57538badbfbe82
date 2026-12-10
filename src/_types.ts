@@ -144,6 +144,21 @@ export interface PatternStep<TName extends string = string> {
   options?: PlayOptions
 }
 
+/** Options for `ses.render()` / `renderToWav()`. Every `PlayOptions` field
+ *  shapes the offline render exactly like the live playback path; the extra
+ *  fields control the exported WAV container. */
+export interface RenderOptions extends PlayOptions {
+  /** Render window in seconds. Default `2`. Clamped to a safe range so
+   *  absurd values cannot allocate gigabytes or overflow the WAV header. */
+  durationSeconds?: number
+  /** Output sample rate in Hz. Default `44100`. Invalid values are
+   *  normalised to a supported rate instead of throwing from the constructor. */
+  sampleRate?: number
+  /** Output channel count (`1` mono … `32`). Default `2` stereo. Invalid
+   *  values are clamped to `1…32`. */
+  channels?: number
+}
+
 /** Description of a tap into the master signal for visualisation. */
 export interface AnalyserTap {
   /** Fill `array` with time-domain (waveform) samples in 0..255. */
@@ -217,9 +232,12 @@ export interface SeslenInstance<TName extends string = string> {
 
   /* ------------------------------------------------------------ render */
 
-  /** Render a registered sound to a WAV `Blob` via `OfflineAudioContext`.
-   *  Useful for previews, exports and tests. */
-  render(name: TName, opts?: PlayOptions & { durationSeconds?: number }): Promise<unknown>
+  /** Render a registered sound to a 16-bit PCM WAV `Blob` via
+   *  `OfflineAudioContext`. The render replays the same per-call options
+   *  (gain, fades, pan, loop, sprite, …) and the *current* master/bus
+   *  mixer state (volume / mute) so the export matches what live playback
+   *  sounds like. Useful for previews, exports and tests. */
+  render(name: TName, opts?: RenderOptions): Promise<unknown>
 
   /* ----------------------------------------------------------- analysis */
 

@@ -7,7 +7,7 @@
  * @module
  */
 /// <reference path="./env.d.ts" />
-import { ContextNotReadyError, SeslenError } from "./errors.ts"
+import { ContextNotReadyError, DecodeError, LoadError, SeslenError } from "./errors.ts"
 import { watchReducedMotion } from "./_a11y.ts"
 import { createAnalyser } from "./_analyser.ts"
 import { createBuses } from "./_buses.ts"
@@ -19,6 +19,7 @@ import { createPersist } from "./_persist.ts"
 import { startBuffer } from "./_player.ts"
 import { createRegistry } from "./_registry.ts"
 import { renderToWav } from "./_render.ts"
+import type { RenderBusState, RenderMixState } from "./_render.ts"
 import { createThrottle } from "./_throttle.ts"
 import { createVoices } from "./_voices.ts"
 import type {
@@ -27,6 +28,7 @@ import type {
   PatternStep,
   PlayHandle,
   PlayOptions,
+  RenderOptions,
   SeslenEvent,
   SeslenEventListener,
   SeslenEventType,
@@ -38,13 +40,14 @@ import type {
   VoiceStealStrategy,
 } from "./_types.ts"
 
-export { SeslenError, ContextNotReadyError, DecodeError, LoadError } from "./errors.ts"
+export { SeslenError, ContextNotReadyError, DecodeError, LoadError, RenderError } from "./errors.ts"
 export type {
   AnalyserTap,
   BusHandle,
   PatternStep,
   PlayHandle,
   PlayOptions,
+  RenderOptions,
   SeslenEvent,
   SeslenEventListener,
   SeslenEventType,
@@ -59,6 +62,25 @@ export { isBrowser }
 
 /** Library version — bumped automatically on release. */
 export const version = "0.0.1"
+
+/** Fetch a URL and decode it with the offline context that owns the render
+ *  graph. Failures are wrapped in the library's typed errors so callers can
+ *  distinguish a missing/corrupt source from a render failure. */
+async function loadOfflineBuffer(url: string, offline: OfflineAudioContext): Promise<AudioBuffer> {
+  let res: { ok: boolean; arrayBuffer(): Promise<ArrayBuffer> }
+  try {
+    res = await fetch(url)
+  } catch (cause) {
+    throw new LoadError(`seslen: failed to fetch ${url} for render`, { cause })
+  }
+  if (!res.ok) throw new LoadError(`seslen: failed to fetch ${url} for render`)
+  const bytes = await res.arrayBuffer()
+  try {
+    return await offline.decodeAudioData(bytes)
+  } catch (cause) {
+    throw new DecodeError(`seslen: failed to decode ${url} for render`, { cause })
+  }
+}
 
 /**
  * Create a new `seslen` instance.
@@ -450,18 +472,33 @@ export function createSeslen<TName extends string = string>(
 
     /* ----------------------------------------------- render */
 
-    async render(name, renderOpts) {
+    async render(name, renderOpts: RenderOptions = {}) {
       const source = registry.resolve(name)
       if (source === undefined) throw new SeslenError(`seslen: unknown sound "${name}"`)
-      return renderToWav(
-        source,
-        async (url, off) => {
-          const res = await fetch(url)
-          const bytes = await res.arrayBuffer()
-          return off.decodeAudioData(bytes)
-        },
-        renderOpts,
-      )
+      // Resolve per-source defaults exactly like play(); jitter is skipped on
+      // purpose so repeated exports of the same call stay repeatable.
+      const merged = mergeDefaults(renderOpts, registry.defaults(name))
+
+      // Capture the CURRENT live mixer state (master + every bus) as plain
+      // data. The offline graph is rebuilt from this snapshot, so rendering
+      // never touches the live AudioContext and live playback continues
+      // uninterrupted.
+      const busStates: Record<string, RenderBusState> = {}
+      if (buses) {
+        for (const busState of buses.snapshot()) {
+          busStates[busState.name] = {
+            volume: busState.volume,
+            muted: busState.muted,
+          }
+        }
+      }
+      const mix: RenderMixState = {
+        masterGain: effectiveMuted() ? 0 : volume,
+        buses: busStates,
+        initialBuses: opts.buses,
+      }
+
+      return renderToWav(source, loadOfflineBuffer, merged, mix)
     },
 
     /* ----------------------------------------------- analysis */

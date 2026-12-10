@@ -178,11 +178,35 @@ await ses.play("notify", { when: ses.now() + 0.25 })
 
 ### 7) Render a preset to a WAV file
 
+`ses.render(name, options)` bounces the same call through an
+`OfflineAudioContext` and returns a 16-bit PCM WAV `Blob`. The offline graph
+replays the live mix exactly: the per-call `gain` / `fadeIn` / `fadeOut`
+envelopes, `pan` (StereoPanner), `loop` (native for buffer/URL sources and
+re-triggered for synthesised factories), `rate`, `detune`, `sprite` and `when`,
+plus the **current** master volume/mute and every named bus's volume/mute
+state. Rendering uses a separate offline context and only reads mixer
+snapshots, so live playback is never interrupted and no graph nodes or
+buffers accumulate between exports.
+
 ```ts
-const wav = await ses.render("victory", { durationSeconds: 1.5 })
+const wav = (await ses.render("victory", {
+  durationSeconds: 1.5, // render window, seconds (default 2; safely clamped)
+  sampleRate: 44100, // optional; invalid values are normalised to 8–192 kHz
+  channels: 2, // optional; clamped to 1–32 (0 / negative → safe default)
+  pan: -0.4, // same stereo panner as play()
+  fadeIn: 0.01,
+  fadeOut: 0.2,
+  bus: "ui", // exported through the current "ui" bus volume/mute
+})) as Blob
 const url = URL.createObjectURL(wav)
 // download / share / preview
 ```
+
+Invalid numeric parameters are clamped or defaulted instead of crashing,
+absurd durations are bounded by a WAV size ceiling, repeated exports of the
+same call are byte-identical, and failures reject with a recognisable
+`SeslenError` subclass (`ContextNotReadyError`, `LoadError`, `DecodeError` or
+`RenderError`) — never an empty WAV.
 
 ### 8) Visualise the master signal
 
@@ -214,26 +238,26 @@ frame()
 
 ### `SeslenInstance`
 
-| method                              | returns                                                      | description                                                      |
-| ----------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------- |
-| `play(name, opts?)`                 | `Promise<PlayHandle \| null>`                                | Play a sound. Returns `null` if throttled or dropped             |
-| `playPattern(steps)`                | `Promise<PlayHandle>`                                        | Schedule a timed sequence; combined handle stops every step      |
-| `preload(name)`                     | `Promise<void>`                                              | Fetch + decode (URL sources only)                                |
-| `stop(name)`                        | `number`                                                     | Stop every active handle for one preset; returns the count       |
-| `stopAll()`                         | `void`                                                       | Stop every active `PlayHandle`                                   |
-| `register(name, src, defs?)`        | `void`                                                       | Add or replace a source (with optional defaults)                 |
-| `unregister(name)`                  | `boolean`                                                    | Remove a source; stops live handles for that name                |
-| `has(name)` / `names()`             | `boolean` / `string[]`                                       | Registry introspection                                           |
-| `getVolume()` / `setVolume()`       | `number` / `void`                                            | Master gain accessors (clamped 0..1)                             |
-| `mute()` / `unmute()` / `isMuted()` | —                                                            | Master mute toggle                                               |
-| `bus(name)`                         | `BusHandle`                                                  | Get or create a named sub-mixer (`getVolume`, `mute`, `duck`, …) |
-| `now()` / `latency()`               | `number` / `number`                                          | `AudioContext.currentTime` / `baseLatency + outputLatency`       |
-| `render(name, opts?)`               | `Promise<Blob>`                                              | Render a sound to a 16-bit PCM WAV via `OfflineAudioContext`     |
-| `analyser(opts?)`                   | `AnalyserTap`                                                | Tap an `AnalyserNode` for waveform / spectrum data               |
-| `on(type, fn)` / `off()`            | `() => void` / `void`                                        | Subscribe to `play` / `ended` / `throttled` / `statechange`      |
-| `pause()` / `resume()`              | `Promise<void>`                                              | Suspend / resume the underlying context                          |
-| `close()`                           | `Promise<void>`                                              | Close the `AudioContext`, clear caches, drop analyser            |
-| `isReady()` / `state()`             | `boolean` / `"idle" \| "running" \| "suspended" \| "closed"` | Lifecycle inspection                                             |
+| method                              | returns                                                      | description                                                                                                                                                                           |
+| ----------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `play(name, opts?)`                 | `Promise<PlayHandle \| null>`                                | Play a sound. Returns `null` if throttled or dropped                                                                                                                                  |
+| `playPattern(steps)`                | `Promise<PlayHandle>`                                        | Schedule a timed sequence; combined handle stops every step                                                                                                                           |
+| `preload(name)`                     | `Promise<void>`                                              | Fetch + decode (URL sources only)                                                                                                                                                     |
+| `stop(name)`                        | `number`                                                     | Stop every active handle for one preset; returns the count                                                                                                                            |
+| `stopAll()`                         | `void`                                                       | Stop every active `PlayHandle`                                                                                                                                                        |
+| `register(name, src, defs?)`        | `void`                                                       | Add or replace a source (with optional defaults)                                                                                                                                      |
+| `unregister(name)`                  | `boolean`                                                    | Remove a source; stops live handles for that name                                                                                                                                     |
+| `has(name)` / `names()`             | `boolean` / `string[]`                                       | Registry introspection                                                                                                                                                                |
+| `getVolume()` / `setVolume()`       | `number` / `void`                                            | Master gain accessors (clamped 0..1)                                                                                                                                                  |
+| `mute()` / `unmute()` / `isMuted()` | —                                                            | Master mute toggle                                                                                                                                                                    |
+| `bus(name)`                         | `BusHandle`                                                  | Get or create a named sub-mixer (`getVolume`, `mute`, `duck`, …)                                                                                                                      |
+| `now()` / `latency()`               | `number` / `number`                                          | `AudioContext.currentTime` / `baseLatency + outputLatency`                                                                                                                            |
+| `render(name, opts?)`               | `Promise<Blob>` (as `unknown`)                               | Render a sound to a 16-bit PCM WAV via `OfflineAudioContext`, mirroring call processing and the current master/bus mixer state; accepts `durationSeconds` / `sampleRate` / `channels` |
+| `analyser(opts?)`                   | `AnalyserTap`                                                | Tap an `AnalyserNode` for waveform / spectrum data                                                                                                                                    |
+| `on(type, fn)` / `off()`            | `() => void` / `void`                                        | Subscribe to `play` / `ended` / `throttled` / `statechange`                                                                                                                           |
+| `pause()` / `resume()`              | `Promise<void>`                                              | Suspend / resume the underlying context                                                                                                                                               |
+| `close()`                           | `Promise<void>`                                              | Close the `AudioContext`, clear caches, drop analyser                                                                                                                                 |
+| `isReady()` / `state()`             | `boolean` / `"idle" \| "running" \| "suspended" \| "closed"` | Lifecycle inspection                                                                                                                                                                  |
 
 ### `PlayOptions`
 

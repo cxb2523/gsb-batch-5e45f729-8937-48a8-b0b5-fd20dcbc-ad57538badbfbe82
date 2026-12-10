@@ -1,6 +1,16 @@
 /// <reference path="./env.d.ts" />
 import type { BusHandle } from "./_types.ts"
 
+/** A point-in-time, serialisable view of one bus's logical mixer state.
+ *  The offline renderer rebuilds equivalent gain nodes from this so an
+ *  export reflects the live bus volume / mute without touching the live
+ *  `AudioContext` graph. */
+export interface BusSnapshot {
+  name: string
+  volume: number
+  muted: boolean
+}
+
 /**
  * Tiny bus mixer. Each bus is a `GainNode` connected to `master`. Sounds
  * routed through `{ bus: name }` connect to the bus's gain instead of master.
@@ -19,6 +29,8 @@ export function createBuses(
   get(name: string): BusHandle
   /** Underlying nodes (for testing). */
   nodes(): Map<string, GainNode>
+  /** Logical volume/mute state of every bus created so far (export mirror). */
+  snapshot(): BusSnapshot[]
 } {
   type Bus = {
     name: string
@@ -105,6 +117,16 @@ export function createBuses(
       const map = new Map<string, GainNode>()
       for (const [k, v] of buses) map.set(k, v.node)
       return map
+    },
+    snapshot() {
+      return Array.from(
+        buses.values(),
+        (b): BusSnapshot => ({
+          name: b.name,
+          volume: b.volume,
+          muted: b.muted,
+        }),
+      )
     },
   }
 }
