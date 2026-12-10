@@ -109,10 +109,11 @@ The formula is evaluated every sample. Projects carry the formula as text. Openi
 
 - **Sampler:**
   - starts sample-accurately on a rising `Trigger` edge;
-  - 8 voices;
+  - 8 voices (a ninth one steals the oldest);
   - rate (negative values play backwards);
   - start and end points;
-  - loops while the trigger is held.
+  - with loop on, it cycles between start and end while the trigger is held and mutes on the same sample the trigger is released; start after end still loops between the two, and equal bounds mean silence;
+  - changing the file starts fresh, without carrying over the old loop position.
 - **Player** plays long files with standard controls.
 - **Recorder** records its input into the media library, so a take can go straight into a Sampler or be downloaded.
 - **Storage.** Files live in the browser's IndexedDB and are never uploaded anywhere.

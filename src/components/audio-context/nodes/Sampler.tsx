@@ -50,7 +50,7 @@ export default class Sampler extends BaseNode {
       var cancelled = false;
 
       this.buffer = null;
-      this.#processor.props.channels = [];
+      this.#source([]);
       this.status = !this.media ? '' : hash || !mediaLoaded.value ? 'loading' : 'missing';
 
       if (hash) {
@@ -62,10 +62,10 @@ export default class Sampler extends BaseNode {
           this.buffer = buffer;
 
           if (buffer)
-            this.#processor.props.channels = Array.from(
+            this.#source(Array.from(
               { length: Math.min(buffer.numberOfChannels, 2) },
               (_, i) => buffer.getChannelData(i)
-            );
+            ));
         });
       }
 
@@ -75,6 +75,15 @@ export default class Sampler extends BaseNode {
     }),
     () => this.#processor.destroy()
   );
+
+  // Каждая подстановка файла — новая версия источника: процессор по ней
+  // понимает, что позицию лупа и голоса прошлого файла наследовать нельзя.
+  #version = 0;
+  #source(channels: Float32Array[]) {
+    this.#version++;
+    this.#processor.props.channels = channels;
+    this.#processor.props.version = this.#version;
+  }
 
   async load(file: File | null) {
     if (file && isAudioFile(file))
