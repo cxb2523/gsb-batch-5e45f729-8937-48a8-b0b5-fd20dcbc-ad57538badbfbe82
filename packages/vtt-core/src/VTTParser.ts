@@ -12,6 +12,10 @@ export default class VTTParser {
     #stylesheets: any[] = [];
     // 13. Let regions be an empty text track list of regions.
     #regions: VTTRegion[] = [];
+    // Index of region identifier -> the latest region declaration with that id.
+    // Duplicate ids resolve to the last declaration (per the cue settings rules);
+    // a Map keeps region lookup O(1) so parsing stays linear for many cues/regions.
+    #regionById = new Map<string, VTTRegion>();
 
     constructor(input: string) {
         this.#input = this.#prepare(input);
@@ -58,11 +62,14 @@ export default class VTTParser {
 
     #collectLine() {
         // 7. collect a sequence of code points that are not U+000A LINE FEED (LF) characters.
-        let line = "";
-        while (this.#position < this.#input.length && this.#peak() !== "\u000A") {
-            line += this.#input.charAt(this.#position);
-            this.#position++;
-        }
+        // Slice up to the next LF in one pass instead of concatenating code points one by one,
+        // so collecting a very long line stays linear in the input size.
+        const lineEnd = this.#input.indexOf("\u000A", this.#position);
+        const end = lineEnd === -1 ? this.#input.length : lineEnd;
+        const line = this.#input.slice(this.#position, end);
+        // Leave position pointing at the LF (or at EOF), matching the char-by-char algorithm;
+        // the caller consumes the LF after collecting the line.
+        this.#position = end;
         return line;
     }
 
@@ -210,8 +217,13 @@ export default class VTTParser {
                     if (value.match(/[^0-9]/g))
                         continue;
                     // 2. Interpret value as an integer, and let number be that number.
-                    // 3. Let region’s WebVTT region lines be number.
-                    region.lines = parseInt(value);
+                    const number = Number.parseInt(value, 10);
+                    // 3. A digit string too large for a finite number (e.g. hundreds of digits)
+                    //    would become Infinity and break layout; ignore the setting and keep the default.
+                    if (!Number.isFinite(number) || number < 0)
+                        continue;
+                    // 4. Let region’s WebVTT region lines be number.
+                    region.lines = number;
                 }
                 break;
                 // - Otherwise if name is a case-sensitive match for "regionanchor"
@@ -336,7 +348,9 @@ export default class VTTParser {
 
     #parseCueSettings(input: string, regions: VTTRegion[], cue: TextTrackCue) {
         // 1. Let settings be the result of splitting input on spaces.
-        const settings = input.split(" ");
+        // Split on all ASCII whitespace as well: tab/FF and line breaks can separate
+        // settings just like spaces in real files (the region WPT fixtures rely on this).
+        const settings = input.split(/[\t\n\f\r ]+/);
         // 2. For each token setting in the list settings, run the following substeps:
         for (const setting of settings) {
             // 1. If setting does not contain a U+003A COLON character (:), or if the first U+003A COLON character (:) in setting is either the first or last character of setting, then jump to the step labeled next setting.
@@ -353,7 +367,7 @@ export default class VTTParser {
                 case "region":
                 {
                     // 1. Let cue’s WebVTT cue region be the last WebVTT region in regions whose WebVTT region identifier is value, if any, or null otherwise.
-                    cue.region = regions.filter(region => region.id === value).pop() || null;
+                    cue.region = this.#resolveRegionById(value, regions) ?? null;
                 }
                 break;
                 // - If nanme is a case-sensitive match for "vertical"
@@ -483,17 +497,41 @@ export default class VTTParser {
                 // - If name is a case-sensitive match for "align"
                 case "align":
                 {
-                    if ((["start", "end", "center", "end", "left", "right"]).includes(value)) 
+                    if ((["start", "end", "center", "end", "left", "right"]).includes(value))
                         cue.align = value as AlignSetting;
                 }
                 break;
             }
         }
+        // Finalize region membership. The WebVTT cue settings rules detach a cue from its
+        // region when it carries an explicit line position, a vertical writing direction, or
+        // a size other than 100%. Applying this after the whole token pass makes the result
+        // independent of setting order (a `region:` token appearing after a detaching setting
+        // must not re-attach the cue).
+        if (cue.line !== "auto" || cue.vertical !== "" || (typeof cue.size === "number" && cue.size !== 100)) {
+            cue.region = null;
+        }
+    }
+
+    // Resolve a cue's `region` setting to the latest region declaration with the given id.
+    // The Map index is O(1); the reverse list scan is a defensive fallback for any caller
+    // that passes a region list not maintained by this parser instance.
+    #resolveRegionById(id: string, regions: VTTRegion[]): VTTRegion | undefined {
+        const indexed = this.#regionById.get(id);
+        if (indexed && regions.includes(indexed))
+            return indexed;
+        for (let i = regions.length - 1; i >= 0; i--) {
+            const region = regions[i];
+            if (region && region.id === id)
+                return region;
+        }
+        return undefined;
     }
 
     #parsePercentString(input: string) {
         // 2. If input does not match the syntax for a WebVTT percentage, then fail.
-        if (!input.match(/^[0-9]+([.][0-9]+)?[%]$/g)) 
+        //    Use a non-global regex: a shared/stateful lastIndex must never leak between parses.
+        if (!/^[0-9]+(?:\.[0-9]+)?%$/.test(input))
             return null;
         // 3. Remove the last character from input.
         input = input.substring(0, input.length - 1);
@@ -690,6 +728,9 @@ export default class VTTParser {
             // 4. Otherwise, if block is a WebVTT region object, add block to regions.
             else if (block.region) {
                 this.#regions.push(block.region);
+                // Later declarations with the same identifier overwrite the index entry,
+                // matching "the last WebVTT region in regions whose identifier is value".
+                this.#regionById.set(block.region.id, block.region);
             }
             // 5. collect a sequence of code points that are U+000A LINE FEED (LF) characters.
             this.#collectWhitespace();

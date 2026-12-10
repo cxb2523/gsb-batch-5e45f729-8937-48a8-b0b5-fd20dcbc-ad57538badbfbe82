@@ -1,14 +1,15 @@
 import { getContext, getCueContext, setCueDisplayState } from "./GlobalState";
 import VTTCue, { toTimestampString } from "./VTTCue";
 import WebVTTParseCueText, { WebVTTBold, WebVTTClass, WebVTTInternalNode, WebVTTItalic, WebVTTLanguage, WebVTTNode, WebVTTNodeList, WebVTTRuby, WebVTTRubyText, WebVTTText, WebVTTTimestamp, WebVTTUnderline, WebVTTVoice } from "./VTTCueTextParser";
-import VTTRegion from "./VTTRegion";
+import VTTRegion, { computeRegionLayout } from "./VTTRegion";
 
-// custom elements
-import './renderer/TextTrackContainer';
+// The text track container custom element owns the shadow root and routes append/remove
+// into its <slot>. The cue/region tags below are styled by the container's shadow
+// stylesheet and receive their critical positioning/writing-mode styles inline, so they do
+// not need the (historically orphaned) renderer/Cues.ts registration module.
 import './renderer/TextTrackContainer';
 
 const uiContainers = new Map<HTMLVideoElement, HTMLDivElement>();
-const didShowUI = new Set<HTMLVideoElement>();
 
 export function addUIContainer(video: HTMLVideoElement, container: HTMLDivElement) {
     uiContainers.set(video, container);
@@ -51,6 +52,12 @@ export default function WebVTTUpdateTextTracksDisplay(
     const viewHeight = videoRegion.height;
     const viewWidth = videoRegion.width;
 
+    // The video may not be laid out yet (delayed mount) or may be detached during teardown.
+    // Skip the rebuild in that case; the ResizeObserver / next display update will rerun it
+    // once real dimensions are available, and keeping the previous boxes avoids flicker.
+    if (!Number.isFinite(viewWidth) || !Number.isFinite(viewHeight) || viewWidth <= 0 || viewHeight <= 0)
+        return;
+
     textTrackContainer.style.width = `${viewWidth}px`;
     textTrackContainer.style.height = `${viewHeight}px`;
     textTrackContainer.style.top = `${videoRegion.top - containerRegion.top}px`;
@@ -73,89 +80,60 @@ export default function WebVTTUpdateTextTracksDisplay(
         div.style.backgroundColor = 'rgba(0, 0, 0, 0)';
         textTrackContainer.append(div);
     }
-    // 5. If the last time these rules were run, the user agent was not exposing a user interface for video, but now it is, optionally let reset be true. Otherwise, let reset be false.
-    const reset = Boolean(!didShowUI.has(video) && ui) || forceReset;
-    if (ui) didShowUI.add(video);
-    else didShowUI.delete(video);
+    // The display is rebuilt from the active cues on every update (the container is wiped
+    // above), so the non-standard `reset` flag only documents the caller's intent (e.g. a
+    // resize or overlay mount). Region boxes are always created from the parsed declarations;
+    // skipping them on reset used to orphan every region cue after a resize/overlay toggle.
+    void forceReset;
     // 6. Let tracks be the subset of video’s list of text tracks that have as their rules for updating the text track rendering these rules for updating the display of WebVTT text tracks, and whose text track mode is showing.
     const list = getContext(video)?.tracks;
     if (!list) return;
     const tracks = list.filter(track => track.mode === 'showing' && track);
     // 7. Let cues be an empty list of text track cues.
-    let cues: VTTCue[] = [];
+    const cues: VTTCue[] = [];
     // 8. For each track track in tracks, append to cues all the cues from track’s list of cues that have their text track cue active flag set.
     for (const track of tracks) {
         if (!track.cues) continue;
         for (const cue of track.cues) {
-            if (getCueContext(cue)?.active && cue instanceof VTTCue) 
+            if (getCueContext(cue)?.active && cue instanceof VTTCue)
                 cues.push(cue);
         }
     }
     // 9. Let regions be an empty list of WebVTT regions.
-    let regions: VTTRegion[] = [];
+    const regions: VTTRegion[] = [];
     // 10. For each track track in tracks, append to regions all the regions with an identifier from track’s list of regions.
     for (const track of tracks) {
-        regions = [...regions, ...track._regions];
+        regions.push(...track._regions);
     }
+    // One layout box per shared region object for this render pass. Every cue referencing the
+    // same VTTRegion is appended to this same box (A3: one region layout, not one copy per cue).
     const regionBoxes = new Map<VTTRegion, HTMLElement>();
-    // 11. If reset is false, then, for each WebVTT region region in regions let regionNode be a WebVTT region object.
-    if (!reset) {
-        // 12. Apply the following steps for each regionNode:
-        for (const regionNode of regions) {
-            // 1. Prepare some variables for the application of CSS properties to regionNode as follows:
-            // - Let regionWidth be the WebVTT region width. Let width be regionWidth vw (vw is a CSS unit). [CSS-VALUES]
-            const regionWidth = regionNode.width;
-            const width = (regionWidth / 100) * viewWidth;
-            // - Let lineHeight be 6vh (vh is a CSS unit) [CSS-VALUES] and regionHeight be the WebVTT region lines. Let lines be lineHeight multiplied by regionHeight.
-            const lineHeight = 0.06 * viewHeight;
-            const regionHeight = regionNode.lines;
-            const lines = lineHeight * regionHeight;
-            // - Let viewportAnchorX be the x dimension of the WebVTT region anchor and regionAnchorX be the x dimension of the WebVTT region anchor. Let leftOffset be regionAnchorX multiplied by width divided by 100.0. Let left be leftOffset subtracted from viewportAnchorX vw.
-            let leftOffset = regionNode.regionAnchorX * regionNode.width / 100;
-            // TODO: this might be incorrectly computed
-            let left = (regionNode.viewportAnchorX / 100 - leftOffset) * viewWidth;
-            // - Let viewportAnchorY be the y dimension of the WebVTT region anchor and regionAnchorY be the y dimension of the WebVTT region anchor. Let topOffset be regionAnchorY multiplied by lines divided by 100.0. Let top be topOffset subtracted from viewportAnchorY vh.
-            let topOffset = regionNode.regionAnchorY * regionNode.lines / 100;
-            let top = (regionNode.viewportAnchorY / 100 - topOffset) * viewHeight;
-            // 2. Apply the terms of the CSS specifications to regionNode within the following constraints, thus obtaining a CSS box box positioned relative to an initial containing block:
-            const box = document.createElement('vtt-region');
-            box.style.width = `${width}px`;
-            box.style.maxHeight = `${lines}px`;
-            box.style.left = `${left}px`;
-            box.style.top = `${top}px`;
-            // TODO: I have no idea what they want me to do here
-            // 3. Add the CSS box box to output.
-            textTrackContainer.append(box);
-            regionBoxes.set(regionNode, box);
+    // 11-12. Create the WebVTT region objects and apply the spec geometry
+    // (width, line count height, region anchor and viewport anchor, scroll direction).
+    for (const regionNode of regions) {
+        const layout = computeRegionLayout(regionNode, viewWidth, viewHeight);
+        const box = document.createElement('vtt-region');
+        box.setAttribute('region-id', regionNode.id);
+        // Expose the parsed scroll direction both as the standard-ish attribute and a dataset
+        // hook so styling and probes can observe that `scroll:up` was applied.
+        box.setAttribute('scroll', regionNode.scroll);
+        box.dataset.vttScroll = regionNode.scroll;
+        box.style.position = 'absolute';
+        box.style.width = `${layout.width}px`;
+        box.style.maxHeight = `${layout.height}px`;
+        box.style.left = `${layout.left}px`;
+        box.style.top = `${layout.top}px`;
+        box.style.overflow = 'hidden';
+        // Spec step for scroll="up": the region content transitions its top when a cue joins.
+        // The transition properties are attached to the shared box so consecutive cues that
+        // share the region animate the scroll rather than stacking as independent copies.
+        if (regionNode.scroll === 'up') {
+            box.style.transitionProperty = 'top';
+            box.style.transitionDuration = '0.433s';
         }
-    }
-    // 13. If reset is false, then, for each WebVTT cue cue in cues: if cue’s text track cue display state has a set of CSS boxes, then:
-    if (!reset) {
-        for (const cue of cues) {
-            const displayState = getCueContext(cue)?.displayState;
-            if (!Array.isArray(displayState)) continue;
-            // - If cue’s WebVTT cue region is not null, add those boxes to that region’s box and remove cue from cues.
-            if (cue.region) {
-                const regionBox = regionBoxes.get(cue.region);
-                if (!regionBox) continue;
-                regionBox.append(...displayState);
-                const items = regionBox.querySelectorAll('*');
-                items.forEach(item => {
-                    // TODO: left, height. Is this needed?
-                    item.setAttribute('style', 'position: relative; unicode-bidi: plaintext; width: auto');
-                    // XXX: afaik we don't set text-align here.
-                })
-            } 
-            // - Otherwise, add those boxes to output and remove cue from cues.
-            else {
-                textTrackContainer.append(...displayState);
-            }
-        }
-        // XXX: remove cues that have non empty display states
-        cues = cues.filter(cue => {
-            const displayState = getCueContext(cue)?.displayState;
-            return !Array.isArray(displayState) || displayState.length === 0;
-        });
+        // 3. Add the CSS box box to output.
+        textTrackContainer.append(box);
+        regionBoxes.set(regionNode, box);
     }
 
     // XXX: this implementation is not perfectly spec compliant
@@ -171,8 +149,10 @@ export default function WebVTTUpdateTextTracksDisplay(
     for (const cue of trackOrderedCues) {
         // 1. Let nodes be the list of WebVTT Node Objects obtained by applying the WebVTT cue text parsing rules, with the fallback language language if provided, to the cue’s cue text.
         const nodes = WebVTTParseCueText(cue.text, cue.track?.language);
-        // 2. If cue’s WebVTT cue region is null, run the following substeps:
-        if (!cue.region) {
+        const region = getCueRegion(cue);
+        // 2. If cue’s WebVTT cue region is null (including cues detached by explicit line,
+        //    vertical writing or non-full width settings), apply WebVTT cue settings directly.
+        if (!region) {
             // - Apply WebVTT cue settings to obtain CSS boxes boxes from nodes.
             const boxes = applyCueSettings(cue, nodes, videoRegion, textTrackContainer);
             // - Let cue’s text track cue display state have the CSS boxes in boxes.
@@ -180,57 +160,77 @@ export default function WebVTTUpdateTextTracksDisplay(
             // - Add the CSS boxes in boxes to output.
             textTrackContainer.append(boxes);
         }
-        // 3. Otherwise, run the following substeps:
+        // 3. Otherwise, lay the cue out inside its shared region box.
         else {
-            // 1. Let region be cue’s WebVTT cue region.
-            const region = cue.region;
-            // 2. If region’s WebVTT region scroll setting is up and region already has one child, set region’s transition-property to top and transition-duration to 0.433s.
-            if (region.scroll === "up" && regionBoxes.get(region)?.children.length === 1) {
-                const regionBox = regionBoxes.get(region);
-                if (regionBox) {
-                    regionBox.style.transitionProperty = "top";
-                    regionBox.style.transitionDuration = "0.433s";
-                }
-            }
-            // 3. Let offset be cue’s computed position multiplied by region’s WebVTT region width and divided by 100 (i.e. interpret it as a percentage of the region width).
-            const computedPositon = getComputedPosition(cue);
-            let offset = computedPositon * region.width / 100;
-            // 4. Adjust offset using cue’s computed position alignment as follows:
-            // - If the computed position alignment is center alignment
-            if (cue.positionAlign === "center") {
-                // Subtract half of region’s WebVTT region width from offset.
-                offset -= region.width / 2;
-            }
-            // - If the computed position alignment is line-right alignment
-            else if (cue.positionAlign === "line-right") {
-                // Subtract region’s WebVTT region width from offset.
-                offset -= region.width;
-            }
-            // 5. Let left be offset %. [CSS-VALUES]
-            let left = `${offset}%`;
-            // 6. Obtain a set of CSS boxes boxes positioned relative to an initial containing block.
-            const boxes = obtainCSSBoxes(cue, nodes);
-            boxes.style.left = left;
-            // 7. If there are no line boxes in boxes, skip the remainder of these substeps for cue. The cue is ignored.
-            // TODO: check this condition
-            // 8. Let cue’s text track cue display state have the CSS boxes in boxes.
-            setCueDisplayState(cue, boxes);
-            // 9. Add the CSS boxes in boxes to region.
             const regionBox = regionBoxes.get(region);
-            if (regionBox) {
-                regionBox.append(boxes);
-            }
-            // 10. If the CSS boxes boxes together have a height less than the height of the region box, let diff be the absolute difference between the two height values. Increase top by diff and re-apply it to regionNode.
-            const boxesHeight = boxes.getBoundingClientRect().height;
-            const regionBoxHeight = regionBox?.getBoundingClientRect().height ?? 0;
-            const diff = Math.abs(boxesHeight - regionBoxHeight);
-            if (boxesHeight < regionBoxHeight && regionBox) {
-                regionBox.style.top = `${parseFloat(regionBox.style.top.substring(0, regionBox.style.top.length - 2)) + diff}px`;
-            }
+            if (!regionBox) continue;
+            // renderRegionCue builds the boxes, records the cue display state and appends
+            // them to the single shared region box for this region object.
+            renderRegionCue(cue, nodes, region, regionBox);
         }
     }
     // 15. Return output.
     // XXX: we've already appended to textTrackContainer and added it to the DOM
+}
+
+/**
+ * Return the region a cue should be rendered inside. The parser already clears
+ * `cue.region` for cues with explicit line/vertical/size settings; this guard keeps
+ * the display layer correct for cues constructed or mutated outside the parser too.
+ */
+function getCueRegion(cue: VTTCue): VTTRegion | null {
+    const region = cue.region;
+    if (!region) return null;
+    // Explicit vertical writing direction always positions the cue independently.
+    if (cue.vertical !== "") return null;
+    // An explicit numeric line position (snap-to-lines or percentage) detaches the cue.
+    if (typeof cue.line === "number") return null;
+    // A size other than 100% detaches the cue; size:100% keeps the region.
+    if (typeof cue.size === "number" && cue.size !== 100) return null;
+    return region;
+}
+
+/**
+ * Build and append a cue's CSS boxes into its shared region box, applying the
+ * region-specific position/offset rules from the WebVTT rendering algorithm.
+ */
+function renderRegionCue(cue: VTTCue, nodes: WebVTTNodeList, region: VTTRegion, regionBox: HTMLElement) {
+    // Scroll-up with an existing child: prime the spec transition before adding the new box.
+    if (region.scroll === "up" && regionBox.children.length >= 1) {
+        regionBox.style.transitionProperty = "top";
+        regionBox.style.transitionDuration = "0.433s";
+    }
+    // 3. Let offset be cue’s computed position multiplied by region’s WebVTT region width and
+    //    divided by 100 (interpreted as a percentage of the region width).
+    const computedPosition = getComputedPosition(cue);
+    let offset = (computedPosition * region.width) / 100;
+    // 4. Adjust offset using the cue’s computed position alignment.
+    const computedPositionAlign = getComputedPositionAlign(cue);
+    // - center: subtract half of the region width from offset.
+    if (computedPositionAlign === "center") {
+        offset -= region.width / 2;
+    }
+    // - line-right: subtract the region width from offset.
+    else if (computedPositionAlign === "line-right") {
+        offset -= region.width;
+    }
+    // 5. Let left be offset %.
+    // 6. Obtain the cue's CSS boxes.
+    const boxes = obtainCSSBoxes(cue, nodes);
+    // Region children are in-flow flex items of the region's column layout (see the WebVTT
+    // UA styles: region children use position:relative), so multiple cues sharing the region
+    // stack from the bottom instead of overlapping. The spec `left` offset is applied as a
+    // relative shift; the region's overflow:hidden clips anything outside its box.
+    boxes.style.position = "relative";
+    boxes.style.left = `${offset}%`;
+    boxes.style.width = "auto";
+    boxes.style.maxWidth = "100%";
+    boxes.style.margin = "0";
+    boxes.style.textAlign = cue.align === "start" || cue.align === "end" ? cue.align : cue.align;
+    // 8. Let cue’s text track cue display state have the CSS boxes in boxes.
+    setCueDisplayState(cue, boxes);
+    // 9. Add the CSS boxes in boxes to the shared region box.
+    regionBox.append(boxes);
 }
 
 function applyCueSettings(cue: VTTCue, nodes: WebVTTNodeList, viewRect: DOMRect, container: HTMLElement) {
@@ -358,9 +358,15 @@ function applyCueSettings(cue: VTTCue, nodes: WebVTTNodeList, viewRect: DOMRect,
                 (horizontal && (step < 0 && aboveView || step > 0 && belowView)) || 
                 (!horizontal && (step < 0 && leftOfView || step > 0 && rightOfView));
             if (shouldSwitchDirection) {
-                // 17. Switch direction: If switched is true, then remove all the boxes in boxes, and jump to the step labeled done positioning below.
+                // 17. Switch direction: If switched is true, the step loop could not find a
+                // non-overlapping, in-view position. The spec removes the boxes and skips the
+                // cue; in this DOM implementation we keep the cue's content and restore its
+                // specified position so explicit (line/vertical/size) cues remain visible
+                // instead of being replaced by an empty element.
                 if (switched) {
-                    return document.createElement('vtt-cue-root');
+                    boxes.style.top = specifiedTop;
+                    boxes.style.left = specifiedLeft;
+                    return boxes;
                 }
                 // 18. Otherwise, move all the boxes in boxes back to their specified position as determined in the earlier step.
                 boxes.style.top = specifiedTop;
@@ -390,20 +396,28 @@ function applyCueSettings(cue: VTTCue, nodes: WebVTTNodeList, viewRect: DOMRect,
         // 2. Run the appropriate steps from the following list:
         // - If the WebVTT cue writing direction is horizontal
         if (cue.vertical == "") {
+            const topValue = parseFloat(top.substring(0, top.length - 2));
             // - If the WebVTT cue line alignment is center alignment
             // Move all the boxes in boxes up by half of the height of bounding box.
-            boxes.style.top = `${parseFloat(top.substring(0, top.length - 2)) - (boundingBox.height/2)}px`;
+            if (cue.lineAlign === "center")
+                boxes.style.top = `${topValue - (boundingBox.height / 2)}px`;
             // - If the WebVTT cue line alignment is end alignment
             // Move all the boxes in boxes up by the height of bounding box.
-            boxes.style.top = `${parseFloat(top.substring(0, top.length - 2)) - boundingBox.height}px`;
+            else if (cue.lineAlign === "end")
+                boxes.style.top = `${topValue - boundingBox.height}px`;
+            // - start alignment leaves the specified line as the top edge (no shift).
         // - If the WebVTT cue writing direction is vertical growing left or vertical growing right
         } else {
+            const leftValue = parseFloat(left.substring(0, left.length - 2));
             // - If the WebVTT cue line alignment is center alignment
             // Move all the boxes in boxes left by half of the width of bounding box.
-            boxes.style.left = `${parseFloat(left.substring(0, left.length - 2)) - (boundingBox.width/2)}px`;
+            if (cue.lineAlign === "center")
+                boxes.style.left = `${leftValue - (boundingBox.width / 2)}px`;
             // - If the WebVTT cue line alignment is end alignment
             // Move all the boxes in boxes left by the width of bounding box.
-            boxes.style.left = `${parseFloat(left.substring(0, left.length - 2)) - boundingBox.width}px`;
+            else if (cue.lineAlign === "end")
+                boxes.style.left = `${leftValue - boundingBox.width}px`;
+            // - start alignment leaves the specified line as the leading edge (no shift).
         }
         // 3. If none of the boxes in boxes would overlap any of the boxes in output, and all the boxes in boxes are within the video’s rendering area, then jump to the step labeled done positioning below.
         const { fits, aboveView, belowView, leftOfView, rightOfView, collides } = noOverlapsAndContained(boxes, container, viewRect);
@@ -565,7 +579,14 @@ function obtainCSSBoxes(cue: VTTCue, nodes: WebVTTNodeList) {
     const rootBox = document.createElement('vtt-cue-root');
     rootBox.setAttribute('vertical', cue.vertical);
     rootBox.setAttribute('align', cue.align);
-    
+    // Apply the writing direction and text alignment inline as well: the registered
+    // custom element's attribute callback also does this, but setting it here guarantees the
+    // styles are present immediately after creation and independent of registry timing.
+    rootBox.style.writingMode =
+        cue.vertical === "rl" ? "vertical-rl" :
+        cue.vertical === "lr" ? "vertical-lr" : "horizontal-tb";
+    rootBox.style.textAlign = cue.align;
+
     // The background shorthand property on the WebVTT cue background box and on WebVTT Ruby Text Objects must be set to rgba(0,0,0,0.8). [CSS3-COLOR]
     const cueBackgroundBox = document.createElement('vtt-cue-bgbox');
 

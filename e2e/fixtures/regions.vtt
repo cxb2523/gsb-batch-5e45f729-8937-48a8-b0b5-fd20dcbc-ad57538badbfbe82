@@ -1,0 +1,38 @@
+WEBVTT
+
+REGION
+id:bottom width:50%
+lines:4
+regionanchor:50%,100% viewportanchor:50%,100%
+scroll:up
+
+REGION
+id:topleft width:40%
+lines:3
+regionanchor:0%,0% viewportanchor:0%,0%
+
+REGION
+id:bottomright width:25%
+lines:2
+regionanchor:100%,100% viewportanchor:100%,100%
+
+00:00:00.000 --> 00:00:05.000 region:bottom
+BOTTOM REGION CUE A
+
+00:00:00.000 --> 00:00:05.000 region:bottom
+BOTTOM REGION CUE B
+
+00:00:00.000 --> 00:00:05.000 region:topleft
+TOP LEFT REGION
+
+00:00:00.000 --> 00:00:05.000 region:bottomright
+BOTTOM RIGHT REGION
+
+00:00:00.000 --> 00:00:05.000 line:80%
+DETACHED LINE CUE
+
+00:00:00.000 --> 00:00:05.000 vertical:rl
+VERTICAL DETACHED
+
+00:00:00.000 --> 00:00:05.000 size:40%
+DETACHED SIZE CUE
