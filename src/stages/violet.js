@@ -112,7 +112,7 @@ class Ribcage extends Prop {
         parts.push(paint(new THREE.TorusGeometry(15, 1.2, 4, 12).rotateX(Math.PI / 2).translate(sx * 150, 6, -z), HOT, 1));
       }
     }
-    this.mesh = new THREE.Mesh(mergeGeometries(parts), wMat());
+    this.mesh = new THREE.Mesh(this.ownGeo(mergeGeometries(parts)), wMat());
     this.root.add(this.mesh);
   }
   update(dt) {
@@ -131,7 +131,7 @@ class LowRib extends Prop {
   constructor(s, o) {
     super('lowrib', s, o);
     this.pts = archPts(70, -10, 54, 0, 15);
-    this.mesh = new THREE.Mesh(mergeGeometries([tubeOf(this.pts, 4.6, BONE, 0, 24), tubeOf(archPts(70, -8, 51.5, 3, 15), 0.7, SEAM, 1, 24)]), wMat());
+    this.mesh = new THREE.Mesh(this.ownGeo(mergeGeometries([tubeOf(this.pts, 4.6, BONE, 0, 24), tubeOf(archPts(70, -8, 51.5, 3, 15), 0.7, SEAM, 1, 24)])), wMat());
     this.mesh.castShadow = true;
     this.root.add(this.mesh);
   }

@@ -167,6 +167,17 @@ let composer, renderPass, bloomPass, outputPass, finalPass;
 export const GFX = {};
 let basePixelRatio = 1, dynScale = 1;
 const frameTimes = [];
+let dynCooldown = 0;
+let shadowsEnabled = true;
+
+// Device-pixel-ratio baseline of each quality tier. 'auto' uses the same device cap as boot (1.75) and lets the
+// adaptive controller scale around it via dynScale (0.55..1); the manual tiers fix the ratio themselves.
+const qualityBasePR = (q, dpr) => {
+  if (q === 'low') return Math.min(dpr, 1) * 0.75;
+  if (q === 'medium') return Math.min(dpr, 1.25);
+  if (q === 'high') return Math.min(dpr, 2);
+  return Math.min(dpr, 1.75);   // 'auto' and any unknown value
+};
 
 export const POST = {
   vignette: 0.42, grain: 0.035, ca: 0.0012, radial: 0, flash: 0, flashColor: new THREE.Color(1, 1, 1),
@@ -293,14 +304,28 @@ export function initRenderer(container) {
 export function applyQuality(q) {
   const renderer = G.renderer;
   if (!renderer) return;
+  if (q !== 'auto' && q !== 'low' && q !== 'medium' && q !== 'high') q = 'auto';
   G.quality = q;
+  // Keep the persisted setting as the single source of truth (the menu writes it before calling us; dev hooks too).
+  if (G.settings) G.settings.quality = q;
   const dpr = window.devicePixelRatio || 1;
-  if (q === 'low') { basePixelRatio = Math.min(dpr, 1) * 0.75; renderer.shadowMap.enabled = false; bloomPass.enabled = true; }
-  else if (q === 'medium') { basePixelRatio = Math.min(dpr, 1.25); renderer.shadowMap.enabled = true; bloomPass.enabled = true; }
-  else { basePixelRatio = Math.min(dpr, q === 'high' ? 2 : 1.5); renderer.shadowMap.enabled = true; bloomPass.enabled = true; }
+  basePixelRatio = qualityBasePR(q, dpr);
+  const wantShadows = q !== 'low';
+  const shadowChanged = renderer.shadowMap.enabled !== wantShadows;
+  renderer.shadowMap.enabled = wantShadows;
+  bloomPass.enabled = true;
+  // Every tier change restarts the adaptive-resolution controller from a clean window: dynScale returns to the
+  // tier baseline and the old frame samples / cooldown (which may date from a previous manual tier) are dropped,
+  // so returning to AUTO always resumes dynamic scaling instead of staying on a stale fixed scale.
   dynScale = 1;
-  // Force materials to recompile if shadow state changed.
-  G.scene?.traverse(o => { if (o.material) { const m = Array.isArray(o.material) ? o.material : [o.material]; m.forEach(mm => { mm.needsUpdate = true; }); } });
+  frameTimes.length = 0;
+  dynCooldown = 0;
+  // A shadow toggle changes shader defines across materials, so force their programs to recompile. Resolution-only
+  // changes (auto/medium/high share shadows-on) need no material recompilation — that would hitch every tier click.
+  if (shadowChanged) {
+    G.scene?.traverse(o => { if (o.material) { const m = Array.isArray(o.material) ? o.material : [o.material]; m.forEach(mm => { mm.needsUpdate = true; }); } });
+  }
+  shadowsEnabled = wantShadows;
   resize();
 }
 
@@ -317,8 +342,8 @@ export function resize() {
   finalPass.uniforms.uRes.value.set(w * pr, h * pr);
 }
 
-// Adaptive resolution: keep frame time near budget.
-let dynCooldown = 0;
+// Adaptive resolution: keep frame time near budget. The window/cooldown are reset by applyQuality so a switch
+// back to AUTO starts a fresh measurement rather than inheriting samples from a manual tier.
 function adaptResolution(rdt) {
   if (G.settings.quality !== 'auto') return;
   frameTimes.push(rdt);
@@ -330,6 +355,10 @@ function adaptResolution(rdt) {
   if (med > 1 / 50 && dynScale > 0.55) { dynScale = Math.max(0.55, dynScale - 0.1); resize(); dynCooldown = 1.5; frameTimes.length = 0; }
   else if (med < 1 / 75 && dynScale < 1) { dynScale = Math.min(1, dynScale + 0.05); resize(); dynCooldown = 3; frameTimes.length = 0; }
 }
+
+// Read-only view of the adaptive controller for the dev probe / regression checks.
+export const adaptiveState = () => ({ quality: G.settings.quality, dynScale, dynCooldown, samples: frameTimes.length, pr: G.renderer ? G.renderer.getPixelRatio() : null });
+GFX.adaptive = adaptiveState;
 
 export function renderFrame(rdt) {
   const u = finalPass.uniforms;
@@ -512,6 +541,11 @@ export function bakeSpaceSky(band) {
   scene.add(m);
   new THREE.CubeCamera(0.1, 200, rt).update(G.renderer, scene);
   m.geometry.dispose(); mat.dispose();
+  // Keep the cube render target alive together with its texture: rt.texture is the baked nebula map cached on the
+  // stage world and sampled every frame by the sky. Calling rt.dispose() here would also tear down the cube texture's
+  // GL storage in this three version and leave a black sky. The bake runs at most once per stage (useStageWorld guards
+  // with SW._skyMap), so the bake-only FBO/depth allocations are a bounded one-time cost, not a per-switch leak.
+  rt.texture.userData.bakeRT = rt;
   return rt.texture;
 }
 

@@ -240,7 +240,8 @@ class Hulk extends Prop {
     super('hulk', s, o);
     this.R = o.r ?? 26;
     const parts = hullParts([], { R: this.R, len: this.len, segs: 12, ring: 26, gap: o.gap ?? 0.3, seed: o.seed ?? 7 });
-    this.mesh = new THREE.Mesh(mergeGeometries(parts), spaceMats().hull);
+    const hulkGeo = this.ownGeo(mergeGeometries(parts));
+    this.mesh = new THREE.Mesh(hulkGeo, spaceMats().hull);
     this.mesh.position.set(this.u, this.v, 0);
     this.mesh.rotation.z = o.roll ?? 0;
     this.root.add(this.mesh);
@@ -262,7 +263,7 @@ class SpinWreck extends Prop {
     this.spinG = new THREE.Group();
     this.spinG.position.set(this.u, this.axisV, 0);
     this.spinG.rotation.z = this.ang;
-    this.spinG.add(new THREE.Mesh(wreckGeo(this.R, this.len, this.walls), spaceMats().hull));
+    this.spinG.add(new THREE.Mesh(this.ownGeo(wreckGeo(this.R, this.len, this.walls)), spaceMats().hull));
     this.root.add(this.spinG);
   }
   // hole i of a wall, turned with the wreck → [x, y, r] relative to the axis

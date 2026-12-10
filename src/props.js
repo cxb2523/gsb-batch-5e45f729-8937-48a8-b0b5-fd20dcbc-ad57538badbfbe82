@@ -107,6 +107,8 @@ function orientToRail(obj, s) {
 
 // Base class for props; stage-specific props register their own types (registerProp). A long prop reaches forward
 // from s (local -Z) for `len` metres (o.len) and stays until the player has flown its whole length.
+// Resources created per instance (unique merged geometries / cloned materials) are registered with ownGeo/ownMat and
+// released in dispose(); shared cached geometries and materials (GEO, the *_MATS singletons) are never registered.
 export class Prop {
   constructor(type, s, o) {
     this.type = type; this.s = s; this.u = o.u ?? 0; this.v = o.v ?? 0; this.o = o; this.len = o.len ?? 0;
@@ -117,12 +119,21 @@ export class Prop {
     this.wp = railToWorld(s, this.u, this.v, new THREE.Vector3());
     G.scene.add(this.root);
     this.targets = [];
+    this._ownedGeo = [];
+    this._ownedMat = [];
   }
+  ownGeo(g) { this._ownedGeo.push(g); return g; }
+  ownMat(m) { this._ownedMat.push(m); return m; }
   addTarget(t) { this.targets.push(t); TARGETS.add(t); }
   dispose() {
     this.alive = false;
     for (const t of this.targets) { t.alive = false; TARGETS.delete(t); }
     G.scene.remove(this.root);
+    // Release per-instance GPU resources. Shared caches are not in these lists and stay alive for later spawns.
+    for (const g of this._ownedGeo) g.dispose();
+    for (const m of this._ownedMat) m.dispose();
+    this._ownedGeo.length = 0;
+    this._ownedMat.length = 0;
   }
   // relative rail coords of the player
   rel() { const P = G.player; return { ds: G.rail.d - this.s, u: P.u - this.u, v: P.v }; }
@@ -362,7 +373,8 @@ class Tower extends Prop {
     super('tower', s, o);
     if (!_towerMat) _towerMat = towerBodyMat();
     this.h = o.h ?? 80;
-    this.body = new THREE.Mesh(new THREE.BoxGeometry(14, this.h, 14).translate(0, this.h / 2, 0), _towerMat);
+    const bodyGeo = this.ownGeo(new THREE.BoxGeometry(14, this.h, 14).translate(0, this.h / 2, 0));
+    this.body = new THREE.Mesh(bodyGeo, _towerMat);
     this.body.castShadow = true; this.body.receiveShadow = true;
     railToWorld(s, this.u, 0, _p);
     const gy = groundHeight(_p.x, _p.z);
@@ -385,7 +397,7 @@ class Gate extends Prop {
     this.w = o.w ?? 30;
     this.pylons = [];
     for (const sx of [-1, 1]) {
-      const m = new THREE.Mesh(GEO.pylon, emissiveVertexMaterial({ roughness: 0.5, metalness: 0.5 }, 3.5));
+      const m = new THREE.Mesh(GEO.pylon, this.ownMat(emissiveVertexMaterial({ roughness: 0.5, metalness: 0.5 }, 3.5)));
       railToWorld(s, this.u + sx * this.w, 0, _p);
       m.position.set(this.u + sx * this.w, Math.max(0, groundHeight(_p.x, _p.z)), 0);
       m.castShadow = true;
@@ -398,7 +410,9 @@ class Gate extends Prop {
       this.pylons.push(tgt);
       this.addTarget(tgt);
     }
-    this.curtain = new THREE.Mesh(new THREE.PlaneGeometry(this.w * 2 - 6, 44).translate(0, 24, 0), curtainMat.clone());
+    const curtainGeo = this.ownGeo(new THREE.PlaneGeometry(this.w * 2 - 6, 44).translate(0, 24, 0));
+    const curtainMatInst = this.ownMat(curtainMat.clone());
+    this.curtain = new THREE.Mesh(curtainGeo, curtainMatInst);
     this.curtain.material.uniforms.uTime = ATMO.uTime;
     this.curtain.position.x = this.u;
     this.root.add(this.curtain);

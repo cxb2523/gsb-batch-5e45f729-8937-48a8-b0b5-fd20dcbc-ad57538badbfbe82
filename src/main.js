@@ -11,7 +11,7 @@ import { initFX, beginFXFrame, updateFX, clearFX, bigFlash, addShake, FX, explod
 import { PlayerShip, updateCamera, resetCamera, CAM } from './ship.js';
 import { updatePlayerWeapons, updateEnemyBullets, clearWeapons, resetCharge, WSTATE, ebullets } from './weapons.js';
 import { updateEnemies, clearEnemies, warmEnemies, unwarmEnemies, enemies } from './enemies.js';
-import { initProps, updateProps, spawnProp } from './props.js';
+import { initProps, updateProps, spawnProp, resetProps } from './props.js';
 import { initWingmen, resetWingmen, updateWingmen, updateWingmenTrails, setWingMode, setWingStance, sortieAll, WING, kotaOr } from './wingmen.js';
 import { initBoss, useBoss, BOSS } from './boss.js';
 import { updateFlybys, clearFlybys } from './flyby.js';
@@ -98,6 +98,37 @@ async function boot() {
   requestAnimationFrame(loop);
   if (__DEV__) Object.assign(window, {
     G, BOSS, WING, ship, emit, Input, POST, GFX, THREE,
+    // Regression helpers for sky/quality switching: __stage performs the same load path as a mission-select
+    // sortie (useStage + setupStage), __quality mirrors the settings-menu quality handler.
+    __stage: (id, d = 0) => {
+      const def = MISSIONS.find(m => m.id === id)?.def || STAGES.find(s => s.id === id);
+      if (!def) return { ok: false, error: 'unknown stage ' + id };
+      hideScreens(); closeScreens();
+      if (CUR !== def) { useStage(def); warmStage(); }
+      setupStage(d, false);
+      return { ok: true, cur: CUR.id, state: G.state, space: !!G.space, uSpace: ATMO.uSpace.value, stars: ATMO.uStars.value };
+    },
+    __quality: (q) => {
+      if (!['auto', 'low', 'medium', 'high'].includes(q)) return { ok: false };
+      G.settings.quality = q;
+      saveSettings();
+      applyQuality(q);
+      return { ok: true, quality: G.settings.quality, pr: G.renderer.getPixelRatio(), shadow: G.renderer.shadowMap.enabled };
+    },
+    __sky: () => {
+      let sky = null;
+      G.scene.traverse(o => { if (o.material?.uniforms?.uSpace) sky = o.material; });
+      const u = sky?.uniforms || ATMO;
+      return {
+        uSpace: u.uSpace?.value, stars: u.uStars?.value,
+        map: u.uSpaceMap?.value?.uuid || null,
+        mapW: u.uSpaceMap?.value?.image?.width || u.uSpaceMap?.value?.width || null,
+        fogDensity: G.scene.fog?.density,
+        shadow: G.renderer.shadowMap.enabled, pr: G.renderer.getPixelRatio(),
+        info: { ...G.renderer.info.memory, programs: G.renderer.info.programs?.length ?? 0 },
+        heap: performance.memory ? { used: performance.memory.usedJSHeapSize, total: performance.memory.totalJSHeapSize, limit: performance.memory.jsHeapSizeLimit } : null,
+      };
+    },
     __jump: (d) => { G.run = G.run || newRun(); hideScreens(); setupStage(d, false); },
     __start: () => startMission(),
     CAMP, progress,
@@ -302,6 +333,9 @@ function enterTitle(first) {
   if (CUR !== STAGES[0]) useStage(STAGES[0]);
   G.rail.d = CUR.attract[0];
   G.rail.speed = 45;
+  // Drop the previous mission's spawned props (and release their per-instance GPU resources) so the title
+  // fly-through only ever shows AZURE's world; otherwise far-out space wreckage could linger behind menus.
+  resetProps(G.rail.d);
   resetTerrain();
   updateTerrain(G.rail.d, true);
   startLevel(1e9);             // no events in attract mode

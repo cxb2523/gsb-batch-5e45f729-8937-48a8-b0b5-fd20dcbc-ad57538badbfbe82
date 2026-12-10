@@ -468,6 +468,11 @@ export function initWorld() {
 // `space` (true or { band }) makes it a space stage: no terrain, sea or clouds, no gravity, and a nebula sky that is
 // baked once per stage (band: the normal of the nebula's brightest plane). Its palettes read as nebula colours:
 // zenith = deep space, mid / horizon = the two nebula colours, cloud = bright cores, cloudShadow = dust, cloudCover = strength.
+//
+// Sky ownership invariant: the sky mode (ATMO.uSpace) and every atmosphere uniform (colours, uStars, fog, sun) are
+// replaced synchronously here, before the next frame is rendered. Entering a planet stage therefore clears the
+// space branch and uStars immediately — the previous stage's nebula map may stay cached for a future visit but is
+// never sampled while uSpace === 0.
 export function useStageWorld(def) {
   SW = def.world;
   zoneW = SW.zoneW; pathX = SW.pathX;
@@ -485,6 +490,9 @@ export function useStageWorld(def) {
   water.visible = G.sea;
   clouds.visible = !SW.space && SW.clouds !== false;
   resetTerrain();
+  // Apply the entry palette right away (distance 0): the switch callback renders its first frame with POST.fade at
+  // black anyway, but this guarantees no frame — including any sampled/stepped one — mixes the old atmosphere.
+  setWorldAtmosphere(0);
 }
 
 export function setWorldAtmosphere(d) {
