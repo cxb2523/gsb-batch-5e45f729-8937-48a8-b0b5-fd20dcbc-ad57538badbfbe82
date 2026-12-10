@@ -110,6 +110,10 @@ export function useResumePosition(options: UseResumePositionOptions): UseResumeP
 
   // Restore on mount / videoId change (iOS only).
   React.useEffect(() => {
+    // Clear the previous video's restored position immediately so the new
+    // video never appears resumable while its own lookup is still in flight
+    // (or turns out to have no saved position).
+    setRestoredPosition(null);
     if (Platform.OS === 'android') return;
     if (!storage) return;
     let cancelled = false;

@@ -45,6 +45,12 @@ For earlier releases, see [GitHub Releases](https://github.com/BunnyWay/bunny-st
 
 ### Fixed
 
+- `useBunnyStreamPlayer`: reset the accumulated progress when `onReady` reports
+  a different `videoId`, so the previous source's position never carries over
+  to the next video.
+- `useResumePosition` (iOS): clear the restored position as soon as the
+  `videoId` changes, so a newly opened video never appears resumable with the
+  previous video's saved position while its own lookup is still in flight.
 - iOS example: select the Bunny App Store Connect team automatically and find
   external TestFlight testers through the app's beta groups.
 - Example app: resolve Node from the iOS build environment instead of a

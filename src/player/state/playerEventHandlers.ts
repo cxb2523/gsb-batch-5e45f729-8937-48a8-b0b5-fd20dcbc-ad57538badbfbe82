@@ -7,6 +7,8 @@ import type {
 import type { PlayerAction } from './playerReducer';
 import type { Dispatch, SetStateAction } from 'react';
 
+import { DEFAULT_PROGRESS } from './playerState';
+
 interface CurrentOptionsRef {
   current: UseBunnyStreamPlayerOptions | undefined;
 }
@@ -59,12 +61,20 @@ export function createPlayerEventHandlers(
   setProgress: Dispatch<SetStateAction<PlayerProgress>>,
   optionsRef: CurrentOptionsRef,
 ): PlayerEventHandlers {
+  // Tracks the videoId of the last READY event so a source change (which the
+  // reducer auto-resets state for) also drops the previous source's progress.
+  // Progress lives outside the reducer, so the reset has to happen here.
+  let lastReadyVideoId: string | null = null;
   return {
-    onReady: bindHandler(dispatch, optionsRef, 'onReady', (e) => ({
-      type: 'READY' as const,
-      videoId: e.videoId,
-      durationMs: e.durationMs,
-    })),
+    onReady: (e) => {
+      const payload = e.nativeEvent;
+      if (lastReadyVideoId !== null && lastReadyVideoId !== payload.videoId) {
+        setProgress(DEFAULT_PROGRESS);
+      }
+      lastReadyVideoId = payload.videoId;
+      dispatch({ type: 'READY', videoId: payload.videoId, durationMs: payload.durationMs });
+      optionsRef.current?.onReady?.(payload);
+    },
     onPlaybackStateChange: bindHandler(dispatch, optionsRef, 'onPlaybackStateChange', (e) => ({
       type: 'STATE_CHANGE' as const,
       state: e.state,
