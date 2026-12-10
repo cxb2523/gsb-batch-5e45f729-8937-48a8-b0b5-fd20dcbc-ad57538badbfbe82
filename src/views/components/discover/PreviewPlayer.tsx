@@ -13,12 +13,12 @@ const LOAD_TIMEOUT_MS = 30_000; // how long a source may take to load before the
 export interface PreviewPlayerProps {
   film: Film & { preview: Preview };
   licenseKey: string;
-  /** Fires each time the preview window plays through (again after a replay). */
-  onEnded?: () => void;
-  /** Fires once if the preview cannot load or play here. */
-  onError?: () => void;
-  /** Fires when the user replays the preview from the end card. */
-  onReplay?: () => void;
+  /** Fires each time the preview window plays through (again after a replay), with this film's id. */
+  onEnded?: (filmId: string) => void;
+  /** Fires once if the preview cannot load or play here, with this film's id. */
+  onError?: (filmId: string) => void;
+  /** Fires when the user replays the preview from the end card, with this film's id. */
+  onReplay?: (filmId: string) => void;
   /** The hand-off to the full film, shown on the end card and on the error card. */
   handoff?: ReactNode;
 }
@@ -49,9 +49,10 @@ export function PreviewPlayer({ film, licenseKey, onEnded, onError, onReplay, ha
   const { stream, startSec, durationSec } = film.preview;
 
   // Called from player events, which are wired once per film: these always see
-  // the parent's latest callbacks without rebuilding the player.
-  const fireEnded = useEffectEvent(() => onEnded?.());
-  const fireError = useEffectEvent(() => onError?.());
+  // the parent's latest callbacks without rebuilding the player. The film id is
+  // forwarded so the reel panel can reject events from a superseded instance.
+  const fireEnded = useEffectEvent((filmId: string) => onEnded?.(filmId));
+  const fireError = useEffectEvent((filmId: string) => onError?.(filmId));
 
   useEffect(() => {
     const node = mountRef.current;
@@ -88,7 +89,7 @@ export function PreviewPlayer({ film, licenseKey, onEnded, onError, onReplay, ha
       failed = true;
       void player.unload().catch(() => {}); // stop a load that is still in flight
       setError(detail);
-      fireError();
+      fireError(film.id);
     };
 
     const finish = () => {
@@ -99,7 +100,7 @@ export function PreviewPlayer({ film, licenseKey, onEnded, onError, onReplay, ha
       player.pause();
       setEnded(true);
       setRemaining(0);
-      fireEnded();
+      fireEnded(film.id);
     };
 
     player.on(PlayerEvent.Ready, () => {
@@ -155,14 +156,27 @@ export function PreviewPlayer({ film, licenseKey, onEnded, onError, onReplay, ha
       .finally(() => clearTimeout(loadTimer));
 
     return () => {
+      // Mark this instance dead first: every event handler above checks
+      // `cancelled`, so no late TimeChanged/Ended/Error can reach React or the
+      // reel panel after the switch.
       cancelled = true;
       clearTimeout(loadTimer);
       playerRef.current = null;
-      uiManager.release();
+      // Teardown must never throw into React's commit or leave the instance
+      // alive; each step is independent so a failure in one still releases the rest.
+      try {
+        uiManager.release();
+      } catch {
+        /* the UI manager may already be torn down */
+      }
       container.remove();
-      void player.destroy().catch(() => {});
+      try {
+        void player.destroy().catch(() => {});
+      } catch {
+        /* destroy is best-effort on an already-failed player */
+      }
     };
-  }, [film.title, stream.url, stream.type, startSec, durationSec, licenseKey]);
+  }, [film.id, film.title, stream.url, stream.type, startSec, durationSec, licenseKey]);
 
   const replay = () => {
     const player = playerRef.current;
@@ -172,7 +186,9 @@ export function PreviewPlayer({ film, licenseKey, onEnded, onError, onReplay, ha
     endedRef.current = false; // re-arm the cut-off for the next pass
     setEnded(false);
     setRemaining(durationSec);
-    onReplay?.();
+    // The click handler is re-bound on every render, so the prop is current;
+    // route it directly rather than through the once-wired effect event.
+    onReplay?.(film.id);
     player.seek(startSec);
     player.play().catch(() => {});
   };

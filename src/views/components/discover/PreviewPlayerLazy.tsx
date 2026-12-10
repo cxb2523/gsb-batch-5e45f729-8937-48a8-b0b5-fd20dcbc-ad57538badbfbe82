@@ -8,9 +8,11 @@ const LoadedPlayer = lazy(() => import('./PreviewPlayer.js').then(m => ({ defaul
  * Catches a failure to load the player chunk itself (a network blip in the
  * sandbox, or a chunk hash that changed with a redeploy), which would
  * otherwise blank the whole widget. Shows the same card as a failed preview.
+ * The reported film id lets the reel count the failure against the current
+ * selection only.
  */
 class PlayerChunkBoundary extends Component<
-  { title: string; handoff?: ReactNode; onError?: () => void; children: ReactNode },
+  { title: string; filmId: string; handoff?: ReactNode; onError?: (filmId: string) => void; children: ReactNode },
   { failed: boolean }
 > {
   state = { failed: false };
@@ -21,7 +23,7 @@ class PlayerChunkBoundary extends Component<
 
   componentDidCatch(error: unknown) {
     console.warn('[bitflix-discover] the preview player failed to load', error);
-    this.props.onError?.();
+    this.props.onError?.(this.props.filmId);
   }
 
   render() {
@@ -43,7 +45,12 @@ class PlayerChunkBoundary extends Component<
  */
 export function PreviewPlayerLazy(props: PreviewPlayerProps) {
   return (
-    <PlayerChunkBoundary title={props.film.title} handoff={props.handoff} onError={props.onError}>
+    <PlayerChunkBoundary
+      title={props.film.title}
+      filmId={props.film.id}
+      handoff={props.handoff}
+      onError={props.onError}
+    >
       <Suspense
         fallback={
           <div className="player-stage preview-stage">
