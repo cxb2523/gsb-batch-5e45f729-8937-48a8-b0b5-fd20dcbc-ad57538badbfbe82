@@ -40,6 +40,16 @@
 // hooks for automated tests (see #offscreen in gpu.js): the state of the streaming, moving the camera, reading a frame back
 window.abyssal = {
   state: () => ({ x: F[CX], y: F[CY], z: F[CZ], loaded: nLoaded, wanted: nWanted, inflight, coreVerts, winX, winZ, w: W, h: H, fmt: FMT }),
+  // test hooks for the warp relay: the rock field at a point, whether a point's tiles are in, and the relay's state
+  rock: (x, y, z) => rockD(x, y, z),
+  ready: (x, z) => tilesReadyAt(x, z),
+  floorAt: (x, z, y) => floorLoadedAt(x, z, y),
+  warpState: () => ({ warp: !!warp, pending: mePending, me: !!me, pick: mePick }),
+  // a viewpoint jump exactly as the digit keys make one (warpTo plus the body's hand-over)
+  warp: (i) => { const p = i < 6 ? POSES[i] : DEEPS[i - 6]; warpTo(p); meWarp(); },
+  // persistence: write the kept place now, and read back what is kept
+  save: () => keepAt(),
+  stored: () => { try { return JSON.parse(localStorage.abyssalAt); } catch { return null; } },
   look: (x, y, z, tx, ty, tz) => { lookAt(x, y, z, tx, ty, tz); F[VX] = F[VY] = F[VZ] = 0; },
   pose: (i) => lookAt(...(i < 6 ? POSES[i] : DEEPS[i - 6])),
   rays: (v) => { RAYS = v; },

@@ -504,6 +504,9 @@ function sonarDraw(cv, dt) {
 // their own. The view looks where the mouse points; the body follows as fast as that body can turn, and the camera
 // rides behind it. mePick: the species chosen in the menu, -1 for the free camera of old.
 let mePick = -1, meStamina = 1, meZoom = 0.5, meBurstT = 0; // meZoom: 0 the view from over the head .. 2 far behind (0.5 until the wheel is turned)
+// mePending: a warp (viewpoint key, first dive or creature switch) is waiting for the tiles under the camera to load;
+// warpRelay() in main.js finishes it as soon as the world is there, so nothing is placed on guessed-away rock
+let mePending = 0;
 try { const z = +localStorage.abyssalZoom; if (z >= 0 && z <= 2) meZoom = z; } catch {}
 function meZoomBy(d) { meZoom = clamp(meZoom + d, 0, 2); keep('abyssalZoom', meZoom.toFixed(2)); }
 // a burst: a second of top speed whatever the keys say, for nearly half of the stamina
@@ -519,32 +522,78 @@ try { const v = localStorage.abyssalMe; if (v !== undefined && v !== null && v !
 function meChoose(s) { mePick = s; keep('abyssalMe', s); }
 // how far behind its creature the camera rides
 const meFar = (s) => 1.3 + CRIT[s].len * (s === CRAB ? 3.2 : 1.9);
-// makes the creature in play match the choice: at the camera's place, looking where it looks
-function meSync() {
-  if (me && me.s === mePick) return;
-  if (me) { const i = bots.indexOf(me); if (i >= 0) { bots[i] = bots[bots.length - 1]; bots.pop(); } me = null; }
-  if (mePick < 0) return;
-  // It appears ahead of the camera, where the camera will be looking at it from; if a body that size has no room
-  // there, in the nearest open water around (higher up first).
-  const c = CRIT[mePick], R = max(0.3, c.len * 0.1), far = meFar(mePick), cp = cos(F[PIT]), fx = sin(F[YAW]) * cp, fy = sin(F[PIT]), fz = -cos(F[YAW]) * cp;
-  let p = [F[CX] + fx * far, min(F[CY] + fy * far, -1 - c.len * 0.2), F[CZ] + fz * far];
-  if (!roomAt(p[0], p[1], p[2], R * 1.5 + 0.5)) {
-    let found = false;
-    for (let k = 1; k <= 8 && !found; k++) for (let i = 0; i < 12 && !found; i++) {
-      const a = i / 12 * TAU, e = (i % 3) * 0.5, r = k * (1 + c.len * 0.35), q = [F[CX] + cos(a) * cos(e) * r, min(F[CY] + sin(e) * r, -1 - c.len * 0.2), F[CZ] + sin(a) * cos(e) * r];
-      if (roomAt(q[0], q[1], q[2], R * 1.5 + 0.5)) { p = q; found = true; }
-    }
+// a body's collision radius and the room its placement asks for
+const meRadius = (s) => max(0.3, CRIT[s].len * 0.1);
+const meRoomR = (s) => meRadius(s) * 1.5 + 0.5;
+// the nearest open water of radius r around the camera (the point ahead first, then rings, higher up first).
+// Only a point whose tiles are in is trusted: where the world is not loaded yet rockD() can only report water, and a
+// body placed on that guess would be born inside rock once the tiles arrive. Returns null while the tiles are missing.
+function meSafeSpot(s) {
+  const c = CRIT[s], r = meRoomR(s), far = meFar(s), cp = cos(F[PIT]), fx = sin(F[YAW]) * cp, fy = sin(F[PIT]), fz = -cos(F[YAW]) * cp;
+  const head = [F[CX] + fx * far, min(F[CY] + fy * far, -1 - c.len * 0.2), F[CZ] + fz * far];
+  if (!tilesReadyAt(F[CX], F[CZ])) return null;
+  // a point is only trusted when its own 3 x 3 tiles are in: the biggest body's spot can be a tile beyond the
+  // camera's own neighbourhood, and roomAt() cannot tell rock from water where nothing is loaded
+  const open = (q) => tilesReadyAt(q[0], q[2]) && roomAt(q[0], q[1], q[2], r);
+  if (open(head)) return head;
+  for (let k = 1; k <= 8; k++) for (let i = 0; i < 12; i++) {
+    const a = i / 12 * TAU, e = (i % 3) * 0.5, rad = k * (1 + c.len * 0.35), q = [F[CX] + cos(a) * cos(e) * rad, min(F[CY] + sin(e) * rad, -1 - c.len * 0.2), F[CZ] + sin(a) * cos(e) * rad];
+    if (open(q)) return q;
   }
-  me = botAdd(mePick, p, F[YAW] - PI / 2); me.me = true; me.age = 9; me.v = 0; meStamina = 1;
+  // tiles under the camera are in but the (far) body point's tiles still stream: wait rather than trust roomAt() there
+  if (!tilesReadyAt(head[0], head[2])) return null;
+  return head; // the local tiles are in and no open water was found: the collision code works it out from the real field
+}
+// every part of the "new body" state that must not be inherited from the creature played before. A switch of species
+// and a death-and-return both start from here, so no health, hurt flash, message, claw, stance or cooldown survives.
+function meResetLife(s, weak) {
+  meHP = weak ? (s === CRAB ? 0.3 : 0.6) : 1;
+  meLost = weak && s === CRAB ? (Math.random() < 0.5 ? 1 : 2) : 0;
+  meClawT = 0; meStamina = 1; meBurstT = 0; meDart = 0; meLeapT = 0;
+  meActT = 0; meHurtT = -9; meMsgT = 0; meMsg = ''; meCause = ''; meDown = 0;
+  meKX = 0; meKZ = 0;
+}
+// makes the creature in play match the choice: at the camera's place, looking where it looks, with nothing carried
+// over from the body it replaces. While a warp is still waiting for its tiles the placement is left to the relay
+// (mePending), so a menu switch during a jump lands with the new body once the world is actually there.
+function meSync() {
+  if (me && me.s === mePick && !mePending) return;
+  if (me) { const i = bots.indexOf(me); if (i >= 0) { bots[i] = bots[bots.length - 1]; bots.pop(); } me = null; }
+  if (mePick < 0) { mePending = 0; return; }
+  meResetLife(mePick, false);
+  const p = meSafeSpot(mePick);
+  if (!p) { mePending = 1; return; } // the tiles under the camera are still loading: mePlace() finishes this
+  mePlace(p);
+}
+// adds the new body at p with the view's heading, and all of its per-body motion state at rest
+function mePlace(p) {
+  mePending = 0;
+  me = botAdd(mePick, p, F[YAW] - PI / 2); me.me = true; me.age = 9; me.v = 0; me.vy = 0; me.wy = me.wp = 0; me.mode = 0;
+  me.pit = 0; me.ty = me.yaw; me.tp = 0; me.dead = 0; me.gur = false; me.snap = 0; me.tgt = null; me.stuck = 0; me.tries = 0;
   if (mePick === CRAB) F[PIT] = min(F[PIT], -0.3); // (the crab is looked at from above)
 }
-// after the camera was put somewhere (the viewpoint keys): the creature goes there too
-function meWarp() { if (!me) return; me.x = F[CX]; me.y = min(F[CY], -1 - CRIT[me.s].len * 0.2); me.z = F[CZ]; me.yaw = me.ty = F[YAW] - PI / 2; me.pit = 0; me.v = 0; me.mode = 0; me.wy = me.wp = 0; }
+// after the camera was put somewhere (the viewpoint keys, or a place kept from the last visit): the body is carried
+// over to the new place once its tiles are in. Until then meWarp asks the relay to do it (see warpRelay in main.js).
+function meWarp() {
+  if (!me) return;
+  if (!tilesReadyAt(F[CX], F[CZ])) { mePending = 1; return; }
+  meWarpNow();
+}
+// the actual hand-over: position, heading and per-body state all start from the view, clear of the rock
+function meWarpNow() {
+  if (!me) return;
+  const p = meSafeSpot(me.s);
+  if (!p) { mePending = 1; return; }
+  me.x = p[0]; me.y = p[1]; me.z = p[2];
+  me.yaw = me.ty = F[YAW] - PI / 2; me.pit = me.tp = 0; me.v = 0; me.vy = 0; me.mode = 0; me.wy = me.wp = 0;
+  me.dead = 0; me.gur = false; me.snap = 0; me.tgt = null; me.stuck = 0; meKX = meKZ = 0;
+}
 // rock in the way of a body of radius r at a point?
 const meBlocked = (x, y, z, r) => rockD(x, y, z) > -0.45 || (r > 0.6 && (inRock(x + r, y, z) || inRock(x - r, y, z) || inRock(x, y, z + r) || inRock(x, y, z - r) || inRock(x, y - r, z) || inRock(x, y + r, z)));
 // One frame of the player's creature. dyw, dpt: the turn of the view this frame (radians); mf, mr, mu: the keys
 // forward-back, right-left, up-down (-1..1); fast: the dash key.
 function meStep(dt, dyw, dpt, mf, mr, mu, fast) {
+  if (!me) return; // a warp is waiting for its tiles: the relay places the body before it can move
   if (meLifeStep(dt)) return; // (died and came back: the new body starts with the next frame)
   const b = me, c = CRIT[b.s], R = max(0.3, c.len * 0.1);
   F[YAW] += dyw; F[PIT] = clamp(F[PIT] - dpt, -1.35, 1.35);
@@ -750,7 +799,7 @@ function meLifeStep(dt) {
     const s = me.s, why = meHurtT > -1.5 && meCause ? meCause : 'Starved';
     for (const b of bots) if (b.tgt === me) { b.tgt = null; b.mode = 0; b.cool = brr(8, 14); }
     const i = bots.indexOf(me); if (i >= 0) { bots[i] = bots[bots.length - 1]; bots.pop(); } me = null;
-    meHP = s === CRAB ? 0.3 : 0.6; meLost = s === CRAB ? (Math.random() < 0.5 ? 1 : 2) : 0; meClawT = 0; meStamina = 1; meCause = ''; meSync(); meSay(why + ' · a new ' + CRITNAME[s].toLowerCase() + ' now'); fx('hurt');
+    mePick = s; meResetLife(s, true); meSync(); meSay(why + ' · a new ' + CRITNAME[s].toLowerCase() + ' now'); fx('hurt');
     return true;
   }
   if (meHeld && meDown <= 0) meAct();

@@ -19,6 +19,16 @@ let winX = 1e9, winZ = 1e9, nOrder = 0, nLoaded = 0, nWanted = 0, inflight = 0, 
 const LW = VIEWD > 105 ? WIN : VIEWD > 80 ? 7 : 6;
 const slotOf = (tx, tz) => (tx & (WIN - 1)) + WIN * (tz & (WIN - 1));
 const tileAt = (tx, tz) => { const t = slots[slotOf(tx, tz)]; return t && t.st === 2 && t.tx === tx && t.tz === tz ? t : null; };
+// The 3 x 3 tiles around a point must all be in: a body or the camera can be half a tile across a border, and the
+// collision field samples the neighbouring voxels. Until they are, every query at the point is guessed (cv returns
+// "water"), so a warp there is held back and completed by the relay once this is true (see warpRelay in main.js).
+function tilesReadyAt(x, z) {
+  const ctx = floor(x / TW), ctz = floor(z / TW);
+  for (let tz = ctz - 1; tz <= ctz + 1; tz++) for (let tx = ctx - 1; tx <= ctx + 1; tx++) if (!tileAt(tx, tz)) return false;
+  return true;
+}
+// the tile a point stands in, when it is loaded
+const tileLoadedAt = (x, z) => tileAt(floor(x / TW), floor(z / TW));
 
 function dropTile(t) {
   if (t.st === 2) { nLoaded--; for (const b of [t.vb, t.ib, t.leafB, t.solB, t.miscB]) if (b) b.destroy(); }
@@ -308,4 +318,37 @@ async function groundAt(x, z) {
   for (let g = NY - 2; g >= 0; g--) { const d = D[g * 4], da = D[(g + 1) * 4]; if (da <= 0 && d > 0) y = oy + (g + d / (d - da)) * VS; }
   rb.unmap(); rb.destroy(); out.destroy(); ub.destroy();
   return y;
+}
+
+// ---------------------------------------------------------------- the floor and the ceiling of a loaded point
+// Synchronous counterparts of groundAt(), read from the collision field of the tiles already in. The warp relay uses
+// these to fit the camera and the new body to the real sea floor instead of trusting a point that was aimed at a
+// window whose tiles were still empty (where cv() can only report water). null: no rock met inside the tile's band.
+// The sea floor surface is where the triline field crosses zero, found by bisection between two lattice values.
+function rockSurfaceAt(x, y, z) {
+  const gx = x / VS, gy = (y - OY) / VS, gz = z / VS;
+  const ix = floor(gx), iy = floor(gy), iz = floor(gz);
+  if (!tileLoadedAt(x, z)) return null;
+  const u = gx - ix, v = gy - iy, w = gz - iz;
+  const a = cv(ix, iy, iz), b = cv(ix, iy + 1, iz), c = cv(ix, iy, iz + 1), d = cv(ix, iy + 1, iz + 1);
+  const p = a + (cv(ix + 1, iy, iz) - a) * u, q = b + (cv(ix + 1, iy + 1, iz) - b) * u, r = c + (cv(ix + 1, iy, iz + 1) - c) * u, s = d + (cv(ix + 1, iy + 1, iz + 1) - d) * u;
+  const e = p + (q - p) * v; return (e + (r + (s - r) * v - e) * w) / 127;
+}
+// the highest rock below (or at) y0 at (x, z), down to the bottom of the tile's band; null if the column is open
+function floorLoadedAt(x, z, y0) {
+  const t = tileLoadedAt(x, z); if (!t) return null;
+  const yBot = t.oy + 4 * VS; // cv() is solid rock at and below the band's first four layers
+  if (y0 <= yBot) return yBot;
+  if (rockSurfaceAt(x, y0, z) === null) return null;
+  if (rockSurfaceAt(x, y0, z) > 0) return y0; // already inside rock
+  for (let y = y0 - VS; y >= yBot; y -= VS) {
+    const d = rockSurfaceAt(x, max(y, yBot), z);
+    if (d === null) return null;
+    if (d > 0) { // the surface is between y and the row above it: bisect it
+      let lo = max(y, yBot), hi = y + VS;
+      for (let i = 0; i < 8; i++) { const m = (lo + hi) / 2; if (rockSurfaceAt(x, m, z) > 0) lo = m; else hi = m; }
+      return hi;
+    }
+  }
+  return null;
 }

@@ -131,8 +131,8 @@ lookAt(...POSES[0]);
 // The browser remembers where the player is (localStorage.abyssalAt, written by keepAt: every few seconds once the
 // player has dived, when the page is left, and when settings are applied, which reloads it). The next visit builds
 // the world there, not at home, with the view as it was (back: the camera's place and angles, then the creature's
-// species, place, angles and health), and the dive puts the creature back. Key 1 is the way home.
-const keepAt = () => keep('abyssalAt', JSON.stringify([F[CX], F[CY], F[CZ], F[YAW], F[PIT]].concat(me ? [me.s, me.x, me.y, me.z, me.yaw, me.pit, meHP] : [])));
+// species, place, angles and health), and the dive puts the creature back. Key 1 is the way home. keepAt itself is
+// declared with the dive code below: it also has to know about the warp relay and the not-yet-placed new body.
 const BENCH = /[?&]bench/.test(location.search); // the measuring run at the end of this file: always at home
 let back = null; try { back = BENCH || JSON.parse(localStorage.abyssalAt); } catch {}
 if (Array.isArray(back) && back.length > 4 && back.every(isFinite)) for (let i = 0; i < 5; i++) F[i] = back[i]; else back = null;
@@ -377,6 +377,56 @@ function collide() {
   }
 }
 
+// ---------------------------------------------------------------- warp relay: clean jumps and creature changes
+// A viewpoint jump or a creature change hands the view (and the body) over to a place whose tiles may still be
+// streaming. While a tile is missing its collision field reads as open water, so placing anything at once could drop
+// the camera through the sea floor or birth a body inside a wall. A warp is therefore held in `warp` until the 3 x 3
+// tiles around the point are in; the relay then fits the eye to the floor and the body to open water. Only the latest
+// warp is remembered, so jumping from viewpoint to viewpoint as fast as the keys allow never queues work.
+let warp = null; // { pose: [x, y, z, tx, ty, tz] }: the jump to complete once the world under it is loaded
+// Fits the camera to the real terrain at its (x, z): lifted out of solid rock, never sunk below the floor, and held
+// just over the ground the way the viewpoints are. The aim point is raised by the same amount so the view direction
+// of the chosen pose is kept. The tiles must be loaded (tilesReadyAt); the caller guarantees it.
+function cameraLand() {
+  const x = F[CX], z = F[CZ], aimY = P6[4], eye0 = F[CY];
+  let y = eye0;
+  if (rockD(x, y, z) > -CR) { // inside or touching rock: rise until the whole camera sphere is clear
+    for (let i = 0; i < 64 && rockD(x, y, z) > -CR; i++) y += 0.5;
+  }
+  const floor = floorLoadedAt(x, z, y);
+  if (floor !== null) {
+    const minY = floor + CR + 0.35; // on the seabed, with the camera's radius and a margin of clear water
+    if (y < minY) y = minY;
+  }
+  y = min(y, -1.2); // never through the surface
+  P6[4] = aimY + (y - eye0);
+  F[CY] = y; P6[1] = y;
+  F[VX] = F[VY] = F[VZ] = 0; F[MX] = F[MY] = F[MZ] = 0;
+}
+// asks for a jump to a viewpoint pose. The eye goes there at once; the safe landing and the body's hand-over wait for
+// the tiles if they are not in yet. Repeated calls replace the pending jump, so no stale jump can land on top of a
+// newer one.
+function warpTo(pose) {
+  warp = { pose: pose.slice() };
+  lookAt(...pose);
+  warpRelay();
+}
+// completes the pending warp once the tiles under its point are loaded; called every frame before the world moves.
+// A body whose own spot is still streaming (mePending) keeps being retried here even after its warp has landed.
+function warpRelay() {
+  if (warp) {
+    if (!tilesReadyAt(F[CX], F[CZ])) { moveWindow(F[CX], F[CZ]); return; } // keep the window heading for the new place
+    const pose = warp.pose; warp = null;
+    // re-assert the chosen view (a frame's input could have nudged it while the tiles streamed), then land it safely
+    lookAt(...pose);
+    cameraLand();
+    if (mePick < 0) { meSync(); return; } // the free camera: take the old body away and clear any pending birth
+    if (me) meWarpNow(); // the body from before the jump is carried over (kept, not rebuilt, so its health survives)
+    else meSync(); // no body yet (a creature chosen while the jump was pending): born here, fully reset
+  }
+  if (mePending && mePick >= 0) { if (me) meWarpNow(); else meSync(); } // retry the held-back hand-over: reposition a body that exists, birth one that does not
+}
+
 function frame(now) {
   if (!OFF) requestAnimationFrame(frame); // offscreen: dev.js steps the frames
   // the frame rate setting (30 on Low, 60 on Medium): a frame is skipped until FT, less 2 ms, after the last one was due
@@ -420,6 +470,7 @@ function frame(now) {
   }
   lk += lkT > lk ? min(lkT - lk, dt * 0.2) : max(lkT - lk, -dt * 0.6); // (eased, so the detail does not arrive in steps)
   F[TIME] += dt;
+  warpRelay(); // a jump whose tiles have just come in: land the eye and hand the body over before anything moves
   {
     // touch, one finger: holding the finger away from where it went down keeps turning, like a joystick
     if (tId >= 0 && !TJ) {
@@ -435,11 +486,11 @@ function frame(now) {
     const jm = hypot(jmx, jmy), jk = jm > 1 ? 1 / jm : 1, tf = TJ ? -jmy * jk : tId >= 0 ? 0.7 : 0, tr = TJ ? jmx * jk : 0, tfast = TJ ? jm > 1.7 : tN > 1;
     if (me) me.gur = !menu && kg > 0;
     if (kz && me) meZoom = clamp(meZoom + kz * dt * 1.3, 0, 2); // a phone's camera button is held
-    meAway = menu; meHeld = !menu && kbt > 0;
+    meAway = menu || mePending; meHeld = !menu && kbt > 0;
     netFrame(dt);
     if (me && menu) { /* the creature waits while the menu is up */ }
-    else if (me) meStep(dt, dyw, dpt, tf || kf - kb, tr || kr - kl, ku - kd, ks || tfast); // playing a creature (bots.js)
-    else {
+    else if (me && !mePending) meStep(dt, dyw, dpt, tf || kf - kb, tr || kr - kl, ku - kd, ks || tfast); // playing a creature (bots.js)
+    else if (!me && !mePending && !warp) {
     const yaw = F[YAW] + dyw; let pitch = F[PIT] - dpt; pitch = pitch < -1.55 ? -1.55 : pitch > 1.55 ? 1.55 : pitch;
     const sp = ks || tfast ? 26 : 7, k = 1 - exp(-dt * 4.5), mf = tf || kf - kb, mr = tr || kr - kl, mu = ku - kd, cp = cos(pitch), sy = sin(yaw), cw = cos(yaw);
     const vx = F[VX] + ((sy * cp * mf + cw * mr) * sp - F[VX]) * k, vy = F[VY] + ((sin(pitch) * mf + mu) * sp - F[VY]) * k, vz = F[VZ] + ((-cw * cp * mf + sy * mr) * sp - F[VZ]) * k;
@@ -485,8 +536,8 @@ const key = (e, v) => {
       else if (e.code === 'KeyM') mute();
       else if (e.code === 'KeyZ') sonarZoom();
       else if (e.code === 'Escape') ui(true);
-      else if (e.code >= 'Digit1' && e.code <= 'Digit6') { lookAt(...POSES[e.code.charCodeAt(5) - 49]); meWarp(); }
-      else if (/^Digit[7890]$/.test(e.code)) { lookAt(...DEEPS[(e.code.charCodeAt(5) - 45) % 10]); meWarp(); }
+      else if (e.code >= 'Digit1' && e.code <= 'Digit6') { warpTo(POSES[e.code.charCodeAt(5) - 49]); meWarp(); }
+      else if (/^Digit[7890]$/.test(e.code)) { warpTo(DEEPS[(e.code.charCodeAt(5) - 45) % 10]); meWarp(); }
     }
   }
 };
@@ -580,12 +631,32 @@ const ui = (m) => {
   if (m) { if (!first) { bDive.textContent = 'Resume'; $('dh').hidden = false; } if (!$('cp').hidden) pickOpenUp(); release(); setTimeout(() => menu && bDive.focus(), 100); fitMenu(); } else document.activeElement.blur();
 };
 let first = true;
+// Only a state that has actually taken effect is worth keeping: while a warp is still waiting for its tiles, or the
+// new body has not been placed, the camera and the creature do not yet agree, so saving then would bring the next
+// visit back to a half-applied jump. The next save after the relay stores the landed state.
+const keepAt = () => {
+  if (warp || mePending || (mePick >= 0 && !me)) return;
+  keep('abyssalAt', JSON.stringify([F[CX], F[CY], F[CZ], F[YAW], F[PIT]].concat(me ? [me.s, me.x, me.y, me.z, me.yaw, me.pit, meHP] : [])));
+};
 setInterval(() => first || keepAt(), 3000); addEventListener('pagehide', () => first || keepAt());
 const go = () => {
   meSync();
   // the first dive starts as key 1 does: the creature at the first viewpoint, heading the way it looks
-  if (first && !back) { lookAt(...POSES[0]); meWarp(); } first = false;
-  if (back && me && me.s === back[5]) { me.x = back[6]; me.y = back[7]; me.z = back[8]; me.yaw = me.ty = back[9]; me.pit = back[10]; meHP = back[11]; } back = null;
+  if (first && !back) { warpTo(POSES[0]); meWarp(); } first = false;
+  // Returning to a kept place: only the same species comes back, at its own kept place and health - a different
+  // creature chosen in the menu starts fresh, with none of the old body's position, heading or health. The restored
+  // point is re-checked against the real collision field and nudged into open water when the tiles are in, so a body
+  // never comes back inside rock; if the tiles are still loading the relay places it when they arrive.
+  if (back && me && me.s === back[5]) {
+    meHP = clamp(back[11], 0, 1);
+    if (tilesReadyAt(back[6], back[8]) && roomAt(back[6], back[7], back[8], meRoomR(me.s))) {
+      me.x = back[6]; me.y = back[7]; me.z = back[8]; me.yaw = me.ty = back[9]; me.pit = back[10];
+      me.v = 0; me.vy = 0; me.wy = me.wp = 0; me.mode = 0; me.tgt = null;
+    } else if (tilesReadyAt(F[CX], F[CZ])) {
+      const p = meSafeSpot(me.s); if (p) { me.x = p[0]; me.y = p[1]; me.z = p[2]; me.yaw = me.ty = F[YAW] - PI / 2; me.pit = 0; }
+    } else mePending = 1;
+  }
+  back = null;
   hudWho(); pickClose(); netConnect();
   sound(); ui(false);
   // phones: go fullscreen and ask for landscape; where that is refused the CSS rotation still applies
@@ -636,7 +707,7 @@ bDive.onclick = go; $('o').onclick = () => ui(true);
   };
   $('x').onclick = () => panel('y'); $('xw').onclick = () => panel('yw'); $('xs').onclick = () => panel('ys'); $('xc').onclick = () => panel('kp');
   $('cb').onclick = () => panel($('cp').hidden ? 'cp' : 'kp'); bDive.onclick = () => leave(go);
-  $('dh').onclick = () => leave(() => { back = null; lookAt(...POSES[0]); meWarp(); go(); }); // (back: the place kept from the last visit is dropped)
+  $('dh').onclick = () => leave(() => { back = null; warpTo(POSES[0]); meWarp(); go(); }); // (back: the place kept from the last visit is dropped)
   // the sound panel: a choice is heard at once (audio.js)
   const srows = [...$('ys').querySelectorAll('p')], smark = () => srows.forEach((r, k) => r.querySelectorAll('button').forEach((b, i) => { b.className = i === SND[k] ? 'on' : ''; }));
   srows.forEach((r, k) => r.querySelectorAll('button').forEach((b, i) => { b.onclick = () => { SND[k] = i; sound(); sndApply(); smark(); }; }));
