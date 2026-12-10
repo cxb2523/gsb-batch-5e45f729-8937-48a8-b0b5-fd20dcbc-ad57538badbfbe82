@@ -1055,7 +1055,9 @@ void main() {
       const cur = this.cur = hist[j], prev = this.prev = j > 0 ? hist[j - 1] : null, race = this.raceView = !!cur.cam;
       this.previewView = cur.preview;
       if (cur.preview) return this.renderPreview(now);
-      this.pvT0 = null; this.stage.visible = true; if (this.pvFrame) this.pvFrame.visible = false;
+      this.pvT0 = null;   // (the overview session is over: the next one starts from the initial framing)
+      if (root.StuntsPreview && root.StuntsPreview.orbit) root.StuntsPreview.orbit.cancelDrag();
+      this.stage.visible = true; if (this.pvFrame) this.pvFrame.visible = false;
       // (OG mode: nothing eased, the original's own frame, for the ghost laid on its picture: ogGhostDraw)
       const a = this.easeA = prev && !this.ogHide ? Math.max(0, Math.min(1, (rt - prev.t) / Math.max(1, cur.t - prev.t))) : 1;
       // ease moving shapes from the same shape in the previous frame (nearest in the world)
@@ -2130,8 +2132,21 @@ void main() {
       return new T.Color(p[c * 3] / 63, p[c * 3 + 1] / 63, p[c * 3 + 2] / 63).convertSRGBToLinear();
     }
 
+    // The track code the game currently holds in gameconfig + 13 (9 bytes): a change while the
+    // track menu is open means the player switched track, and the overview must reset to its
+    // initial framing.
+    pvTrackKey() {
+      try {
+        const base = (this.D << 4) + this.S.gameconfig + 13, s = [];
+        for (let i = 0; i < 9; i++) { const c = this.mem[base + i]; if (!c) break; s.push(String.fromCharCode(c)); }
+        return s.join('');
+      } catch (_) { return ''; }
+    }
+
     // The track menu's overview in 3D: the whole track (the static meshes) on its land under the scenery's
-    // sky and horizon, seen from above and slowly circled. Shown in the 4:3 frame like the menu around it.
+    // sky and horizon, seen from above. The orbit state (azimuth / elevation / distance) is the single
+    // canonical StuntsPreview.orbit driven by main.js's pointer and wheel handlers; the camera below is
+    // a pure function of it, so the picture always matches the last input state exactly.
     renderPreview(now) {
       const B = this.worldBox;
       if (!B) return false;
@@ -2139,36 +2154,29 @@ void main() {
       if (this.carSuns) { this.carSunsAt(false, [], null, SUN_DIR.value); this.nearSunAt(false); }   // (nor the cars' shadows, nor the near map's)
       this.domeEased = false;   // (its own sky colours: the next race's are put straight in, not eased from these)
       if (this.marks) { const X = this.marks; X.n = 0; X.head = 0; X.last.clear(); X.g.setDrawRange(0, 0); X.mesh.visible = false; }   // (no tyre marks from the last race)
-      if (this.pvT0 == null) { this.pvT0 = this.pvLast = now; this.pvAuto = 0; this.pvZoom = this.pvZoomTo = 1; this.pvHov = this.pvHovTo = 0; this.pvEl = this.pvElTo = null; this.pvDragAt = null; this.pvDragT = 0; }
+      const orbit = root.StuntsPreview.orbit;
       const k = this.wide || 1, cx = (B.x0 + B.x1) / 2, cz = (B.z0 + B.z1) / 2;
       const r = Math.max(2500, Math.hypot(B.x1 - B.x0, B.z1 - B.z0) / 2 + 600);
       // looking down el, the frame's centre a little below the view axis: more sky above, the horizon in view
       // the track midway between the title and the buttons, the skyline above it; as close as fits the frame's
       // width (the whole canvas, widescreen too) and the space between title and buttons
-      // (?pv=el,shift,zoom tries another framing)
-      const pv = (/[?&]pv=([-\d.,]+)/.exec(root.location.search) || [])[1], [el0, shift, zoom] = pv ? pv.split(',').map(Number) : [0.19, -0.1, 0.96];
+      // (?pv=el,shift,frameZoom tries another framing)
+      const pv = (/[?&]pv=([-\d.,]+)/.exec(root.location.search) || [])[1];
+      const [elParam, shift, frameZoom] = pv ? pv.split(',').map(Number) : [root.StuntsPreview.INIT_EL, -0.1, 0.96];
       const fov = 54 * Math.PI / 180, f = 1 / Math.tan(fov / 2);
       LINE_PX.value = 0.1;
-      // a turn in about 80 seconds; the pointer over the track (between the title and the buttons, moved in the
-      // last few seconds) turns it instead, half a turn across the picture, and it stays where it was left
-      const pt = this.pointer, dt = Math.min(100, now - this.pvLast); this.pvLast = now;
-      if (this.pvEl == null) this.pvEl = this.pvElTo = el0;
-      // dragged with the button held (over the track, between the title and the buttons): left and right turn it,
-      // up and down tilt it; let go, and it turns on its own again from there
-      const drag = pt && (pt.b & 1) && pt.y > 0.1 && pt.y < 0.82;
-      if (drag && this.pvDragAt) {
-        this.pvHovTo -= (pt.x - this.pvDragAt.x) * Math.PI * 1.5;
-        this.pvElTo = Math.max(0.08, Math.min(0.53, this.pvElTo + (pt.y - this.pvDragAt.y) * 0.6));
-      }
-      this.pvDragAt = drag ? { x: pt.x, y: pt.y } : null;
-      if (drag) this.pvDragT = now;
-      if (!drag) this.pvAuto += dt * 0.00008;   // (turning on its own whenever it is not held)
-      const ease = 1 - Math.exp(-dt / 180);
-      this.pvHov += (this.pvHovTo - this.pvHov) * ease; this.pvEl += (this.pvElTo - this.pvEl) * ease;
-      const el = this.pvEl;
-      this.pvZoom = (this.pvZoom || 1) + ((this.pvZoomTo || 1) - (this.pvZoom || 1)) * ease;
-      const dist = zoom * this.pvZoom * Math.max(2 * r * f / (4 / 3) / k / 1.5, 2 * r * Math.sin(el) * f / 0.8);
-      const az = 0.7 + this.pvAuto + this.pvHov;
+      // First frame of a preview session (entering the track menu, or returning to it after another screen):
+      // start from the tuned initial framing, never from the previous visit's offset or zoom.
+      if (this.pvT0 == null) { this.pvT0 = now; orbit.startSession(Number.isFinite(elParam) ? elParam : root.StuntsPreview.INIT_EL); }
+      // Reset on switching track (name or world identity) and on a covering dialog closing.
+      orbit.setTrackKey(this.pvTrackKey());
+      orbit.setWorldVersion(this.W[0]);
+      orbit.setModal(!!root.document && !!root.document.querySelector('dialog[open]'));
+      // Applied directly, with no time easing and no auto rotation: while held the camera follows the pointer
+      // delta frame by frame; on release the state is frozen and the very next frame shows the final angle.
+      const { az, el, zoom } = orbit.view();
+      this.pvAz = az; this.pvEl = el; this.pvZoom = zoom; this.pvZoomTo = zoom;   // (live mirrors for inspection)
+      const dist = frameZoom * zoom * Math.max(2 * r * f / (4 / 3) / k / 1.5, 2 * r * Math.sin(el) * f / 0.8);
       const eye = new T.Vector3(cx + Math.sin(az) * Math.cos(el) * dist, B.y1 * 0.5 + Math.sin(el) * dist, cz + Math.cos(az) * Math.cos(el) * dist);
       const target = new T.Vector3(cx, B.y1 * 0.3, cz);
       this.cam.projectionMatrix.set(

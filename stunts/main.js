@@ -29,36 +29,73 @@ const inbox = new SharedArrayBuffer(32 + 256 * 1024);
 // 4:3 screen), [3] buttons
 const mouse = new SharedArrayBuffer(40), mouseI = new Int32Array(mouse);   // ([4..9]: the game's mouse range and offset, from the worker)
 Atomics.store(mouseI, 0, /[?&]nomouse/.test(location.search) ? 0 : 1);
+// The track menu's 3D overview owns one canonical orbit state (angle + distance) in
+// pv-controls.js; this handler only translates DOM pointer events into it and keeps the
+// game's own mouse driver in sync.
+const pvOrbit = typeof StuntsPreview !== 'undefined' && StuntsPreview.orbit ? StuntsPreview.orbit : null;
+// A gesture can die without a pointerup (the window loses focus, the pointer is cancelled
+// by a browser gesture, or it leaves the window): drop the held drag and release the
+// game's button so no "stuck press" can survive.
+function pvClearGesture() {
+  if (pvOrbit) pvOrbit.cancelDrag();
+  pointer.drag = false;
+  try { Atomics.store(mouseI, 3, 0); } catch (_) {}
+  if (typeof view !== 'undefined' && view && view.pointer) view.pointer = { ...view.pointer, b: 0, t: performance.now(), drag: false };
+}
+addEventListener('blur', pvClearGesture);
+document.addEventListener('visibilitychange', () => { if (document.hidden) pvClearGesture(); });
+document.addEventListener('pointerout', e => { if (e.relatedTarget == null) pvClearGesture(); });
 function pointer(e) {
   if (pointer.fake) return;   // (a press the page is making on the game's behalf: see afterDelete in qol.js)
   const r = canvas.getBoundingClientRect();
   // only over the 4:3 picture, and not while driving: the game's pointer at the picture's edge would make those
   // rows narrow (see the clip in frame()), showing black boxes beside the picture
   const over = e.clientX >= r.left && e.clientX < r.right && e.clientY >= r.top && e.clientY < r.bottom;
-  // (let go outside the picture: the drag and the game's button end all the same)
-  if (!over && e.type === 'pointerup') { pointer.drag = pointer.downInMenu = false; Atomics.store(mouseI, 3, 0); if (typeof view !== 'undefined' && view && view.pointer) view.pointer = { ...view.pointer, b: 0, t: performance.now() }; return; }
+  const nx = (e.clientX - r.left) / r.width, ny = (e.clientY - r.top) / r.height;
+  // An overview drag in progress is driven straight from the events: each move turns the
+  // orbit by exactly its pointer delta (the renderer just reads the state), so it follows
+  // the hand and freezes on release. Leaving the picture, a cancel or a released button
+  // ends the gesture at once (no stale anchor, no jump on re-entry).
+  if (pvOrbit && pvOrbit.ownsPointer(e.pointerId)) {
+    if (e.type === 'pointerup' || e.type === 'pointercancel' || !e.buttons) {
+      pvOrbit.end(e.pointerId);
+      pointer.drag = false;
+      Atomics.store(mouseI, 3, 0);   // (the overview drag never held the game's button)
+      if (view && view.pointer) view.pointer = { x: nx, y: ny, t: performance.now(), b: 0, drag: false };
+      return;
+    }
+    if (!over) { pvClearGesture(); return; }
+    pvOrbit.move(nx, ny);
+    // fall through: keep the game's cursor position and the shared pointer snapshot fresh
+  } else if (!over && e.type === 'pointerup') {
+    // (let go outside the picture with no overview drag: the drag and the game's button end all the same)
+    pointer.drag = pointer.downInMenu = false; Atomics.store(mouseI, 3, 0); if (typeof view !== 'undefined' && view && view.pointer) view.pointer = { ...view.pointer, b: 0, t: performance.now() }; return;
+  }
   // (a replay playing is a race view too, but its panel is worked with the mouse: the pointer stays the game's there)
   const driving = typeof view !== 'undefined' && view && view.raceView && performance.now() - (view.lastFrame || 0) < 300
     && !mem[(StuntsCode.DSEG << 4) + StuntsCode.SYM.game_replay_mode];
   if (!over || driving) return;
-  Atomics.store(mouseI, 1, Math.max(0, Math.min(65535, Math.round((e.clientX - r.left) / r.width * 65535))));
-  Atomics.store(mouseI, 2, Math.max(0, Math.min(65535, Math.round((e.clientY - r.top) / r.height * 65535))));
+  Atomics.store(mouseI, 1, Math.max(0, Math.min(65535, Math.round(nx * 65535))));
+  Atomics.store(mouseI, 2, Math.max(0, Math.min(65535, Math.round(ny * 65535))));
   // (the track menu's 3D overview is turned by dragging: presses over it, between the title and the buttons, are not
   // the game's, which would open the track picker)
   // (only where the overview itself shows: the track picker or any dialog over it takes its clicks as before)
-  const rx = (e.clientX - r.left) / r.width, ry = (e.clientY - r.top) / r.height;
-  let onPreview = typeof view !== 'undefined' && view && view.previewView && ry > 0.1 && ry < 0.82 && overviewAt(rx, ry);
+  const rx = nx, ry = ny;
+  const modalUp = !!document.querySelector('dialog[open]');
+  let onPreview = e.type === 'pointerdown' && !!pvOrbit && !modalUp
+    && typeof view !== 'undefined' && view && view.previewView && ry > 0.1 && ry < 0.82 && overviewAt(rx, ry);
+  if (onPreview) pvOrbit.begin(rx, ry, e.pointerId);
   // (a drag that began on the overview stays the overview's until let go, wherever it passes: not a press on a button)
-  if (e.type === 'pointerdown') pointer.drag = !!onPreview; else if (!e.buttons) pointer.drag = false;
-  if (pointer.drag && e.buttons) onPreview = true;
+  const previewDrag = !!(pvOrbit && pvOrbit.dragging);
+  if (e.type === 'pointerdown') pointer.drag = previewDrag; else if (!e.buttons) pointer.drag = false;
   // (and a press that began before the track menu came up, as the click on the main menu's Track sign: not a click in it)
   const inMenu = typeof view !== 'undefined' && view && view.previewView;
   if (e.type === 'pointerdown') pointer.downInMenu = inMenu; else if (!e.buttons) pointer.downInMenu = false;
-  if (e.buttons != null) Atomics.store(mouseI, 3, onPreview || (inMenu && !pointer.downInMenu) ? 0 : (e.buttons & 1 ? 1 : 0) | (e.buttons & 2 ? 2 : 0));
+  if (e.buttons != null) Atomics.store(mouseI, 3, previewDrag || (inMenu && !pointer.downInMenu) ? 0 : (e.buttons & 1 ? 1 : 0) | (e.buttons & 2 ? 2 : 0));
   // (and for the track menu's 3D overview, turned by dragging: 0..1 across the picture, and the buttons held)
-  if (typeof view !== 'undefined' && view) view.pointer = { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height, t: performance.now(), b: onPreview ? e.buttons || 0 : 0 };
+  if (typeof view !== 'undefined' && view) view.pointer = { x: rx, y: ry, t: performance.now(), b: previewDrag ? e.buttons || 0 : 0, drag: previewDrag };
 }
-addEventListener('pointermove', pointer); addEventListener('pointerdown', pointer); addEventListener('pointerup', pointer);
+addEventListener('pointermove', pointer); addEventListener('pointerdown', pointer); addEventListener('pointerup', pointer); addEventListener('pointercancel', pointer);
 // is the track menu's 3D overview showing at this point (0..1 across the picture)? The game's own cursor is drawn at the
 // pointer, its arrow down and to the right of the tip, so the pixel there is the cursor's: the ones just up and left of
 // it tell (over the track picker or a dialog, those are the box's own)
@@ -72,11 +109,11 @@ function overviewAt(rx, ry) {
 }
 // (the button still held from a click before the track menu came up: let go for the game at once)
 setInterval(() => { if (typeof view !== 'undefined' && view && view.previewView && !pointer.downInMenu && Atomics.load(mouseI, 3)) Atomics.store(mouseI, 3, 0); }, 15);
-// the wheel zooms the track menu's 3D overview (in: closer; clamped in renderPreview)
+// the wheel zooms the track menu's 3D overview (in: closer; clamped in pv-controls)
 addEventListener('wheel', e => {
   const r = canvas.getBoundingClientRect();
   if (typeof view === 'undefined' || !view || view.pvT0 == null) return;
-  if (document.querySelector('#trkio[open]')) return;   // (the import / export box: its own text boxes scroll)
+  if (document.querySelector('dialog[open]')) return;   // (the Import/Export or Effects box: it owns the wheel)
   if (e.clientX < r.left || e.clientX >= r.right || e.clientY < r.top || e.clientY >= r.bottom) return;
   const d = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
   e.preventDefault();
@@ -92,7 +129,9 @@ addEventListener('wheel', e => {
     return;
   }
   wheelAcc = 0;
-  view.pvZoomTo = Math.max(0.1, Math.min(1.25, (view.pvZoomTo || 1) * Math.exp(d * 0.0012)));   // (in close enough to look round the scenery)
+  // zoom is only the distance multiplier: it never touches the azimuth/elevation and does not
+  // interrupt a drag (the orbit's drag anchor is the pointer, independent of the zoom)
+  if (pvOrbit) pvOrbit.wheel(d);
 }, { passive: false });
 let wheelAcc = 0;
 addEventListener('contextmenu', e => e.preventDefault());
