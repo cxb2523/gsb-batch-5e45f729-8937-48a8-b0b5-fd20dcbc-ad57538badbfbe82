@@ -66,12 +66,17 @@ class WorkletPort {
   }
 
   /// Delivered to the other end on a later microtask, as a copy: after the caller's own code has run, before the next
-  /// block -- what a message between the game and the audio thread amounts to here.
+  /// block -- what a message between the game and the audio thread amounts to here. A port closed before the microtask
+  /// runs -- either end -- delivers nothing: closing is final, and a message in flight is lost as HTML's disentangled
+  /// ports lose it.
   postMessage(message) {
     const peer = this._peer;
     if (this._closed || peer === null || peer._closed) return;
     const data = cloneMessage(message);
-    queueMicrotask(() => peer._deliver(data));
+    queueMicrotask(() => {
+      if (this._closed || peer._closed) return;
+      peer._deliver(data);
+    });
   }
 
   _deliver(data) {
@@ -179,7 +184,14 @@ class AudioWorkletProcessor {
 class AudioWorklet {
   constructor(context) {
     this._context = context;
+    // name -> { processor, descriptors }. A name registered again by a later addModule takes the latest definition --
+    // a module a game reloads (or a second module of the same name, which browser games use to hot-swap a processor) --
+    // while nodes already built keep the definition they were built from (each node holds its processor instance), so
+    // reloading never changes the behaviour of a node that is already playing.
     this._processors = new Map();
+    // The names one module has registered so far, so the same name twice within one script is still the error it is in
+    // a browser. null outside an addModule evaluation.
+    this._registering = null;
     const worklet = this;
     // AudioWorkletGlobalScope: what a processor script sees before the game's globals.
     this._scope = {
@@ -187,11 +199,14 @@ class AudioWorklet {
       registerProcessor(name, processor) {
         name = String(name);
         if (name === "") throw new DOMException("a processor needs a name", "NotSupportedError");
-        if (worklet._processors.has(name)) throw new DOMException(`a processor "${name}" is already registered`, "NotSupportedError");
+        if (worklet._registering !== null && worklet._registering.has(name)) {
+          throw new DOMException(`a processor "${name}" is already registered`, "NotSupportedError");
+        }
         if (typeof processor !== "function" || !(processor.prototype instanceof AudioWorkletProcessor || processor === AudioWorkletProcessor)) {
           throw new TypeError("registerProcessor takes a class extending AudioWorkletProcessor");
         }
         const descriptors = processor.parameterDescriptors;
+        if (worklet._registering !== null) worklet._registering.add(name);
         worklet._processors.set(name, { processor, descriptors: Array.isArray(descriptors) ? descriptors : [] });
       },
       sampleRate: context.sampleRate,
@@ -201,12 +216,19 @@ class AudioWorklet {
   }
 
   /// Evaluates the processor script at `url` (a path in the game's package, a blob: or data: URL) in the worklet's
-  /// scope. Rejects with what stopped it.
+  /// scope. Rejects with what stopped it. A definition the script registers again replaces the old one for nodes built
+  /// from now on; nodes already built are untouched.
   addModule(url) {
     try {
       const source = readScript(url);
       const run = new Function("__migoWorkletScope", "with (__migoWorkletScope) {\n" + source + "\n}");
-      run.call(this._scope, this._scope);
+      const previous = this._registering;
+      this._registering = new Set();
+      try {
+        run.call(this._scope, this._scope);
+      } finally {
+        this._registering = previous;
+      }
       return Promise.resolve();
     } catch (error) {
       return Promise.reject(error);
@@ -231,9 +253,47 @@ const nodeState = new WeakMap();
 // with nothing connected gets an input of none.
 const fed = new WeakSet();
 
+// A node dropped without ever being disconnected still holds its native ScriptProcessorNode and its silent gain:
+// release the underlying audio resources when the node is collected, as audio.js releases an Audio element's context.
+// The silent gain's path to the destination is what keeps the native node in the graph; letting it go frees both, and
+// the ports close so a message already in flight is not delivered to a node that is gone. Best-effort, as audio.js's
+// Audio finalizer is: a runtime without FinalizationRegistry keeps them until the context goes.
+const nodeFinalizer = typeof FinalizationRegistry === "function"
+  ? new FinalizationRegistry((resources) => {
+      try {
+        if (resources.silentPath && typeof resources.silentPath.disconnect === "function") resources.silentPath.disconnect();
+      } catch (_) {
+        /* ignore */
+      }
+      try {
+        resources.nodePort.close();
+        resources.processorPort.close();
+      } catch (_) {
+        /* ignore */
+      }
+    })
+  : null;
+
+/// The output the runtime reads for a node that is not processing: zeros, whatever the buffer held.
+function silence(event, channels, from = 0) {
+  for (let c = 0; c < channels; c++) {
+    try {
+      const data = event.outputBuffer.getChannelData(c);
+      data.fill(0, from);
+    } catch (_) {
+      return;
+    }
+  }
+}
+
 function runBlock(node, event) {
   const state = nodeState.get(node);
-  if (!state || !state.active) return;
+  if (!state || !state.active || state.suspended) {
+    // A node out of the graph, or one whose processor has ended, contributes silence while its native block still
+    // runs -- and its processor is not called.
+    if (state && state.outputChannels > 0) silence(event, state.outputChannels);
+    return;
+  }
   const { worklet, processor, parameters, inputChannels, outputChannels } = state;
   const scope = worklet._scope;
   const rate = scope.sampleRate;
@@ -255,7 +315,11 @@ function runBlock(node, event) {
     try {
       keepGoing = processor.process(inputs, outputs, values);
     } catch (error) {
+      // Stopped before the handler runs, so a block that arrives while it does -- or a second one -- does nothing:
+      // the error is reported once. The rest of this block is silence, as the stopped processor would have written.
       state.active = false;
+      stopProcessing(node, state);
+      silence(event, outputChannels, at + QUANTUM);
       console.error("[migo-web-adapter] AudioWorkletProcessor.process threw:", error);
       const handler = node.onprocessorerror;
       if (typeof handler === "function") {
@@ -268,8 +332,77 @@ function runBlock(node, event) {
       return;
     }
     if (!keepGoing) {
+      // The processor has ended: it is never called again, and the node stops pulling itself through the graph. What
+      // it wrote before returning -- this quantum included -- is kept; the quanta after it are silence.
       state.active = false;
+      stopProcessing(node, state);
+      silence(event, outputChannels, at + QUANTUM);
       return;
+    }
+  }
+}
+
+/// Takes a node out of processing without closing it for good: a disconnect. Its silent path is let go so nothing
+/// pulls it through the graph, and its processor is not called again until something is connected again -- to it or
+/// from it. The page's own connections were taken down by the disconnect that came here.
+function suspend(node, state) {
+  if (state.suspended) return;
+  state.suspended = true;
+  state.destinations.clear();
+  detachSilentPath(node, state);
+}
+
+/// Puts a suspended node back in the graph: the silent path again, so a node connected to nothing downstream (a
+/// position reporter) is still processed, as it was before the disconnect. A processor that has ended stays ended.
+function resume(node, state) {
+  if (!state.suspended || !state.active) return;
+  state.suspended = false;
+  attachSilentPath(node, state);
+}
+
+/// A processor that returned false or threw is done for good; the silent path that kept it pulled is let go. Its own
+/// connections are the page's to keep, and are left as they are.
+function stopProcessing(node, state) {
+  detachSilentPath(node, state);
+}
+
+function attachSilentPath(node, state) {
+  if (state.silentAttached) return;
+  if (typeof state.nativeConnect !== "function") return;
+  const silent = state.silentPath;
+  state.silentAttached = true;
+  try {
+    state.nativeConnect.call(node, silent);
+  } catch (error) {
+    state.silentAttached = false;
+    return;
+  }
+  if (silent && typeof silent.connect === "function") {
+    try {
+      silent.connect(state.context.destination);
+    } catch (_) {
+      /* the destination is gone with the context */
+    }
+  }
+}
+
+function detachSilentPath(node, state) {
+  const silent = state.silentPath;
+  if (state.silentAttached) {
+    state.silentAttached = false;
+    if (silent && state.nativeDisconnect) {
+      try {
+        state.nativeDisconnect.call(node, silent);
+      } catch (_) {
+        /* already disconnected */
+      }
+    }
+  }
+  if (silent && typeof silent.disconnect === "function") {
+    try {
+      silent.disconnect();
+    } catch (_) {
+      /* already gone */
     }
   }
 }
@@ -292,20 +425,57 @@ export function installAudioWorklet(global) {
     configurable: true,
   });
 
-  // A connection into a worklet node is what gives its processor an input.
-  if (AudioNode && typeof AudioNode.prototype.connect === "function" && !AudioNode.prototype.connect._migoWorkletAware) {
-    const connect = AudioNode.prototype.connect;
+  const scriptProcessorPrototype = ScriptProcessorNode.prototype;
+
+  // The graph's own connect and disconnect: the most derived implementation on a ScriptProcessorNode's chain,
+  // captured before the observation wrapper below -- including a runtime's own override that releases its audio
+  // resources -- so the node's own plumbing never re-enters it.
+  function graphMethod(name) {
+    for (let o = scriptProcessorPrototype; o; o = Object.getPrototypeOf(o)) {
+      const descriptor = Object.getOwnPropertyDescriptor(o, name);
+      if (descriptor && typeof descriptor.value === "function") return descriptor.value;
+    }
+    return null;
+  }
+  const nativeConnect = graphMethod("connect");
+  const nativeDisconnect = graphMethod("disconnect");
+
+  // A separate observation step, used by the worklet node's own connect: what was connected into a worklet node gives
+  // its processor an input, and brings a suspended one back.
+  function observeConnect(destination) {
+    if (destination && nodeState.has(destination)) {
+      fed.add(destination);
+      const target = nodeState.get(destination);
+      if (target) resume(destination, target);
+    }
+  }
+
+  // A connection into a worklet node is what gives its processor an input, and brings a disconnected one back. The
+  // wrapper only observes -- the page's own connect is the graph's own -- so it is harmless for every node. It is put
+  // on both the base prototype and the runtime's own ScriptProcessorNode prototype when they differ, so a source of
+  // either kind feeding a worklet node is seen; observing twice is safe.
+  const connectPrototypes = new Set();
+  for (const proto of [AudioNode && AudioNode.prototype, scriptProcessorPrototype]) {
+    if (!proto) continue;
+    const descriptor = Object.getOwnPropertyDescriptor(proto, "connect");
+    if (descriptor && typeof descriptor.value === "function" && !descriptor.value._migoWorkletAware) connectPrototypes.add(proto);
+  }
+  for (const proto of connectPrototypes) {
+    const pageConnect = proto.connect;
     const wrapped = function (destination, ...rest) {
-      if (destination && nodeState.has(destination)) fed.add(destination);
-      return connect.call(this, destination, ...rest);
+      const result = pageConnect.call(this, destination, ...rest);
+      observeConnect(destination);
+      return result;
     };
     wrapped._migoWorkletAware = true;
-    AudioNode.prototype.connect = wrapped;
+    proto.connect = wrapped;
   }
 
   function AudioWorkletNode(context, name, options = {}) {
     if (!new.target) throw new TypeError("AudioWorkletNode must be constructed with new");
     const worklet = workletOf(context);
+    // The definition in the registry now: a module loaded later that registers the same name replaces it for the
+    // nodes built after it, never for this one -- the processor instance below keeps the class it was built from.
     const definition = worklet._processors.get(String(name));
     if (!definition) throw new DOMException(`no processor "${name}" is registered: addModule first`, "InvalidStateError");
     const numberOfInputs = options.numberOfInputs ?? 1;
@@ -343,17 +513,27 @@ export function installAudioWorklet(global) {
     } finally {
       constructingPort = null;
     }
-    nodeState.set(node, {
-      worklet, processor, parameters, inputChannels, outputChannels, numberOfInputs, numberOfOutputs,
-      port: nodePort, active: true, onprocessorerror: null,
-    });
-    node.addEventListener("audioprocess", (event) => runBlock(node, event));
     // An AudioWorkletNode is processed whether or not anything downstream reads it (a node that only reports, like
-    // Godot's position processor, is connected to nothing): a silent path to the destination keeps it in the graph.
-    const keepAlive = context.createGain();
-    keepAlive.gain.value = 0;
-    ScriptProcessorNode.prototype.connect.call(node, keepAlive);
-    keepAlive.connect(context.destination);
+    // Godot's position processor, is connected to nothing): a silent path to the destination keeps it in the graph
+    // until the page disconnects it.
+    const silentPath = context.createGain();
+    silentPath.gain.value = 0;
+    const state = {
+      worklet, processor, parameters, inputChannels, outputChannels, numberOfInputs, numberOfOutputs,
+      port: nodePort, active: true, suspended: false, onprocessorerror: null,
+      context, silentPath, silentAttached: false, destinations: new Set(),
+      nativeConnect, nativeDisconnect,
+    };
+    nodeState.set(node, state);
+    // The listener holds the node weakly: a node the page has dropped must not be kept alive by the audio engine's own
+    // listener (a browser's node is collected when unreachable, and its processor with it).
+    const ref = typeof WeakRef === "function" ? new WeakRef(node) : { deref: () => node };
+    node.addEventListener("audioprocess", (event) => {
+      const target = ref.deref();
+      if (target) runBlock(target, event);
+    });
+    attachSilentPath(node, state);
+    if (nodeFinalizer) nodeFinalizer.register(node, { silentPath, nodePort, processorPort }, ref);
     return node;
   }
   AudioWorkletNode.prototype = Object.create(ScriptProcessorNode.prototype, {
@@ -364,6 +544,51 @@ export function installAudioWorklet(global) {
       get() { return nodeState.get(this)?.onprocessorerror ?? null; },
       set(handler) { const state = nodeState.get(this); if (state) state.onprocessorerror = typeof handler === "function" ? handler : null; },
       enumerable: true,
+      configurable: true,
+    },
+    // A worklet node's connect is the graph's own, then the page's connection is recorded: an output connection is
+    // what keeps it processing, and any connection (into it too, as a position reporter's source makes) brings a
+    // suspended node back.
+    connect: {
+      value: function (destination, ...rest) {
+        const state = nodeState.get(this);
+        const result = nativeConnect ? nativeConnect.call(this, destination, ...rest) : undefined;
+        observeConnect(destination);
+        if (state && destination && typeof destination === "object" && destination !== state.silentPath) {
+          state.destinations.add(destination);
+          resume(this, state);
+        }
+        return result;
+      },
+      writable: true,
+      configurable: true,
+    },
+    // A disconnect takes the node out of processing (and lets its silent path go with it). Naming one destination
+    // drops only that one, and the node leaves the graph when it has none left; naming none drops them all. What the
+    // node was never connected to is not held against it: a page may disconnect a destination it never gave it, and
+    // that neither throws nor takes a working node out of the graph.
+    disconnect: {
+      value: function (...args) {
+        const state = nodeState.get(this);
+        const destination = args[0];
+        // A destination this node does not know is the graph's to refuse (or ignore); the worklet state follows only
+        // what the page actually gave it.
+        let known = true;
+        if (state && args.length > 0 && destination !== undefined && typeof destination === "object") {
+          known = state.destinations.has(destination) || destination === state.silentPath;
+        }
+        const result = nativeDisconnect ? nativeDisconnect.apply(this, args) : undefined;
+        if (state && known) {
+          if (args.length === 0 || destination === undefined || typeof destination === "number") {
+            suspend(this, state);
+          } else if (destination && destination !== state.silentPath) {
+            state.destinations.delete(destination);
+            if (state.destinations.size === 0) suspend(this, state);
+          }
+        }
+        return result;
+      },
+      writable: true,
       configurable: true,
     },
   });

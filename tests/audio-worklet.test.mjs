@@ -17,7 +17,10 @@ globalThis.migo = {
 class AudioNode {
   constructor(context) { this.context = context; this.connections = []; }
   connect(destination) { this.connections.push(destination); return destination; }
-  disconnect() {}
+  disconnect(destination) {
+    if (destination === undefined) this.connections = [];
+    else this.connections = this.connections.filter((d) => d !== destination);
+  }
 }
 class ScriptProcessorNode extends AudioNode {
   constructor(context, bufferSize, inputs, outputs) {
@@ -26,20 +29,38 @@ class ScriptProcessorNode extends AudioNode {
     this.inputs = inputs;
     this.outputs = outputs;
     this.handlers = [];
+    this.alive = true;
   }
   addEventListener(type, handler) { if (type === "audioprocess") this.handlers.push(handler); }
+  // The runtime's own: a node disconnected from everything is released.
+  disconnect(destination) {
+    super.disconnect(destination);
+    if (destination === undefined) this.alive = false;
+  }
 }
 class GainNode extends AudioNode {
-  constructor(context) { super(context); this.gain = { value: 1 }; }
+  constructor(context) { super(context); this.gain = { value: 1 }; this.alive = true; }
+  disconnect(destination) {
+    super.disconnect(destination);
+    if (destination === undefined) this.alive = false;
+  }
 }
 class Buffer {
   constructor(channels, length) { this.channels = Array.from({ length: channels }, () => new Float32Array(length)); this.length = length; }
   getChannelData(c) { return this.channels[c]; }
 }
 class BaseAudioContext {
-  constructor() { this.sampleRate = 48000; this.destination = new AudioNode(this); }
-  createScriptProcessor(bufferSize, inputs, outputs) { return new ScriptProcessorNode(this, bufferSize, inputs, outputs); }
-  createGain() { return new GainNode(this); }
+  constructor() { this.sampleRate = 48000; this.destination = new AudioNode(this); this.nodes = []; }
+  createScriptProcessor(bufferSize, inputs, outputs) {
+    const node = new ScriptProcessorNode(this, bufferSize, inputs, outputs);
+    this.nodes.push(node);
+    return node;
+  }
+  createGain() {
+    const node = new GainNode(this);
+    this.nodes.push(node);
+    return node;
+  }
 }
 class AudioContext extends BaseAudioContext {}
 
@@ -145,11 +166,159 @@ assert.equal(reported, "processorerror");
 // 7. What this cannot be is refused, not half-done.
 assert.throws(() => new AudioWorkletNode(ctx, "tone", { numberOfOutputs: 2 }), { name: "NotSupportedError" });
 assert.throws(() => new AudioWorkletNode(ctx, "tone", { numberOfInputs: 0, numberOfOutputs: 0 }), { name: "NotSupportedError" });
-files.set("worklets/dup.js", 'registerProcessor("tone", class extends AudioWorkletProcessor {})');
-await assert.rejects(ctx.audioWorklet.addModule("worklets/dup.js"), { name: "NotSupportedError" }, "a name is registered once");
+files.set("worklets/dup.js", 'registerProcessor("tone", class extends AudioWorkletProcessor {}); registerProcessor("tone", class extends AudioWorkletProcessor {});');
+await assert.rejects(ctx.audioWorklet.addModule("worklets/dup.js"), { name: "NotSupportedError" }, "a name is registered once in a module");
 
 // 8. Installing twice changes nothing; a runtime without ScriptProcessorNode gets no worklet.
 assert.deepEqual(installAudioWorklet(fake), {});
 assert.deepEqual(installAudioWorklet({ AudioContext: class {} }), {});
+
+// 9. A node leaves the graph when it is disconnected: its processor is not called again, its output is silence, and a
+// connect brings it back.
+globalThis.__calls = 0;
+files.set("worklets/counted.js", `
+  registerProcessor("counted", class extends AudioWorkletProcessor {
+    process(inputs, outputs) { globalThis.__calls++; for (const c of outputs[0]) c.fill(0.75); return true; }
+  });
+`);
+await ctx.audioWorklet.addModule("worklets/counted.js");
+const counted = new AudioWorkletNode(ctx, "counted", { outputChannelCount: [2] });
+block(counted, 0);
+const processedBefore = globalThis.__calls;
+assert.ok(processedBefore > 0);
+counted.disconnect();
+for (let i = 0; i < 50; i++) block(counted, i * 0.01);
+assert.equal(globalThis.__calls, processedBefore, "not called after a disconnect");
+const silent = block(counted, 100);
+assert.ok(silent.channels.every((data) => data.every((s) => s === 0)), "silence while disconnected");
+counted.connect(ctx.destination);
+block(counted, 101);
+assert.equal(globalThis.__calls, processedBefore + 4, "a connect resumes it");
+
+// 9b. Disconnecting one destination of several keeps the node processing; disconnecting a target it never had leaves
+// it as it was; disconnecting all stops it.
+const multi = new AudioWorkletNode(ctx, "counted", { outputChannelCount: [1] });
+const firstTarget = new GainNode(ctx);
+const secondTarget = new GainNode(ctx);
+multi.connect(firstTarget);
+multi.connect(secondTarget);
+block(multi, 0);
+let mark = globalThis.__calls;
+multi.disconnect(firstTarget);
+block(multi, 0);
+assert.equal(globalThis.__calls, mark + 4, "one destination dropped, still processing through the other");
+multi.disconnect(firstTarget);
+mark = globalThis.__calls;
+block(multi, 0);
+assert.equal(globalThis.__calls, mark + 4, "a target it no longer has is not held against it");
+multi.disconnect();
+mark = globalThis.__calls;
+block(multi, 0);
+assert.equal(globalThis.__calls, mark, "disconnecting all stops it");
+
+// 10. Reloading a processor's name: the new nodes are built from the latest definition, and an old node keeps the one
+// it was built from (a browser never changes a processor already running).
+files.set("worklets/version1.js", 'registerProcessor("versioned", class extends AudioWorkletProcessor { process(i, o) { for (const c of o[0]) c.fill(0.25); return true; } });');
+await ctx.audioWorklet.addModule("worklets/version1.js");
+const oldNode = new AudioWorkletNode(ctx, "versioned", { outputChannelCount: [1] });
+assert.equal(block(oldNode, 0).channels[0][0], 0.25);
+files.set("worklets/version2.js", 'registerProcessor("versioned", class extends AudioWorkletProcessor { process(i, o) { for (const c of o[0]) c.fill(0.75); return true; } });');
+await ctx.audioWorklet.addModule("worklets/version2.js");
+const newNode = new AudioWorkletNode(ctx, "versioned", { outputChannelCount: [1] });
+assert.equal(block(newNode, 0).channels[0][0], 0.75, "the new node uses the latest definition");
+assert.equal(block(oldNode, 0).channels[0][0], 0.25, "the old node keeps its own");
+
+// 11. A processor port closed before a message's microtask runs delivers nothing, in either direction.
+globalThis.__heard = 0;
+files.set("worklets/portclosed.js", `
+  registerProcessor("portclosed", class extends AudioWorkletProcessor {
+    constructor() { super(); this.port.onmessage = () => { globalThis.__heard++; }; }
+    process() { return true; }
+  });
+`);
+await ctx.audioWorklet.addModule("worklets/portclosed.js");
+const portNode = new AudioWorkletNode(ctx, "portclosed", { outputChannelCount: [1] });
+portNode.port.postMessage("in flight");
+portNode.port.close();
+await settle();
+assert.equal(globalThis.__heard, 0, "a message in flight is not delivered after the port is closed");
+const closedHeard = [];
+const closing = new AudioWorkletNode(ctx, "tone", { outputChannelCount: [1] });
+closing.port.onmessage = (event) => closedHeard.push(event.data);
+closing.port.postMessage("lost");
+closing.port.close();
+await settle();
+assert.deepEqual(closedHeard, [], "nor on the page's end");
+
+// 12. A processor that returned false or threw is never called again, and its error is reported once.
+files.set("worklets/stop.js", `
+  registerProcessor("stops", class extends AudioWorkletProcessor { process() { globalThis.__stops = (globalThis.__stops || 0) + 1; return false; } });
+  registerProcessor("throws", class extends AudioWorkletProcessor { process() { globalThis.__throws = (globalThis.__throws || 0) + 1; throw new Error("boom"); } });
+`);
+await ctx.audioWorklet.addModule("worklets/stop.js");
+globalThis.__stops = 0;
+const stops = new AudioWorkletNode(ctx, "stops", { outputChannelCount: [1] });
+for (let i = 0; i < 20; i++) block(stops, i * 0.01);
+assert.equal(globalThis.__stops, 1, "a false-returning processor is called once");
+globalThis.__throws = 0;
+let errorEvents = 0;
+const throws = new AudioWorkletNode(ctx, "throws", { outputChannelCount: [1] });
+throws.onprocessorerror = () => errorEvents++;
+console.error = () => {};
+for (let i = 0; i < 20; i++) block(throws, i * 0.01);
+console.error = originalError;
+assert.equal(globalThis.__throws, 1, "a throwing processor is called once");
+assert.equal(errorEvents, 1, "its error is reported once");
+
+// 12b. What a stopped processor leaves behind: the quanta it wrote before returning are kept, the rest of its block
+// and every block after it is silence of the same size and channels -- no dropped or re-rendered frames.
+files.set("worklets/stops-abruptly.js", `
+  registerProcessor("stops-abruptly", class extends AudioWorkletProcessor {
+    constructor() { super(); this.n = 0; }
+    process(inputs, outputs) {
+      this.n++;
+      for (const c of outputs[0]) c.fill(0.5);
+      return this.n < 6;
+    }
+  });
+`);
+await ctx.audioWorklet.addModule("worklets/stops-abruptly.js");
+const abrupt = new AudioWorkletNode(ctx, "stops-abruptly", { outputChannelCount: [2] });
+const abruptFirst = block(abrupt, 0);
+assert.deepEqual([abruptFirst.channels.length, abruptFirst.channels[0].length], [2, 512]);
+const abruptSecond = block(abrupt, 0.02);
+assert.deepEqual([abruptSecond.channels.length, abruptSecond.channels[0].length], [2, 512], "the size stays");
+assert.equal(abruptSecond.channels[0][128], 0.5, "the quantum whose call returned false keeps its output");
+assert.equal(abruptSecond.channels[0][256], 0, "the quanta after it are silence");
+for (let i = 0; i < 5; i++) {
+  const out = block(abrupt, 0.1 + i * 0.01);
+  assert.equal(out.channels.length, 2);
+  assert.ok(out.channels.every((data) => data.length === 512 && data.every((s) => s === 0)), "silence, same size");
+}
+
+// 12c. A node with no input still runs: a generator (numberOfInputs: 0) is what output-only processors are for.
+files.set("worklets/generator.js", 'registerProcessor("generator", class extends AudioWorkletProcessor { process(inputs, outputs) { for (const c of outputs[0]) c.fill(1); return true; } });');
+await ctx.audioWorklet.addModule("worklets/generator.js");
+const generator = new AudioWorkletNode(ctx, "generator", { numberOfInputs: 0, outputChannelCount: [1] });
+const generated = block(generator, 0);
+assert.equal(generated.channels[0][0], 1, "a generator runs with no input");
+
+// 13. Long-running create / connect / disconnect / drop: live native nodes and per-round calls stay bounded.
+files.set("worklets/bounded.js", 'registerProcessor("bounded", class extends AudioWorkletProcessor { process() { globalThis.__live++; return true; } });');
+await ctx.audioWorklet.addModule("worklets/bounded.js");
+const rounds = [];
+for (let round = 0; round < 500; round++) {
+  const feed = new AudioNode(ctx);
+  const node2 = new AudioWorkletNode(ctx, "bounded", { outputChannelCount: [1] });
+  feed.connect(node2);
+  node2.connect(ctx.destination);
+  globalThis.__live = 0;
+  block(node2, 0);
+  rounds.push(globalThis.__live);
+  node2.disconnect();
+}
+assert.ok(rounds.every((count) => count === rounds[0]), "each round processes the same number of quanta");
+const liveNative = ctx.nodes.filter((native) => native.alive !== false).length;
+assert.ok(liveNative < 50, `live native nodes (${liveNative}) do not grow with the 500 rounds`);
 
 console.log("AUDIO WORKLET TEST PASSED");
