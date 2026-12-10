@@ -14,7 +14,33 @@ import type { Cleanup, PlaybackState } from './types';
 
 export class SimplePlayer extends HTMLElement {
   static observedAttributes = OBSERVED_ATTRIBUTES;
+
+  // A single page-wide media-session owner. Every connected player registers
+  // itself here, and ownership is recomputed from the most recent claim so a
+  // detached or stale player can never keep the hardware media keys.
   static #mediaSessionOwner: SimplePlayer | null = null;
+  static #mediaSessionPlayers = new Set<SimplePlayer>();
+  static #mediaSessionSequence = 0;
+  static #mediaSessionHandlersAttached = false;
+  // Hardware media keys act on the player the page is actually watching: the
+  // most recently claimed instance that is currently playing, falling back to
+  // the most recently claimed paused one. A detached or stale instance can
+  // never keep the keys.
+  static #handleSessionPlay = () => {
+    const target =
+      SimplePlayer.#getMediaSessionTarget('playing') ??
+      SimplePlayer.#getMediaSessionTarget('paused');
+    if (target) target.#handleMediaSessionPlay();
+  };
+  static #handleSessionPause = () => {
+    // Only a player that is actually playing can be paused; a newer claim on
+    // an already-paused instance must not block the key from stopping the
+    // video the user is watching.
+    const target =
+      SimplePlayer.#getMediaSessionTarget('playing') ??
+      SimplePlayer.#getMediaSessionTarget('paused');
+    if (target) target.#handleMediaSessionPause();
+  };
 
   #root: ShadowRoot;
   #cleanup: Cleanup[] = [];
@@ -44,6 +70,12 @@ export class SimplePlayer extends HTMLElement {
   #pictureInPictureControl!: HTMLButtonElement;
   #fullscreenControl!: HTMLButtonElement;
   #controlButtons: HTMLButtonElement[] = [];
+
+  #mediaSessionClaimOrder = 0;
+  #sourceEpoch = 0;
+  // The URL that is currently attached to the media element, used to detect
+  // src changes made while the element was detached from the page.
+  #loadedSourceUrl = '';
 
   #progressFrame = 0;
   #isScrubbing = false;
@@ -314,6 +346,15 @@ export class SimplePlayer extends HTMLElement {
     }
 
     this.#syncAutoplayState();
+
+    // An `src` change made while the element was off the page never reaches
+    // attributeChangedCallback's initialized branch, so reconcile here before
+    // deciding whether the existing media element is still valid.
+    const pendingSource = this.src;
+    if (this.#videoSourceLoaded && pendingSource !== this.#loadedSourceUrl) {
+      this.#resetSource();
+    }
+
     this.#setupLazyLoading();
     this.#syncOptionalControls();
     this.#syncTimeVisibility();
@@ -323,9 +364,33 @@ export class SimplePlayer extends HTMLElement {
     this.#syncPictureInPictureState();
     this.#syncFullscreenState();
     this.#syncVideoState();
+
+    // A player that was playing before it was detached rejoins the page-wide
+    // media session pool with its existing claim order. #resolveMediaSessionOwner
+    // then picks it up if it was the most recent active player.
+    if (this.#mediaSessionClaimOrder > 0) {
+      SimplePlayer.#mediaSessionPlayers.add(this);
+      SimplePlayer.#resolveMediaSessionOwner();
+    }
+
+    // Re-establish readiness after a detach/attach cycle: the first-frame
+    // probe may have been cancelled on disconnect even though the media is
+    // already loaded, which would otherwise leave the loading state stuck.
+    if (
+      this.#videoSourceLoaded &&
+      this.#hasDecodedFirstFrame &&
+      this.#video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+    ) {
+      this.#commitVideoReady();
+      this.#syncVideoState();
+    } else if (this.#videoSourceLoaded && this.#video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+      this.#markVideoReady();
+    }
   }
 
   disconnectedCallback() {
+    this.#sourceEpoch += 1;
+    this.#releaseMediaSession();
     this.#observer?.disconnect();
     this.#observer = null;
     this.#cleanup.forEach((cleanup) => cleanup());
@@ -335,6 +400,17 @@ export class SimplePlayer extends HTMLElement {
     this.#clearLoadingStateTimer();
     this.#clearVideoRetryTimer();
     this.#clearInitialProgressSettleTimer();
+    // Any first-frame probe or progress settle that was in flight belongs to
+    // the life of this element on the page; invalidate it so a resumed
+    // animation-frame callback cannot commit state after removal.
+    this.#firstFrameRequestToken += 1;
+    this.#firstFrameRequestPending = false;
+    this.#firstFramePresentationPending = false;
+    if (this.#player.classList.contains('is-progress-settling')) {
+      this.#hasInitialProgressSettled = true;
+      this.#initialProgressEstimateUnlockAt = performance.now() + this.#initialProgressEstimateHold;
+      this.#player.classList.remove('is-progress-settling');
+    }
     this.#clearScrubLongPressTimer();
     this.#clearFirstFrameFallbackTimer();
     this.#clearVolumeCloseTimer();
@@ -344,6 +420,7 @@ export class SimplePlayer extends HTMLElement {
     this.#clearVolumeIconAnimationTimer();
     this.#clearControlTapTimer();
     this.#clearPlaybackPulseTimer();
+    this.#clearTimeAnimationTimer();
     this.#player.classList.remove('is-volume-icon-animating');
     this.#player.classList.remove('is-playback-pulsing');
     this.#controlTraySlots.style.removeProperty('--sp-control-hover-offset');
@@ -370,7 +447,13 @@ export class SimplePlayer extends HTMLElement {
     this.#closeSpeedPopover();
     this.#controlButtons.forEach((button) => button.classList.remove('is-control-tap-active'));
     this.#player.classList.remove('is-pointer-active');
-    this.#releaseMediaSession();
+    // Release any pointer capture the old page layout granted so a reinserted
+    // player never keeps a stale drag anchored to the removed timeline.
+    this.#releaseScrubPointer(this.#activeScrubPointerId);
+    this.#activeScrubPointerId = null;
+    this.#isTrackingScrub = false;
+    this.#isScrubbing = false;
+    this.#scrubWasPlaying = false;
     this.#stopProgressLoop();
   }
 
@@ -1049,20 +1132,34 @@ export class SimplePlayer extends HTMLElement {
   }
 
   #claimMediaSession() {
-    if (!('mediaSession' in navigator)) return;
-
-    SimplePlayer.#mediaSessionOwner = this;
-    try {
-      navigator.mediaSession.setActionHandler('play', this.#handleMediaSessionPlay);
-      navigator.mediaSession.setActionHandler('pause', this.#handleMediaSessionPause);
-    } catch {
-      // Some browsers expose Media Session without supporting every action.
-    }
-    this.#syncMediaSessionPlaybackState();
+    this.#mediaSessionClaimOrder = SimplePlayer.#mediaSessionSequence += 1;
+    SimplePlayer.#mediaSessionPlayers.add(this);
+    SimplePlayer.#resolveMediaSessionOwner();
   }
 
   #releaseMediaSession() {
-    if (!('mediaSession' in navigator) || SimplePlayer.#mediaSessionOwner !== this) return;
+    if (!SimplePlayer.#mediaSessionPlayers.delete(this)) return;
+    if (SimplePlayer.#mediaSessionOwner !== this) return;
+
+    SimplePlayer.#mediaSessionOwner = null;
+    SimplePlayer.#resolveMediaSessionOwner();
+  }
+
+  static #attachSessionHandlers() {
+    if (!('mediaSession' in navigator) || typeof navigator.mediaSession.setActionHandler !== 'function') return;
+
+    try {
+      navigator.mediaSession.setActionHandler('play', SimplePlayer.#handleSessionPlay);
+      navigator.mediaSession.setActionHandler('pause', SimplePlayer.#handleSessionPause);
+      SimplePlayer.#mediaSessionHandlersAttached = true;
+    } catch {
+      // Some browsers expose Media Session without supporting every action.
+    }
+  }
+
+  static #detachSessionHandlers() {
+    if (!SimplePlayer.#mediaSessionHandlersAttached) return;
+    if (!('mediaSession' in navigator) || typeof navigator.mediaSession.setActionHandler !== 'function') return;
 
     try {
       navigator.mediaSession.setActionHandler('play', null);
@@ -1071,14 +1168,80 @@ export class SimplePlayer extends HTMLElement {
     } catch {
       // Ignore partial Media Session implementations.
     }
-    SimplePlayer.#mediaSessionOwner = null;
+    SimplePlayer.#mediaSessionHandlersAttached = false;
   }
 
+  // Recomputes the page-wide owner. The most recently claimed player that is
+  // still connected to the page wins, so a detached or stale player can never
+  // hold the hardware media keys.
+  static #resolveMediaSessionOwner() {
+    let owner: SimplePlayer | null = null;
+
+    for (const player of SimplePlayer.#mediaSessionPlayers) {
+      if (!player.isConnected) {
+        SimplePlayer.#mediaSessionPlayers.delete(player);
+        continue;
+      }
+
+      // Claim order 0 means the player yielded its keys (for example while
+      // replacing its video) and has not started playback again yet.
+      if (player.#mediaSessionClaimOrder <= 0) continue;
+
+      if (owner === null || player.#mediaSessionClaimOrder > owner.#mediaSessionClaimOrder) {
+        owner = player;
+      }
+    }
+
+    const previousOwner = SimplePlayer.#mediaSessionOwner;
+    SimplePlayer.#mediaSessionOwner = owner;
+
+    if (owner) {
+      SimplePlayer.#attachSessionHandlers();
+    } else {
+      SimplePlayer.#detachSessionHandlers();
+    }
+
+    if (previousOwner && previousOwner !== owner) previousOwner.#syncMediaSessionPlaybackState();
+    if (owner) owner.#syncMediaSessionPlaybackState();
+  }
+
+  // Most recently claimed connected player whose playback state matches the
+  // requested key, or null when none does.
+  static #getMediaSessionTarget(wanted: 'playing' | 'paused'): SimplePlayer | null {
+    let target: SimplePlayer | null = null;
+
+    for (const player of SimplePlayer.#mediaSessionPlayers) {
+      if (!player.isConnected) {
+        SimplePlayer.#mediaSessionPlayers.delete(player);
+        continue;
+      }
+
+      if (player.#mediaSessionClaimOrder <= 0) continue;
+
+      const isPlaying = !player.#video.paused && !player.#video.ended;
+      if (wanted === 'playing' ? !isPlaying : isPlaying) continue;
+
+      if (target === null || player.#mediaSessionClaimOrder > target.#mediaSessionClaimOrder) {
+        target = player;
+      }
+    }
+
+    return target;
+  }
+
+  // The OS-level playback indicator follows whether any live player is
+  // actually playing, so a paused instance that still owns the keys never
+  // reports "paused" while another video is running.
   #syncMediaSessionPlaybackState() {
-    if (!('mediaSession' in navigator) || SimplePlayer.#mediaSessionOwner !== this) return;
+    if (SimplePlayer.#mediaSessionOwner !== this) return;
+    if (!('mediaSession' in navigator)) return;
+
+    const isAnythingPlaying = [...SimplePlayer.#mediaSessionPlayers].some(
+      (player) => player.isConnected && !player.#video.paused && !player.#video.ended,
+    );
 
     try {
-      navigator.mediaSession.playbackState = this.#video.paused || this.#video.ended ? 'paused' : 'playing';
+      navigator.mediaSession.playbackState = isAnythingPlaying ? 'playing' : 'paused';
     } catch {
       // Ignore partial Media Session implementations.
     }
@@ -1147,10 +1310,13 @@ export class SimplePlayer extends HTMLElement {
     const source = this.#video.dataset.src || this.src;
     if (!source) return;
 
+    this.#sourceEpoch += 1;
+    const loadEpoch = this.#sourceEpoch;
     this.#clearVideoRetryTimer();
     this.#clearFirstFrameFallbackTimer();
     this.#videoLoadAttempt += 1;
     this.#videoSourceLoaded = true;
+    this.#loadedSourceUrl = source;
     this.#hasDecodedFirstFrame = false;
     this.#hasPresentedFirstFrame = false;
     this.#firstFrameRequestPending = false;
@@ -1165,6 +1331,10 @@ export class SimplePlayer extends HTMLElement {
     if (this.#video.autoplay && this.#video.muted) {
       await this.#video.play().catch(() => undefined);
     }
+
+    // A source swap or detach during the async play() must not let the old
+    // load's continuation touch the new video.
+    if (loadEpoch !== this.#sourceEpoch) return;
   }
 
   #isLoopBoundaryBlip() {
@@ -1275,8 +1445,14 @@ export class SimplePlayer extends HTMLElement {
   #retryVideoLoad() {
     if (this.#videoLoadAttempt >= this.#maxVideoLoadAttempts || this.#videoRetryTimer) return;
 
+    const loadEpoch = this.#sourceEpoch;
     this.#videoRetryTimer = window.setTimeout(() => {
       this.#videoRetryTimer = 0;
+
+      // The source changed or the player detached while this retry was
+      // queued; the reload belongs to a video that no longer exists.
+      if (loadEpoch !== this.#sourceEpoch) return;
+
       this.#clearFirstFrameFallbackTimer();
       this.#videoSourceLoaded = false;
       this.#hasDecodedFirstFrame = false;
@@ -2039,11 +2215,15 @@ export class SimplePlayer extends HTMLElement {
       return;
     }
 
-    this.#claimMediaSession();
     const shouldPlay = this.#optimisticPlaybackState
       ? this.#optimisticPlaybackState !== 'playing'
       : this.#video.paused || this.#video.ended;
     const shouldFlipImmediately = !shouldPlay || this.#canStartImmediately();
+
+    // A genuine user action on this player (button, overlay, keyboard, or the
+    // hardware media key routed here) makes it the most recent media-key owner
+    // in either direction. Programmatic pause events never claim.
+    this.#claimMediaSession();
 
     this.#showTouchControls();
 
@@ -2766,6 +2946,8 @@ export class SimplePlayer extends HTMLElement {
   };
 
   #handleVideoPlay = () => {
+    // A real playback start (including autoplay) is the strongest signal for
+    // media-key ownership, so it always becomes the most recent claim.
     this.#claimMediaSession();
     this.#optimisticPlaybackState = null;
     this.#clearPausedVisualProgress();
@@ -2830,6 +3012,14 @@ export class SimplePlayer extends HTMLElement {
   };
 
   #handleVideoError = () => {
+    // Ignore teardown/abort noise: an error that arrives while no source of
+    // ours is loaded (right after a source swap) or that only reports an
+    // aborted load belongs to a video we already replaced.
+    if (!this.#videoSourceLoaded || !this.#video.error) return;
+    // MEDIA_ERR_ABORTED (1) is emitted when a previous load is superseded,
+    // so it is not a failure of the current source.
+    if (this.#video.error.code === 1) return;
+
     this.#optimisticPlaybackState = null;
     this.#hasDecodedFirstFrame = false;
     this.#hasPresentedFirstFrame = false;
@@ -2858,13 +3048,38 @@ export class SimplePlayer extends HTMLElement {
     );
   }
 
+  // Stops any drag/hover interaction that was bound to the old video's
+  // duration or timeline, so the new source starts from a clean input state.
+  #cancelSourceBoundInteraction() {
+    this.#releaseScrubPointer(this.#activeScrubPointerId);
+    this.#activeScrubPointerId = null;
+    this.#isTrackingScrub = false;
+    this.#isScrubbing = false;
+    this.#isProgressHoverPreviewing = false;
+    this.#scrubWasPlaying = false;
+    this.#scrubTargetTime = 0;
+    this.#hasScrubReturnMarker = false;
+    this.#player.classList.remove('is-scrubbing', 'is-progress-hovering', 'has-return-marker');
+    this.#player.style.setProperty('--sp-hover-fill-inset', '100%');
+    this.#clearControlsCollision();
+  }
+
   #resetSource() {
     if (!this.#video) return;
+    // Invalidate every in-flight load, retry, first-frame probe, and progress
+    // estimate that belongs to the video being replaced.
+    this.#sourceEpoch += 1;
     this.#observer?.disconnect();
     this.#observer = null;
     this.#clearVideoRetryTimer();
     this.#clearInitialProgressSettleTimer();
+    this.#clearLoadingStateTimer();
+    this.#clearFirstFrameFallbackTimer();
+    this.#clearScrubLongPressTimer();
+    this.#stopProgressLoop();
+    this.#cancelSourceBoundInteraction();
     this.#videoSourceLoaded = false;
+    this.#loadedSourceUrl = '';
     this.#videoLoadAttempt = 0;
     this.#hasDecodedFirstFrame = false;
     this.#hasPresentedFirstFrame = false;
@@ -2872,7 +3087,10 @@ export class SimplePlayer extends HTMLElement {
     this.#firstFramePresentationPending = false;
     this.#firstFrameRequestToken += 1;
     this.#hasInitialProgressSettled = false;
+    this.#initialProgressEstimateUnlockAt = 0;
     this.#lastRenderedProgressTime = 0;
+    this.#visualProgressTime = 0;
+    this.#visualProgressUpdatedAt = performance.now();
     this.#clearPausedVisualProgress();
     this.#hasAudioTrack = false;
     this.#hasCheckedAudioTrack = false;
@@ -2882,6 +3100,17 @@ export class SimplePlayer extends HTMLElement {
     this.#committedScrubWasPlaying = false;
     this.#optimisticPlaybackState = null;
     this.#player.classList.remove('has-loaded-once', 'has-visible-frame', 'is-progress-settling');
+    // A programmatic source swap is not user action, so this instance yields
+    // its media-key claim to any other player that is actively watching. It
+    // re-claims naturally once the new video actually plays or the user
+    // operates it. A lone player keeps its claim so its keys still work.
+    const hasOtherClaim = [...SimplePlayer.#mediaSessionPlayers].some(
+      (other) => other !== this && other.isConnected && other.#mediaSessionClaimOrder > 0,
+    );
+    if (hasOtherClaim) {
+      this.#mediaSessionClaimOrder = 0;
+      SimplePlayer.#resolveMediaSessionOwner();
+    }
     this.#video.dataset.src = this.src;
     this.#video.pause();
     this.#video.removeAttribute('src');
@@ -2892,5 +3121,17 @@ export class SimplePlayer extends HTMLElement {
     this.#syncAudioControlState();
     this.#syncVideoLoading();
     this.#syncVideoState();
+    // The pause emitted while tearing down the old source can re-seed the
+    // paused visual clock from the old timeline; clear it once more so the
+    // new video always starts from a true zero state.
+    this.#clearPausedVisualProgress();
+    this.#syncVisualProgressClock(0);
+    this.#lastRenderedProgressTime = 0;
+    this.#setProgressVisual(0);
+    this.#progressTrack.setAttribute('aria-valuenow', '0');
+    this.#progressTrack.setAttribute('aria-valuemax', '0');
+    this.#progressTrack.setAttribute('aria-valuetext', 'Loading video');
+    this.#trayTimeText.textContent = this.#formatTimeForDisplay(0);
+    this.#scrubTimeText.textContent = formatVideoTime(0);
   }
 }
