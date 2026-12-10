@@ -66,6 +66,9 @@ export type PlayOptionsTypes = Api.PlayOptions;
 
 export type SwitchToOptionsTypes = Api.SwitchToOptions;
 
+/** Partial playlist-item options pushed after creation (title, poster, chapters, …). */
+type PlaylistPatch = Partial<Api.PlaylistItemOptions>;
+
 export type EventInitTypes = {
 	playerId: string;
 };
@@ -447,6 +450,14 @@ class Player extends Component<PlayerPropsTypes> {
 	private createSeq: number = 0;
 	/** Generation of the `create()` in progress, `null` if none. */
 	private creatingSeq: number | null = null;
+	/**
+	 * Latest coalesced playlist-item patch. Changes committed while no player is
+	 * alive (a creation/re-creation is in flight) accumulate here and are flushed
+	 * to the player as soon as it becomes current, so they are never dropped.
+	 */
+	private playlistPatch: PlaylistPatch | null = null;
+	/** Serializes `setPlaylistItemOptions` deliveries so updates keep prop order. */
+	private playlistQueue: Promise<void> = Promise.resolve();
 
 	static defaultProps = {
 		width: '100%',
@@ -465,7 +476,10 @@ class Player extends Component<PlayerPropsTypes> {
 			this.playerLoad && this.create();
 			return;
 		}
-		this.shouldPlaylistUpdate(prevProps).catch(() => {});
+		const patch = this.collectPlaylistPatch(prevProps);
+		if (patch) {
+			this.schedulePlaylistUpdate(patch);
+		}
 	}
 
 	/*
@@ -491,115 +505,135 @@ class Player extends Component<PlayerPropsTypes> {
 
 	/** Returns `true` if the player has to be re-created. */
 	private shouldPlayerUpdate = (prevProps: Readonly<PlayerPropsTypes>): boolean => {
+		const hasCreateChange = CREATE_PROPS.some(key => !isEqual(this.props[key], prevProps[key]));
+
+		/*
+		 * Muted is applied incrementally. Skip the direct call when this commit also
+		 * re-creates the player: the new instance is created with the latest `muted`
+		 * and a change that landed while creating is applied at attach time. Calling
+		 * mute/unmute here would send a parameter update to the superseded old player.
+		 */
 		const {muted} = this.props;
-		if (muted !== prevProps.muted && this.player) {
+		if (!hasCreateChange && muted !== prevProps.muted && this.player) {
 			(muted ? this.mute() : this.unmute()).catch(() => {});
 		}
 
-		return CREATE_PROPS.some(key => !isEqual(this.props[key], prevProps[key]));
+		return hasCreateChange;
 	};
 
-	private shouldPlaylistUpdate = async (prevProps: PlayerPropsTypes) => {
+	/**
+	 * Collects the incremental playlist-item options whose props changed since
+	 * `prevProps`. Object/array props are compared by value so equal content
+	 * (new object identity from a parent render) produces no update.
+	 */
+	private collectPlaylistPatch = (prevProps: Readonly<PlayerPropsTypes>): PlaylistPatch | null => {
 		const {title, subtitle, poster, chapters, vtt, bookmarks, callToAction, drmAuthToken} =
 			this.props;
+		const patch: PlaylistPatch = {};
+		let changed = false;
 
 		if (title !== prevProps.title) {
-			await this.updateTitleOptions();
+			patch.title = title;
+			changed = true;
 		}
-
-		if (!isEqual(poster, prevProps.poster)) {
-			await this.updatePosterOptions();
-		}
-
 		if (subtitle !== prevProps.subtitle) {
-			await this.updateSubtitleOptions();
+			patch.subtitle = subtitle;
+			changed = true;
 		}
-
+		if (!isEqual(poster, prevProps.poster)) {
+			patch.poster = poster;
+			changed = true;
+		}
 		if (drmAuthToken !== prevProps.drmAuthToken) {
-			await this.updateDrmAuthTokenOptions();
-		}
-
-		if (!isEqual(chapters, prevProps.chapters)) {
-			await this.updateChaptersOptions();
-		}
-
-		if (!isEqual(vtt, prevProps.vtt)) {
-			await this.updateVttOptions();
-		}
-
-		if (!isEqual(bookmarks, prevProps.bookmarks)) {
-			await this.updateBookmarksOptions();
-		}
-
-		if (!isEqual(callToAction, prevProps.callToAction)) {
-			await this.updateCtaOptions();
-		}
-	};
-
-	private updateTitleOptions = async () => {
-		const {title} = this.props;
-		await this.setPlaylistItemOptions({
-			title: title,
-		});
-	};
-
-	private updatePosterOptions = async () => {
-		const {poster} = this.props;
-		await this.setPlaylistItemOptions({
-			poster: poster,
-		});
-	};
-
-	private updateSubtitleOptions = async () => {
-		const {subtitle} = this.props;
-		await this.setPlaylistItemOptions({
-			subtitle: subtitle,
-		});
-	};
-
-	private updateDrmAuthTokenOptions = async () => {
-		const {drmAuthToken} = this.props;
-		await this.setPlaylistItemOptions({
-			drm: {
+			patch.drm = {
 				auth: {
 					token: drmAuthToken,
 				},
-			},
-		});
+			};
+			changed = true;
+		}
+		if (!isEqual(chapters, prevProps.chapters)) {
+			patch.chapters = chapters;
+			changed = true;
+		}
+		if (!isEqual(vtt, prevProps.vtt)) {
+			patch.vtt = vtt;
+			changed = true;
+		}
+		if (!isEqual(bookmarks, prevProps.bookmarks)) {
+			patch.bookmarks = bookmarks;
+			changed = true;
+		}
+		if (!isEqual(callToAction, prevProps.callToAction)) {
+			patch.cta = callToAction;
+			changed = true;
+		}
+
+		return changed ? patch : null;
 	};
 
-	private updateChaptersOptions = async () => {
-		const {chapters} = this.props;
-		await this.setPlaylistItemOptions({
-			chapters: chapters,
-		});
+	/**
+	 * Merges a changed slice into the coalesced pending patch and serializes its
+	 * delivery on the playlist queue. The queue never rejects: a failed or stale
+	 * delivery is contained and the latest props are reconciled by the next flush.
+	 */
+	private schedulePlaylistUpdate = (patch: PlaylistPatch): void => {
+		if (Object.keys(patch).length === 0) {
+			return;
+		}
+		this.playlistPatch = {...this.playlistPatch, ...patch};
+		this.playlistQueue = this.playlistQueue.then(() => this.flushPlaylistPatch()).catch(() => {});
 	};
 
-	private updateVttOptions = async () => {
-		const {vtt} = this.props;
-		await this.setPlaylistItemOptions({
-			vtt: vtt,
-		});
+	/**
+	 * Delivers the coalesced patch to the current player.
+	 * - No live player (creation/re-creation in flight): the patch stays pending and
+	 *   the flush enqueued by the attaching player picks it up.
+	 * - `boundPlayer`/`boundSeq` pin the player that just attached; if a newer
+	 *   generation superseded it before the task ran, the patch is left for the
+	 *   current generation's own flush instead of touching a stale instance.
+	 */
+	private flushPlaylistPatch = async (
+		boundPlayer?: Api.Player,
+		boundSeq?: number,
+	): Promise<void> => {
+		const patch = this.playlistPatch;
+		if (!patch) {
+			return;
+		}
+		const player = boundPlayer ?? this.player;
+		const seq = boundSeq ?? this.createSeq;
+		if (!player) {
+			return;
+		}
+		if (player !== this.player || !this.isCurrentCreate(seq)) {
+			return;
+		}
+		try {
+			await player.setPlaylistItemOptions(patch);
+			/* A newer patch may have been merged while the call was in flight; only
+			   clear the holder when it still holds this exact patch object. */
+			if (this.playlistPatch === patch) {
+				this.playlistPatch = null;
+			}
+		} catch {
+			/* The iframe/player may be gone (switch or unmount); keep the patch so a
+			   later flush or the next generation reconciles the latest props. */
+		}
 	};
 
-	private updateBookmarksOptions = async () => {
-		const {bookmarks} = this.props;
-		await this.setPlaylistItemOptions({
-			bookmarks: bookmarks,
-		});
+	/** Enqueues a flush of pending playlist changes right after a player attaches. */
+	private flushPlaylistForAttached = (player: Api.Player, seq: number): void => {
+		this.playlistQueue = this.playlistQueue
+			.then(() => this.flushPlaylistPatch(player, seq))
+			.catch(() => {});
 	};
 
-	private updateCtaOptions = async () => {
-		const {callToAction} = this.props;
-		await this.setPlaylistItemOptions({
-			cta: callToAction,
-		});
-	};
-
-	private readyPlaylistOptions = async () => {
+	/** Full playlist-item snapshot from the latest props, used on the `Ready` event. */
+	private buildFullPlaylistPatch = (): PlaylistPatch => {
 		const {title, subtitle, poster, chapters, vtt, bookmarks, callToAction, drmAuthToken} =
 			this.props;
-		let options: Api.PlaylistItemOptions = {};
+		const options: PlaylistPatch = {};
 
 		if (title !== undefined) {
 			options.title = title;
@@ -630,7 +664,7 @@ class Player extends Component<PlayerPropsTypes> {
 			};
 		}
 
-		await this.setPlaylistItemOptions(options);
+		return options;
 	};
 
 	private isCurrentCreate = (seq: number) => seq === this.createSeq;
@@ -639,6 +673,13 @@ class Player extends Component<PlayerPropsTypes> {
 	private invalidateCreate = () => {
 		this.createSeq++;
 		this.creatingSeq = null;
+		/*
+		 * A generation boundary starts a fresh player built from the latest props, so
+		 * any playlist slice coalesced for a previous creation window is superseded:
+		 * dropping it here prevents a stale queued patch from being flushed onto the
+		 * new player after attach and overwriting newer create options.
+		 */
+		this.playlistPatch = null;
 	};
 
 	/**
@@ -707,12 +748,14 @@ class Player extends Component<PlayerPropsTypes> {
 		}
 
 		this.player = player;
-		this.subscribe(player);
+		this.subscribe(player, seq);
 		const {muted, onInit} = this.props;
 		if (muted !== undefined && muted !== mutedOnCreate) {
 			(muted ? player.mute() : player.unmute()).catch(() => {});
 		}
 		callSafely(onInit, {playerId: playerId});
+		/* Deliver playlist changes that were committed while this creation was pending. */
+		this.flushPlaylistForAttached(player, seq);
 	};
 
 	private handleInitError = (error: Error) => {
@@ -744,19 +787,35 @@ class Player extends Component<PlayerPropsTypes> {
 	/**
 	 * Forwards player events to the `on*` props. An event the IFrame API does not have
 	 * (an older script from `playerScriptUrl`) is skipped.
+	 *
+	 * Every handler is bound to its creation generation: events from a superseded or
+	 * unmounted player are ignored, so a late event of an old instance can neither
+	 * trigger a user callback twice nor touch the current player. The terminal
+	 * `Destroy` event stays forwarded (it is the player's own lifecycle notification).
 	 */
-	private subscribe = (player: Api.Player) => {
+	private subscribe = (player: Api.Player, seq: number) => {
 		const {Events} = player;
+		const isCurrent = () => this.player === player && this.isCurrentCreate(seq);
 		const ready = Events.Ready as Api.Player.EventType | undefined;
 		if (ready !== undefined) {
-			player.on(ready, this.handleEventReady as Api.Player.EventHandler);
+			const readyHandler: Api.Player.EventHandler<Api.Player.Events['Ready']> = event => {
+				if (!isCurrent()) {
+					return;
+				}
+				this.handleEventReady(event);
+			};
+			player.on(ready, readyHandler as Api.Player.EventHandler);
 		}
 		EVENT_PROPS.forEach(([event, prop]) => {
 			const type = Events[event] as Api.Player.EventType | undefined;
 			if (type === undefined) {
 				return;
 			}
+			const isDestroyEvent = event === 'Destroy';
 			const handler: Api.Player.EventHandler = ({data}) => {
+				if (!isDestroyEvent && !isCurrent()) {
+					return;
+				}
 				const callback = this.props[prop] as ((data: unknown) => void) | undefined;
 				callback && callback(data);
 			};
@@ -895,13 +954,6 @@ class Player extends Component<PlayerPropsTypes> {
 			throw new Error('Kinescope PLayer: IframeApi is not loaded.');
 
 		return window.Kinescope.IframePlayer.create(playerId, options);
-	};
-
-	private setPlaylistItemOptions = async (options: Api.PlaylistItemOptions): Promise<void> => {
-		if (!this.player) {
-			return Promise.resolve();
-		}
-		await this.player.setPlaylistItemOptions(options);
 	};
 
 	public isPaused = (): Promise<boolean> => {
@@ -1155,7 +1207,8 @@ class Player extends Component<PlayerPropsTypes> {
 
 	private handleEventReady: Api.Player.EventHandler<Api.Player.Events['Ready']> = ({data}) => {
 		const {onReady} = this.props;
-		this.readyPlaylistOptions().catch(() => {});
+		/* Reconcile every playlist prop from the latest props once the player is ready. */
+		this.schedulePlaylistUpdate(this.buildFullPlaylistPatch());
 		onReady && onReady(data);
 	};
 
