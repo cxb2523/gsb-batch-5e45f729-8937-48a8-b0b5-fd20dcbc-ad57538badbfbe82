@@ -22,6 +22,7 @@ export function usePreviewThumbnails(
 
     const controller = new AbortController();
     const vttUrl = new URL(source, document.baseURI).href;
+    let cancelled = false;
 
     fetch(vttUrl, { signal: controller.signal })
       .then((response) => {
@@ -31,9 +32,15 @@ export function usePreviewThumbnails(
 
         return response.text();
       })
-      .then((text) =>
-        setLoaded({ source, thumbnails: parseThumbnailsVtt(text, vttUrl) })
-      )
+      .then((text) => {
+        // A source switch already superseded this request: its data must
+        // never reach state, even if the fetch resolved after the abort.
+        if (cancelled) {
+          return;
+        }
+
+        setLoaded({ source, thumbnails: parseThumbnailsVtt(text, vttUrl) });
+      })
       .catch((error: Error) => {
         if (error.name !== 'AbortError') {
           console.warn(
@@ -43,7 +50,10 @@ export function usePreviewThumbnails(
         }
       });
 
-    return () => controller.abort();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
   }, [source]);
 
   if (typeof source !== 'string') {

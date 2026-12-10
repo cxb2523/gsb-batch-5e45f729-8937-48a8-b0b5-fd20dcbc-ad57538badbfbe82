@@ -1,9 +1,10 @@
-import { useEffect, useRef } from 'react';
+import { useRef } from 'react';
 import { getHoverTimePosition } from '../utils/getHoverTimePosition';
 import { timeToTimeString } from '../utils/timeToTimeString';
 import { findThumbnail } from '../utils/findThumbnail';
 import { PreviewThumbnail } from '../utils/parseThumbnailsVtt';
 import { PreviewImage } from './previewImage';
+import { useSpritePreloader } from '../hooks/useSpritePreloader';
 
 interface Props {
   max: number;
@@ -35,25 +36,10 @@ export const HoverTimeWithPreview: React.FC<Props> = ({
   previewThumbnails,
 }) => {
   const hoverTimeElement = useRef<HTMLDivElement>(null);
-  const preloadedThumbnails = useRef<PreviewThumbnail[]>(undefined);
   const hoverTimeClassName = isThumbActive ? 'hover-time active' : 'hover-time';
 
   /** Warm up every sprite sheet on the first hover so scrubbing does not flicker. */
-  useEffect(() => {
-    if (
-      !isThumbActive ||
-      !previewThumbnails ||
-      preloadedThumbnails.current === previewThumbnails
-    ) {
-      return;
-    }
-
-    preloadedThumbnails.current = previewThumbnails;
-
-    new Set(previewThumbnails.map(({ url }) => url)).forEach((url) => {
-      new Image().src = url;
-    });
-  }, [isThumbActive, previewThumbnails]);
+  useSpritePreloader(isThumbActive, previewThumbnails);
 
   const hoverTimePosition = getHoverTimePosition(
     seekHoverPosition,
