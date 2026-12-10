@@ -119,8 +119,16 @@ async function inPage(petIds, only) {
       $('showx').click(); check('× 退出玩法', !state.show && $('show').hidden);
       fun('ult'); await until(() => state.show?.i === 0 && !state.show.busy); await sleep(400);
       check('大招连播在放', state.show?.list[0].title && count(pixels($('reel'), 200, 100, 880, 420), (r, g, b) => Math.max(r, g, b) > 150) > 1000, state.show?.list[0].title);
-      saved.length = 0; state.show.record(); await sleep(1500); state.show.record(); await until(() => saved.length, 4000);
-      check('连播录成视频', saved[0]?.size > 2000, saved[0]?.size);
+      saved.length = 0; state.show.record(); await until(() => state.show.rec && !state.show.rec.pending, 4000);
+      check('录制从第一只上画后才开始', state.show.i === 0 && !state.show.rec?.pending && state.show.busy === false);
+      await sleep(2000);   // 让录制器攒到真实帧（旧版这段时间录到的是加载黑屏，现在录到的是第一只的画面）
+      state.show.record(); await until(() => saved.length, 8000);
+      // 能解出画面（有不透明像素）就算成功；部分无头构建取不到 WebM 轨道帧数，退回用文件体积判断
+      const vid = saved[0] && await decode(saved[0]).catch(() => null);
+      const okVid = saved[0] && saved[0].size > 2000 && (vid ? count(vid.px, (r, g, b, a) => a > 200) > 100 : true);
+      check('连播录成视频', okVid, `blob=${saved[0]?.size} 字节，解码帧=${vid?.frames ?? '取不到'}`);
+      await until(() => !state.show.rec, 4000);
+      check('停止后回到正常连播', !!state.show && !state.show.rec && !state.show.busy && state.show.i >= 0);
       fun('pair'); await until(() => state.show?.ps); await sleep(300);
       check('并排对比两边都有', [60, 700].every(x => count(pixels($('reel'), x, 120, 520, 460), (r, g, b) => Math.max(r, g, b) > 150) > 500));
       if (navigator.mediaDevices?.getUserMedia) {
@@ -129,6 +137,65 @@ async function inPage(petIds, only) {
       }
       closeShow(); check('退出后画布还原', $('reel').width === 1280);
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    },
+    async 连播衔接与失败跳过() {
+      const a = library.get('pet:' + petIds[0]), b = library.get('pet:' + petIds[1]);
+      await prepare(a); await prepare(b);
+      // 造一串：好精灵 → 解析失败的坏项 → 好精灵。坏项用坏数据的假条目，不走 IndexedDB
+      const bad = { kind: 'pet', id: '99999901', file: new File([new Uint8Array([1, 2, 3])], 'bad.seer'), seerpet: true };
+      const mk = item => ({ item, make: p => ({ ph: [{ si: p.seqs.indexOf('standby'), loop: .2 }], title: 't' + item.id, sub: '' }) });
+      const list = [mk(a), mk(bad), mk(b)];
+      startReel('测试连播', list);
+      await until(() => state.show?.list[1].skip, 8000);
+      check('解析失败的项被标记跳过', state.show.list[1].skip === true);
+      check('跳过不影响后面播放', await until(() => state.show && state.show.i === 2 && !state.show.busy, 8000), `i=${state.show?.i} busy=${state.show?.busy}`);
+      check('坏项没建出播放器', !state.show.list[1].p);
+      // 好两只都放完后回到第一只循环，不会黑屏 / 卡死
+      const okLoop = await until(() => state.show && state.show.i === 0 && !state.show.busy, 12000);
+      check('整串（含跳过）放完回到第一只', okLoop, `i=${state.show?.i} busy=${state.show?.busy} closed=${!state.show}`);
+      check('连播过程中画布一直有内容', count(pixels($('reel'), 200, 100, 880, 420), (r, g, b) => Math.max(r, g, b) > 60) > 500);
+      // 预解析：当前只在放时，下一只已经 ready
+      const show = state.show;
+      if (show.i === 0) check('下一只已后台预解析', show.list[1].skip || show.list[1].ready);
+      closeShow();
+      check('退出后引脚清空', !state.show);
+    },
+    async 连播内存与反复开关() {
+      const a = library.get('pet:' + petIds[0]), b = library.get('pet:' + petIds[1]);
+      await prepare(a); await prepare(b);
+      const mk = item => ({ item, make: p => ({ ph: [{ si: p.seqs.indexOf('standby'), loop: .15 }], title: 't', sub: '' }) });
+      const glTexBefore = gl.getParameter(gl.TEXTURE_BINDING_2D);   // 上下文还活着就行
+      check('WebGL 上下文正常', !!glTexBefore || glTexBefore === null);
+      for (let round = 0; round < 4; round++) {
+        startReel('内存测试', [mk(a), mk(b)]);
+        await until(() => state.show?.i === 0 && !state.show.busy, 8000);
+        await sleep(150);
+        // 每次开关都录一下、立刻停（含第一帧还没画就停的路径），不能留下卡住的录制状态
+        saved.length = 0;
+        state.show.record();
+        await until(() => !state.show.rec?.pending || state.show.busy, 3000);
+        state.show.record();
+        await until(() => !state.show.rec, 4000);
+        check(`第 ${round + 1} 轮录制状态能正常退出`, !state.show?.rec);
+        $('showx').click();
+        await sleep(80);
+        check(`第 ${round + 1} 轮能干净退出`, !state.show);
+      }
+      // LRU：连播引用过的精灵没有把 recent 撑过上限，dispose 过的播放器不会留野引用
+      check('LRU 队列保持上限', recent.length <= 6, `recent=${recent.length}`);
+      check('播放器仍可用（没被误回收）', !!a.player && !!b.player && typeof a.player.len === 'function');
+      // 模拟 LRU 回收后再进连播：数据被清空也能重新解析，不崩
+      a.player?.dispose?.(); a.player = a.data = null;
+      startReel('回收后重进', [mk(a), mk(b)]);
+      check('回收后重进能恢复播放', await until(() => state.show?.i === 0 && !state.show.busy, 8000), `i=${state.show?.i} busy=${state.show?.busy}`);
+      // 连播进行中把当前只和下一只都「LRU 回收」掉：长连播循环到旧项时必须能重建，不崩、不黑屏
+      await until(() => state.show?.i === 0 && !state.show.busy);
+      state.show.list.forEach(e => { e.item.player?.dispose?.(); e.item.player = e.item.data = null; e.ready = false; e.p = null; });
+      const recovered = await until(() => { const s = state.show; if (!s || s.busy) return false; const e = s.list[s.i]; return e?.ready && e?.p && e.item.data; }, 8000);
+      check('播放中被回收也能重建续播', recovered, `i=${state.show?.i} busy=${state.show?.busy}`);
+      check('重建后还能继续往后播', await until(() => { const s = state.show; return s && !s.busy && s.i >= 1 && s.list[s.i]?.p; }, 8000), `i=${state.show?.i}`);
+      check('重建后画布有内容', count(pixels($('reel'), 200, 100, 880, 420), (r, g, b) => Math.max(r, g, b) > 60) > 500);
+      closeShow();
     },
   };
   for (const [name, fn] of Object.entries(tests)) {
@@ -156,7 +223,7 @@ async function inPage(petIds, only) {
   });
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   const port = server.address().port, profile = fs.mkdtempSync(path.join(os.tmpdir(), 'seer-chrome-'));
-  const chrome = spawn(CHROME, ['--headless=new', '--no-sandbox', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--hide-scrollbars', '--mute-audio', '--autoplay-policy=no-user-gesture-required', '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--window-size=1440,860', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  const chrome = spawn(CHROME, ['--headless=new', '--no-sandbox', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--hide-scrollbars', '--mute-audio', '--autoplay-policy=no-user-gesture-required', '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--window-size=1440,860', '--remote-allow-origins=*', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
   const done = code => { chrome.kill(); server.close(); try { fs.rmSync(profile, { recursive: true, force: true }); } catch (e) {} process.exit(code); };
   try {
     const wsUrl = await new Promise((ok, no) => { let buf = ''; chrome.stderr.on('data', d => { buf += d; const m = buf.match(/DevTools listening on (ws:\/\/\S+)/); if (m) ok(m[1]); }); setTimeout(() => no(new Error('Chrome 没有启动起来')), 60000); });

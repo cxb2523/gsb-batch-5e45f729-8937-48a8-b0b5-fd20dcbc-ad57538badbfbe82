@@ -20,7 +20,8 @@ function glFrame(p, si, fi, w, h, { box, fit = .84, sil = 0, flash = 0 } = {}) {
 const reelPet = (p, si, fi, opt, [x, y, w, h] = [0, 0, RW, RH]) => rg.drawImage(glFrame(p, si, fi, w, h, opt), x, y, w, h);
 function closeShow() {
   const s = state.show; if (!s) return;
-  s.rec?.stop(); s.close?.(); state.show = null; $('show').hidden = true; $('showui').replaceChildren();
+  s.close ? s.close() : s.rec?.stop();   // 连播有自己的收尾（延迟建的录制器、LRU 引脚）；其余玩法直接停
+  state.show = null; $('show').hidden = true; $('showui').replaceChildren();
   if (state.mode === 'view') state.player ? render() : glBegin();
 }
 function openShow(show, title, hint = '') { closeShow(); state.show = show; $('showtitle').textContent = title; $('showtitle').nextElementSibling.textContent = [hint, 'Esc 退出'].filter(Boolean).join(' · '); $('show').hidden = false; $('showui').replaceChildren(); rg.fillStyle = '#070a17'; rg.fillRect(0, 0, RW, RH); return show; }
@@ -61,28 +62,103 @@ const quiz = {
 // 把玩法画布录成视频：画面取画布，开着背景音乐时声音取音乐的总线（没开就只录画面：带一条没有声音的音轨，有的浏览器会一直等它）
 function reelRecorder(name, done) {
   const dest = music.on ? music.init().createMediaStreamDestination() : null, type = ['video/webm', 'video/mp4'].find(t => MediaRecorder.isTypeSupported(t)), chunks = [];
-  dest && music.out.connect(dest);
-  const rec = new MediaRecorder(new MediaStream([...$('reel').captureStream(30).getVideoTracks(), ...(dest ? dest.stream.getAudioTracks() : [])]), { mimeType: type, videoBitsPerSecond: 8e6 });
-  rec.ondataavailable = ev => chunks.push(ev.data);
-  rec.onstop = () => { dest && music.out.disconnect(dest); save(new Blob(chunks, { type }), `${name}.${type.includes('mp4') ? 'mp4' : 'webm'}`); done(); };
-  rec.start(); return rec;
+  let stream, failed = false;
+  if (dest) music.out.connect(dest);
+  const cleanup = () => { dest && music.out.disconnect(dest); try { stream?.getTracks().forEach(t => t.stop()); } catch (e) {} };
+  try {
+    stream = new MediaStream([...$('reel').captureStream(30).getVideoTracks(), ...(dest ? dest.stream.getAudioTracks() : [])]);
+    const rec = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 8e6 });
+    rec.ondataavailable = ev => ev.data.size && chunks.push(ev.data);
+    rec.onerror = () => { failed = true; };
+    rec.onstop = () => { cleanup(); if (!failed && chunks.length) { try { save(new Blob(chunks, { type }), `${name}.${type.includes('mp4') ? 'mp4' : 'webm'}`); } catch (e) {} } done(); };
+    rec.start(250);   // 定时交数据，录得很短时也不会一个数据块都拿不到
+    return { rec, stop: () => { try { if (rec.state !== 'inactive') { rec.requestData?.(); rec.stop(); } } catch (e) { try { rec.stop(); } catch (e2) {} } } };
+  } catch (e) {   // 浏览器不支持或拒绝录制：把接线还原，交回调用方处理，不留半开的连接
+    cleanup(); throw e;
+  }
 }
 // 连播：一串精灵挨个放。每一项由 make(p) 给出要放的几段动作（loop 是循环播放的秒数，不写就放一遍）和字幕；换下一只时白光一闪
+// 衔接靠「预解析」：放当前这只时就在后台把下一只解析好，切换时没有等待；解析失败的项当场标记跳过、自动接下一只，绝不会把整串卡死。
+// 录制从第一只真正上画之后才开始，录到最后一只放完自动停，停后画面回到正常连播。
 function startReel(title, list) {
+  const valid = i => i >= 0 && i < list.length && !list[i].skip;
+  const nextValid = i => { for (let k = i + 1; k < list.length; k++) if (!list[k].skip) return k; return -1; };
   const show = openShow({
-    title, list, i: -1, phase: 0, frame: 0, acc: 0, t: 0, flash: 0, rec: null, pins: [],
-    async go(i) {
-      if (i >= list.length) { this.rec?.stop(); i = 0; }
-      const e = list[i]; this.busy = true;
-      try { await prepare(e.item); } catch (err) { e.skip = true; }
-      if (state.show !== this) return;
-      if (!e.skip && !e.ph) { e.p = ensurePlayer(e.item); Object.assign(e, e.make(e.p)); e.ph = e.ph.filter(x => x.si >= 0); e.skip = !e.ph.length; }
-      if (e.skip) return list.every(x => x.skip) ? (toast('这些精灵都没有能放的动作'), closeShow()) : this.go(i + 1);
-      e.p = ensurePlayer(e.item);   // 中途可能被回收过
-      Object.assign(this, { i, pins: [e.item], phase: 0, frame: 0, acc: 0, t: 0, flash: 1, busy: false });
+    title, list, i: -1, phase: 0, frame: 0, acc: 0, t: 0, flash: 0, rec: null,
+    busy: false, closed: false, loading: null, pins: [], gen: 0,
+    // 正在被连播占用的项：当前只、下一只（预解析中也保护）、刚过去的一只。交给 library 的 LRU，保证它们不会被回收
+    syncPins() {
+      const items = [];
+      if (this.loading && !items.includes(this.loading.item)) items.push(this.loading.item);
+      if (valid(this.i)) items.push(list[this.i].item);
+      const pv = nextValid(this.i); if (pv >= 0) items.push(list[pv].item);
+      if (valid(this.i - 1)) items.push(list[this.i - 1].item);
+      this.pins = items;
     },
+    // 解析并构建一个项；失败（资源损坏 / 没有能放的动作）就标记跳过。prefetch 为真表示后台预解析，失败不弹提示。
+    // ready 过的项也可能在长连播循环里被 LRU 回收掉 data / player，这里要能重新解析、重新建播放器
+    async load(i, prefetch = false) {
+      const e = list[i]; if (!e || e.skip || e.loading) return;
+      if (e.ready && e.p && e.item.data) return;
+      e.loading = true; this.syncPins();
+      try {
+        await prepare(e.item);
+        if (this.closed || state.show !== this) return;
+        const p = ensurePlayer(e.item);   // 中途可能被回收过：prepare 已重新解析，这里一定建得出来
+        const made = e.make(p);
+        made.ph = made.ph.filter(x => x.si >= 0);
+        if (!made.ph.length) throw new Error('没有能放的动作');
+        Object.assign(e, made, { p, ready: true });
+      } catch (err) {
+        e.skip = true; e.err = err;
+        if (!prefetch && state.show === this) toast(`「${e.title || petName(e.item.id) || e.item.id}」解析失败，已跳过：${err.message}`);
+      } finally {
+        e.loading = false;
+        if (!this.closed && state.show === this) { this.syncPins(); this.prefetch(); }
+      }
+    },
+    // 后台解析下一只，让切换时零等待
+    prefetch() {
+      const k = nextValid(this.i);
+      if (k < 0 || list[k].ready || list[k].loading) return;
+      this.loading = list[k]; this.syncPins();
+      this.load(k, true).then(() => { if (!this.closed && state.show === this && this.loading === list[k]) { this.loading = null; this.syncPins(); } });
+    },
+    // 切到第 i 项：先等它（可能正在预解析）就绪，失败就顺着往后找。
+    // 自然播完最后一只时 step 传进来的是越界的 length（wrapped），这时录着就停录、没录就回第一只循环；手动 go(0) 是从头重播，不走这里
+    async enter(i, gen) {
+      if (this.closed || gen !== this.gen) return;
+      const wrapped = i >= list.length;
+      if (wrapped && this.rec) { this.stopRec(); return; }   // 一整串录完：停录，onstop 里回到正常连播
+      i = ((i % list.length) + list.length) % list.length;
+      this.busy = true;
+      let guard = 0;
+      while (!this.closed && gen === this.gen && guard++ <= list.length) {
+        const e = list[i];
+        this.loading = e.ready || e.loading ? this.loading : e;
+        this.syncPins();
+        await this.load(i, false);
+        if (this.closed || gen !== this.gen) return;
+        if (e.ready) {
+          const old = this.i;
+          Object.assign(this, { i, phase: 0, frame: 0, acc: 0, t: 0, flash: 1, busy: false, loading: null });
+          this.syncPins();
+          if (old >= 0 && valid(old - 2)) { const p = list[old - 2].p; if (p && p !== e.p) { p.dispose?.(); list[old - 2].p = null; } }   // 早两只的播放器主动释放，数据留给 LRU
+          this.prefetch();
+          return;
+        }
+        i = (i + 1) % list.length;
+      }
+      if (!this.closed && gen === this.gen) { this.busy = false; toast('这些精灵都没有能放的动作'); closeShow(); }
+    },
+    go(i) { this.gen++; this.enter(i, this.gen); },
     step(dt) {
-      const e = list[this.i]; if (!e || this.busy) return;
+      if (this.closed) return;
+      const e = list[this.i];
+      if (!e || this.busy || !e.ready || !e.p || !e.item.data) {   // 当前只在播放中被 LRU 回收：现场重建，期间画加载提示不留黑屏
+        if (e && !this.busy && !e.skip && !e.loading && (!e.ready || !e.p || !e.item.data)) this.load(this.i, false);
+        this.drawLoading(); this.pumpRec(); return;
+      }
       const ph = e.ph[this.phase], n = e.p.len(ph.si);
       this.acc += dt * e.p.fps; this.t += dt; this.flash = Math.max(0, this.flash - dt * 2.4);
       if (this.acc >= 1) {
@@ -90,9 +166,24 @@ function startReel(title, list) {
         if (this.frame >= n) {
           if (ph.loop && this.t < ph.loop) this.frame %= n;
           else if (this.phase + 1 < e.ph.length) { this.phase++; this.frame = 0; this.t = 0; }
-          else { this.frame = n - 1; this.go(this.i + 1); }
+          else { this.frame = n - 1; this.enter(this.i + 1, this.gen); }
         }
       }
+      this.drawFrame(e);
+      this.pumpRec();
+    },
+    // 每帧都让录制器跟一下：第一只真正上画（忙完、有就绪项）后才建录制器，保证视频开头没有黑屏 / 加载画面
+    pumpRec() { if (this.rec?.pending && !this.busy && valid(this.i) && list[this.i].ready) this.beginRec(); },
+    drawLoading() {   // 首只还没好、或切换等待中：深色底 + 提示，绝不留黑屏；上一只还在时 step 不会走到这里
+      rg.fillStyle = '#070a17'; rg.fillRect(0, 0, RW, RH);
+      const t = performance.now() / 600, x = RW / 2, y = RH / 2 - 10;
+      rg.strokeStyle = 'rgba(255,255,255,.28)'; rg.lineWidth = 6; rg.beginPath(); rg.arc(x, y, 34, 0, Math.PI * 2); rg.stroke();
+      rg.strokeStyle = '#8fb4ff'; rg.beginPath(); rg.arc(x, y, 34, t % (Math.PI * 2), t % (Math.PI * 2) + Math.PI * .7); rg.stroke();
+      rtext('准备下一只…', x, y + 84, 26, { weight: 500, color: 'rgba(255,255,255,.8)', align: 'center' });
+      rtext(title, 40, 56, 24, { weight: 500, color: 'rgba(255,255,255,.75)' });
+      rtext('seer-player · 非官方同人工具', RW - 40, RH - 30, 18, { weight: 400, color: 'rgba(255,255,255,.4)', align: 'right' });
+    },
+    drawFrame(e) {
       const cur = e.ph[this.phase];
       reelBg(petInfo(e.item.id)?.type); reelPet(e.p, cur.si, Math.min(this.frame, e.p.len(cur.si) - 1), { flash: this.flash * .7 });
       if (this.flash > 0) { rg.fillStyle = `rgba(255,255,255,${this.flash * .8})`; rg.fillRect(0, 0, RW, RH); }
@@ -101,13 +192,27 @@ function startReel(title, list) {
       rtext(title, 40, 56, 24, { weight: 500, color: 'rgba(255,255,255,.75)' }); rtext(`${this.i + 1} / ${list.length}`, RW - 96, 56, 24, { weight: 500, color: 'rgba(255,255,255,.75)', align: 'right' });
       rtext('seer-player · 非官方同人工具', RW - 40, RH - 30, 18, { weight: 400, color: 'rgba(255,255,255,.4)', align: 'right' });
     },
-    record() {   // 从头放一遍并录下来：画面取连播画布，声音取背景音乐的总线
-      if (this.rec) return this.rec.stop();
-      this.rec = reelRecorder(`seer-${title}`, () => { this.rec = null; this.ui(); }); this.ui(); this.go(0);
+    record() {   // 从头放一遍并录下来：等第一只真正上画才建录制器，保证视频从第一只完整开始；停止后回到正常连播
+      if (this.rec) return this.stopRec();
+      this.rec = { pending: true };   // 占位：UI 立刻进入录制状态；真正的 MediaRecorder 在第一帧画出时才建
+      this.ui(); this.go(0);
     },
+    // 第一只上画后建录制器（录制器一开始就会抓画布流，建早了会把加载画面录进去）
+    beginRec() {
+      try {
+        const handle = reelRecorder(`seer-${title}`, () => { if (this.closed) return; this.rec = null; this.ui(); });
+        this.rec = Object.assign(handle, { stopping: false });
+      } catch (e) { this.rec = null; this.ui(); toast('录不了视频：' + e.message); }
+    },
+    stopRec() {
+      const r = this.rec; if (!r) return;
+      if (r.pending) { this.rec = null; this.ui(); return; }   // 第一帧还没画就停了：什么都没录，直接回到连播
+      if (!r.stopping) { r.stopping = true; r.stop(); }
+    },
+    close() { this.closed = true; this.gen++; this.stopRec(); this.pins = []; },   // LRU 不再受连播保护；rec 走 onstop 自行收尾
     ui() { $('showui').replaceChildren(mk('button', { className: this.rec ? 'no' : 'pri', textContent: this.rec ? '停止并保存' : '录成视频', title: '从第一只开始放一遍，录成一个视频文件；开着背景音乐的话会一起录进去', onclick: () => this.record() }), mk('button', { textContent: '从头播放', onclick: () => this.go(0) })); },
   }, title);
-  show.ui(); show.go(0);
+  show.syncPins(); show.ui(); show.enter(0, show.gen);
 }
 // 左侧当前筛出来的已导入精灵，按编号挨个放：出场，再放第五技能（没有就放威力最高的）
 function ultReel() {
