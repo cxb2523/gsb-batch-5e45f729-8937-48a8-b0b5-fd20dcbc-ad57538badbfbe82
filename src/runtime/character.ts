@@ -74,6 +74,8 @@ export function createCharacter(data: CharacterData) {
   let queue: { name: string; options: PlayOptions }[] = [];
   /** The next pose starts the physics from rest. */
   let rest = true;
+  /** Physics reset keys the playhead crossed since the last pose: [animation, from, to] segments, in the order they happened. */
+  const resets: [Animation, number, number][] = [];
   const held = new Map<string, [number, number]>();
   const shown = new Map<string, string | null>();
 
@@ -98,10 +100,12 @@ export function createCharacter(data: CharacterData) {
     }
   };
 
-  /** Moves a track on by `dt` seconds; with `tell`, the events it passes are given out. */
+  /** Moves a track on by `dt` seconds; with `tell`, the events and the physics reset keys it passes are given out. */
   const advance = (t: Track, dt: number, tell: boolean) => {
     const [lo, hi] = playSpan(t.animation.duration, t.mode.range);
     if (t.fresh && tell) events(t, t.time - 1e-9, t.time);
+    // a track that has just started also gives the reset keys at its very start (Spine's track entries begin at -1)
+    const resetFrom = t.fresh ? -1 : t.time;
     t.fresh = false;
     if (t.done) return;
     const from = t.time;
@@ -110,9 +114,14 @@ export function createCharacter(data: CharacterData) {
     t.time = next.time;
     t.dir = next.dir;
     t.done = next.stopped;
+    // a ping-pong that turns around passes no keys: nothing is told while it runs backward
     if (!tell || t.dir !== dir || dir < 0) return;
-    if (next.time >= from) events(t, from, next.time);
-    else {
+    if (next.time >= from) {
+      resets.push([t.animation, resetFrom, next.time]);
+      events(t, from, next.time);
+    } else {
+      // round the loop point: the keys on both sides of it
+      resets.push([t.animation, resetFrom, t.animation.duration], [t.animation, -1, next.time]);
       events(t, from, hi);
       events(t, lo - 1e-9, next.time);
     }
@@ -138,7 +147,7 @@ export function createCharacter(data: CharacterData) {
     mixPose(skeleton, from, mixed / mixTime);
   };
 
-  const pose = (dt: number, previousTime: number) => {
+  const pose = (dt: number) => {
     compose();
     for (const [name, [x, y]] of held) {
       const bone = boneNamed(name);
@@ -148,18 +157,13 @@ export function createCharacter(data: CharacterData) {
         ? bone.parent.worldToLocal(x, y)
         : [(x - skeleton.x) / skeleton.scaleX, (y - skeleton.y) / skeleton.scaleY];
     }
+    // the reset keys of every track that moved since the last pose, each with its own animation
+    for (const [animation, from, to] of resets) applyPhysicsResets(skeleton, animation, from, to);
+    resets.length = 0;
     if (rest) {
       rest = false;
       skeleton.updateWorldTransform('reset');
       return;
-    }
-    if (track) {
-      const now = track.time;
-      if (now >= previousTime) applyPhysicsResets(skeleton, track.animation, previousTime, now);
-      else {
-        applyPhysicsResets(skeleton, track.animation, previousTime, track.animation.duration);
-        applyPhysicsResets(skeleton, track.animation, -1, now);
-      }
     }
     skeleton.update(dt);
     skeleton.updateWorldTransform('update');
@@ -255,7 +259,6 @@ export function createCharacter(data: CharacterData) {
     /** Moves time on by `seconds` and poses the skeleton. Call it once a frame. */
     update(seconds: number) {
       const dt = Number.isFinite(seconds) ? Math.max(0, seconds) : 0;
-      const previousTime = track?.time ?? 0;
       let ended: string | null = null;
       if (track) {
         const wasDone = track.done;
@@ -274,7 +277,7 @@ export function createCharacter(data: CharacterData) {
         mixed += dt;
         if (mixed >= mixTime) before = null;
       }
-      pose(dt, previousTime);
+      pose(dt);
       if (ended) character.onEnd?.(ended);
     },
 

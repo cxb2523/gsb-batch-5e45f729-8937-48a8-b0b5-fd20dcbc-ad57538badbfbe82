@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { applyAnimation } from '@/core/animate';
 import { webGameFiles } from '@/core/export/webGame';
+import { GLOBAL_PHYSICS } from '@/core/model';
 import { compileSkeleton, createSkeleton } from '@/core/skeleton';
 import type { Skeleton } from '@/core/skeleton';
 import { createCharacter } from '@/runtime/character';
@@ -199,6 +200,105 @@ describe('the web player', () => {
     expect(far(shape(hero.skeleton), shape(editor(d, 'walk', hero.time)))).toBeGreaterThan(0.1);
     // a character is not thenable: it can be returned from an async function
     expect('then' in hero).toBe(false);
+  });
+
+  /** The track times at which the first physics constraint is restarted by a reset key (rest frames do not count). */
+  const resetLog = (hero: ReturnType<typeof createCharacter>) => {
+    const log: number[] = [];
+    const c = hero.skeleton.constraints.find((x) => x.kind === 'physics')!;
+    const original = c.reset.bind(c);
+    c.reset = () => {
+      if (hero.skeleton.physicsMode !== 'reset') log.push(hero.time);
+      original();
+    };
+    return log;
+  };
+
+  it('restarts the physics of an animation that asks for it at its start, every time it starts', () => {
+    const d = data(true);
+    const walk = d.skeleton.animations.find((a) => a.name === 'walk')!;
+    walk.physics[GLOBAL_PHYSICS] = { reset: [{ time: 0, value: [1] }] };
+    const hero = createCharacter(d);
+    hero.play('walk');
+    for (let i = 0; i < 60; i++) hero.update(1 / 30);
+    // the swing has built up; playing the animation again must restart the physics, like a fresh character does
+    hero.play('walk', { mix: 0 });
+    hero.update(1 / 60);
+    const fresh = createCharacter(d);
+    fresh.play('walk', { mix: 0 });
+    fresh.update(1 / 60);
+    expect(far(shape(hero.skeleton), shape(fresh.skeleton))).toBeLessThan(1e-3);
+  });
+
+  it('applies the reset keys of the animation that plays, at their own times, when one animation follows another', () => {
+    const d = data(true);
+    const [walk, , pose2] = d.skeleton.animations;
+    walk.physics = { [GLOBAL_PHYSICS]: { reset: [{ time: 1, value: [1] }] } };
+    const hero = createCharacter(d);
+    const log = resetLog(hero);
+    hero.play(pose2.name, { loop: false });
+    hero.playNext(walk.name);
+    for (let i = 0; i < 150; i++) hero.update(1 / 60);
+    expect(hero.animation).toBe(walk.name);
+    // the key of the new animation at its second 1 fires there, not when the old animation gave way (its 0.8)
+    expect(log.length).toBe(1);
+    expect(log[0]).toBeGreaterThan(0.9);
+    expect(log[0]).toBeLessThan(1.1);
+  });
+
+  it('does not restart the physics while a ping-pong animation runs backward', () => {
+    const d = data(true);
+    const walk = d.skeleton.animations[0];
+    walk.play = { loop: true, pingPong: true, range: null };
+    walk.physics = { [GLOBAL_PHYSICS]: { reset: [{ time: walk.duration / 2, value: [1] }] } };
+    const hero = createCharacter(d);
+    const log = resetLog(hero);
+    hero.play(walk.name);
+    // one and a half ping-pong periods: the key is crossed forward exactly twice
+    for (let i = 0; i < Math.round(walk.duration * 3 * 60); i++) hero.update(1 / 60);
+    expect(log.length).toBe(2);
+  });
+
+  it('starts the physics from rest after the character is moved to a new place at once', () => {
+    const d = data(true);
+    const hero = createCharacter(d);
+    hero.play('walk');
+    for (let i = 0; i < 40; i++) hero.update(1 / 30);
+    hero.x = 3000;
+    hero.y = -800;
+    hero.resetPhysics();
+    hero.update(1 / 60);
+    // the physics has nothing to add yet: the pose is exactly the pose of a skeleton that was always there
+    const want = createSkeleton(compileSkeleton(d.skeleton), null);
+    want.x = 3000;
+    want.y = -800;
+    applyAnimation(want, d.skeleton.animations.find((a) => a.name === 'walk')!, hero.time);
+    want.updateWorldTransform('reset');
+    expect(far(shape(hero.skeleton), shape(want))).toBeLessThan(1e-3);
+  });
+
+  it('keeps the physics bounded and its steps small over a long run of loops and switches', () => {
+    const d = data(true);
+    const hero = createCharacter(d);
+    const names = hero.animations;
+    hero.play(names[0]);
+    let most = 0;
+    for (let s = 0; s < 150; s++) {
+      if (s % 6 === 5) hero.play(names[((s / 6) | 0) % names.length]);
+      for (let i = 0; i < 30; i++) {
+        hero.update(1 / 60);
+        for (const c of hero.skeleton.constraints) {
+          if (c.kind !== 'physics') continue;
+          const p = c as unknown as { xOffset: number; yOffset: number; rotateOffset: number; scaleOffset: number; remaining: number };
+          const off = Math.hypot(p.xOffset, p.yOffset, p.rotateOffset, p.scaleOffset);
+          expect(Number.isFinite(off)).toBe(true);
+          most = Math.max(most, off);
+          // the simulation never falls behind: the work a frame does cannot grow with the time played
+          expect(p.remaining).toBeLessThanOrEqual((c.data as { step: number }).step * 2);
+        }
+      }
+    }
+    expect(most).toBeLessThan(50);
   });
 
   it('declares in its types what it really gives', () => {
