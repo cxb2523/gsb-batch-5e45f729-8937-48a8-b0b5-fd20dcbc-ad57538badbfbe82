@@ -1,0 +1,4 @@
+allowBuilds:
+  esbuild: true
+overrides:
+  'http-server>html-encoding-sniffer': 5.0.0
