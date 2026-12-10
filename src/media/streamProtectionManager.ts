@@ -1,7 +1,6 @@
 import type { PlayerConfig, PlayerProtectionConfig } from '../types';
 import type { HTMLVideoElementWithControlsList } from '../types';
 import type { SegmentManager } from './segmentManager';
-import { mediaSourcesMatch } from './mediaSource';
 
 export class StreamProtectionManager {
   private protectionTimer?: ReturnType<typeof setTimeout>;
@@ -32,10 +31,13 @@ export class StreamProtectionManager {
       throw new RangeError('protection.refreshBeforeExpiryMs must be a non-negative number.');
     }
 
+    // A single timer at a time: re-scheduling always replaces the old one so
+    // repeated refreshes can never stack overlapping callbacks.
     if (this.protectionTimer !== undefined) clearTimeout(this.protectionTimer);
     const refreshAt = expiryTimestamp - refreshBeforeExpiryMs;
     const delay = Math.max(0, Math.min(refreshAt - Date.now(), 2_147_483_647));
     this.protectionTimer = setTimeout(() => {
+      if (this.destroyed) return;
       if (Date.now() < refreshAt) {
         this.scheduleStreamTokenRefresh(videoUrl, expiresAt);
         return;
@@ -47,6 +49,7 @@ export class StreamProtectionManager {
   public destroy(): void {
     this.destroyed = true;
     if (this.protectionTimer !== undefined) clearTimeout(this.protectionTimer);
+    this.protectionTimer = undefined;
     if (this.protectionContextMenuHandler) {
       this.videoContainer.removeEventListener('contextmenu', this.protectionContextMenuHandler);
       this.videoElement.removeEventListener('contextmenu', this.protectionContextMenuHandler);
@@ -102,35 +105,25 @@ export class StreamProtectionManager {
 
   private async refreshStreamToken(videoUrl: string, expiresAt: number): Promise<void> {
     const refresh = this.config.protection?.onStreamTokenExpiring;
-    if (!refresh || this.refreshingStreamToken) return;
+    // The in-flight guard serializes refreshes so concurrent timers cannot
+    // trigger duplicate swaps or play() calls.
+    if (!refresh || this.refreshingStreamToken || this.destroyed) return;
     this.refreshingStreamToken = true;
 
     try {
       const result = await refresh({ videoUrl, expiresAt });
-      const signedUrl = typeof result === 'string' ? result : result.signedUrl;
-      if (!signedUrl) throw new Error('Stream token refresh did not return a signed URL.');
       if (this.destroyed) return;
 
+      const signedUrl = typeof result === 'string' ? result : result.signedUrl;
+      if (!signedUrl) throw new Error('Stream token refresh did not return a signed URL.');
+
       this.config.videoUrl = signedUrl;
+      // SegmentManager owns every source swap and loadedmetadata listener.
+      // It either parks the renewed URL while a segment is active (resumed on
+      // segment end) or swaps the main source in place preserving position and
+      // play/pause state. No media listeners are registered from this class.
       this.segmentManager.refreshMainVideoSource(videoUrl, signedUrl);
-      if (mediaSourcesMatch(this.videoElement.src, videoUrl)) {
-        const currentTime = this.videoElement.currentTime;
-        const wasPlaying = !this.videoElement.paused;
-        this.videoElement.addEventListener(
-          'loadedmetadata',
-          () => {
-            this.videoElement.currentTime = currentTime;
-            if (wasPlaying) {
-              this.videoElement.play().catch((error: unknown) => {
-                console.error('Video playback failed after stream token refresh:', error);
-              });
-            }
-          },
-          { once: true },
-        );
-        this.videoElement.src = signedUrl;
-        this.videoElement.load();
-      }
+
       if (typeof result !== 'string') {
         this.scheduleStreamTokenRefresh(signedUrl, result.expiresAt);
       }

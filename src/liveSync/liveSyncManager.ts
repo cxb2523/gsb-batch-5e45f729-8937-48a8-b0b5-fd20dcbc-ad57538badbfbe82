@@ -33,6 +33,8 @@ export class LiveSyncManager {
   private latestState?: LiveRoomState;
   private eventListeners = new Set<(event: LiveSyncEvent) => void>();
   private statusListeners = new Set<(event: LiveSyncStatusEvent) => void>();
+  private loadedMetadataListener?: EventListener;
+  private destroyed = false;
 
   constructor(
     private readonly videoElement: HTMLVideoElementWithControlsList,
@@ -66,7 +68,7 @@ export class LiveSyncManager {
   }
 
   public connect(): void {
-    if (!this.adapter || this.connected) return;
+    if (!this.adapter || this.connected || this.destroyed) return;
     this.connected = true;
 
     try {
@@ -167,8 +169,13 @@ export class LiveSyncManager {
   }
 
   public destroy(): void {
+    this.destroyed = true;
     this.clearPlayBroadcastSuppression();
     this.clearPauseBroadcastSuppression();
+    if (this.loadedMetadataListener) {
+      this.videoElement.removeEventListener('loadedmetadata', this.loadedMetadataListener);
+      this.loadedMetadataListener = undefined;
+    }
     if (this.adapter) {
       try {
         void Promise.resolve(this.adapter.disconnect()).catch((error: unknown) => {
@@ -183,6 +190,7 @@ export class LiveSyncManager {
   }
 
   private handleEvent(event: LiveSyncEvent): void {
+    if (this.destroyed) return;
     this.eventListeners.forEach((listener) => {
       try {
         listener(event);
@@ -233,16 +241,22 @@ export class LiveSyncManager {
 
     if (sourceChanged) {
       if (!this.videoElement.paused) this.suppressPauseBroadcastOnce();
-      this.videoElement.addEventListener(
-        'loadedmetadata',
-        () => {
-          if (this.latestState === state) {
-            if (state.segmentUrl) this.suppressPlayBroadcastOnce();
-            this.applyPlaybackPosition(state, true);
-          }
-        },
-        { once: true },
-      );
+      // Replace any pending listener so only the latest state is applied after
+      // the swap; superseded listeners never mutate the element.
+      if (this.loadedMetadataListener) {
+        this.videoElement.removeEventListener('loadedmetadata', this.loadedMetadataListener);
+      }
+      this.loadedMetadataListener = () => {
+        this.loadedMetadataListener = undefined;
+        if (this.destroyed) return;
+        if (this.latestState === state) {
+          if (state.segmentUrl) this.suppressPlayBroadcastOnce();
+          this.applyPlaybackPosition(state, true);
+        }
+      };
+      this.videoElement.addEventListener('loadedmetadata', this.loadedMetadataListener, {
+        once: true,
+      });
       return;
     }
     this.applyPlaybackPosition(state, force);

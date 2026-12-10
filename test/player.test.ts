@@ -32,6 +32,7 @@ describe('IVLabsPlayer', () => {
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),
       currentTime: 0,
+      paused: false,
       pause: vi.fn(),
       play: vi.fn(() => Promise.resolve()),
       src: '',
@@ -161,10 +162,12 @@ describe('IVLabsPlayer', () => {
     const initialSrc = videoElement.src;
     onResponseCallback({ nextSegment: 'test2.mp4' }, { id: 'testCue' });
 
-    // Capture loadedmetadata callback after onResponse is called
-    const loadedmetadataCallback = (videoElement.addEventListener as vi.Mock).mock.calls.find(
-      (call) => call[0] === 'loadedmetadata',
-    )[1];
+    // Capture the latest loadedmetadata callback after onResponse is called.
+    // A real DOM removes a fired `once` listener, so the newest registration is
+    // the one that belongs to the segment swap.
+    const loadedmetadataCallback = (videoElement.addEventListener as vi.Mock).mock.calls
+      .filter((call) => call[0] === 'loadedmetadata')
+      .pop()[1];
 
     // Simulate loadedmetadata for segment video
     loadedmetadataCallback();
@@ -200,16 +203,141 @@ describe('IVLabsPlayer', () => {
     // Simulate segment video ending
     endedCallback();
 
-    // Simulate loadedmetadata for main video after it's restored
+    // Simulate loadedmetadata for main video after it's restored.
+    // A real DOM removes a fired `once` listener, so resolve the *latest*
+    // registered loadedmetadata listener rather than a stale earlier one.
     const mainVideoLoadedMetadataCallback = (
       videoElement.addEventListener as vi.Mock
-    ).mock.calls.find((call) => call[0] === 'loadedmetadata' && call[2]?.once === true)[1];
+    ).mock.calls.filter((call) => call[0] === 'loadedmetadata' && call[2]?.once === true).pop()[1];
     mainVideoLoadedMetadataCallback();
 
     // Expect main video to be restored and played
     expect(videoElement.src).toBe(initialMainVideoSrc);
     expect(videoElement.currentTime).toBe(initialMainVideoCurrentTime);
     expect(videoElement.play).toHaveBeenCalledTimes(2); // Once for segment, once for main
+  });
+
+  it('keeps main position and uses the renewed URL when a token expires during a segment', async () => {
+    // Self-contained harness: the shared beforeEach mocks accumulate across the
+    // two players this scenario needs, so build isolated fakes here and drive
+    // the real SegmentManager/StreamProtectionManager collaboration directly.
+    vi.useFakeTimers();
+    const element: HTMLVideoElement = {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      currentTime: 0,
+      paused: false,
+      pause: vi.fn(),
+      play: vi.fn(() => Promise.resolve()),
+      src: '',
+      load: vi.fn(),
+    } as unknown as HTMLVideoElement;
+    const { SegmentManager: RealSegmentManager } = await import(
+      '../src/media/segmentManager'
+    );
+    const { StreamProtectionManager: RealProtection } = await import(
+      '../src/media/streamProtectionManager'
+    );
+    const segmentManager = new RealSegmentManager(
+      element as unknown as HTMLVideoElementWithControlsList,
+    );
+    const isolatedConfig: PlayerConfig = { videoUrl: 'main-video.mp4' };
+    const onStreamTokenExpiring = vi.fn().mockResolvedValue({
+      signedUrl: 'main-video-refreshed.mp4',
+      expiresAt: Date.now() + 3_600_000,
+    });
+    isolatedConfig.protection = {
+      expiresAt: Date.now() + 10,
+      refreshBeforeExpiryMs: 0,
+      onStreamTokenExpiring,
+    };
+    const protection = new RealProtection(
+      { addEventListener: vi.fn(), removeEventListener: vi.fn() } as unknown as HTMLElement,
+      element as unknown as HTMLVideoElementWithControlsList,
+      segmentManager,
+      isolatedConfig,
+    );
+    const latestLoadedMetadata = () =>
+      (element.addEventListener as vi.Mock).mock.calls
+        .filter(([eventName]) => eventName === 'loadedmetadata')
+        .pop()[1];
+
+    // Main video at position 30, then the learner takes a branch at t=0.
+    element.src = 'main-video.mp4';
+    element.currentTime = 30;
+    segmentManager.playSegment('branch-segment.mp4');
+    latestLoadedMetadata()();
+    expect(element.src).toBe('branch-segment.mp4');
+    expect(segmentManager.isSegmentActive()).toBe(true);
+    expect(onStreamTokenExpiring).not.toHaveBeenCalled();
+
+    // The signed main URL expires while the segment is playing.
+    protection.scheduleStreamTokenRefresh('main-video.mp4', Date.now());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onStreamTokenExpiring).toHaveBeenCalledTimes(1);
+    expect(element.src).toBe('branch-segment.mp4'); // still on the segment
+    expect((segmentManager as any)._mainVideoSrc).toBe('main-video-refreshed.mp4');
+
+    // Segment ends -> resume uses the renewed URL at the preserved position.
+    const endedCallback = (element.addEventListener as vi.Mock).mock.calls.find(
+      ([eventName]) => eventName === 'ended',
+    )[1];
+    endedCallback();
+    expect(element.src).toBe('main-video-refreshed.mp4');
+    latestLoadedMetadata()();
+    expect(element.currentTime).toBe(30);
+
+    protection.destroy();
+    segmentManager.destroy();
+    vi.useRealTimers();
+  });
+
+  it('preserves position and play/pause state when a token expires on the main video', async () => {
+    vi.useFakeTimers();
+    const onStreamTokenExpiring = vi.fn().mockResolvedValue({
+      signedUrl: 'main-video-refreshed.mp4',
+      expiresAt: Date.now() + 60_000,
+    });
+    config.protection = {
+      expiresAt: Date.now(),
+      refreshBeforeExpiryMs: 0,
+      onStreamTokenExpiring,
+    };
+    videoElement.currentTime = 55;
+    videoElement.paused = true; // learner paused the lesson
+    player = new IVLabsPlayer('test-target', config);
+
+    await vi.advanceTimersByTimeAsync(0);
+    const latestLoadedMetadata = () =>
+      (videoElement.addEventListener as vi.Mock).mock.calls
+        .filter(([eventName]) => eventName === 'loadedmetadata')
+        .pop()[1];
+
+    expect(videoElement.src).toBe('main-video-refreshed.mp4');
+    latestLoadedMetadata()();
+    expect(videoElement.currentTime).toBe(55);
+    expect(videoElement.play).not.toHaveBeenCalled(); // paused state preserved
+
+    vi.useRealTimers();
+  });
+
+  it('leaves no residual loadedmetadata listeners that keep firing after destroy', () => {
+    videoElement.src = 'main-video.mp4';
+    videoElement.currentTime = 12;
+    const onResponseCallback = (mockInteractionManagerInstance.onResponse as vi.Mock).mock
+      .calls[0][0];
+    onResponseCallback({ nextSegment: 'branch-segment.mp4' }, { id: 'branchCue' });
+
+    const pendingLoadedMetadata = (videoElement.addEventListener as vi.Mock).mock.calls
+      .filter(([eventName]) => eventName === 'loadedmetadata')
+      .map(([, listener]) => listener);
+
+    player.destroy();
+
+    // Every pending listener must have been removed during destroy.
+    for (const listener of pendingLoadedMetadata) {
+      expect(videoElement.removeEventListener).toHaveBeenCalledWith('loadedmetadata', listener);
+    }
   });
 
   it('should handle cue triggered event by transitioning state and handling interaction', () => {
