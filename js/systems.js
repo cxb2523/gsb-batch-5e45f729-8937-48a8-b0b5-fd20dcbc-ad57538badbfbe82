@@ -33,6 +33,9 @@ export const FAILURES = {
 export class Systems {
   constructor(fm) { this.fm = fm; this.randomRate = 0; this.reset(); }
 
+  // A clean aircraft: every fault cleared, ice and fuel loss gone, battery full,
+  // gyros and compass aligned with the aircraft's current heading. Deterministic,
+  // so two aircraft swapped in succession both start from the same known state.
   reset() {
     const fm = this.fm;
     this.sw = { master: true, alternator: true, avionics: true, pitotHeat: false, carbHeat: false, magnetos: 3, tank: 'both', lights: true };
@@ -40,12 +43,13 @@ export class Systems {
     this.ice = 0; this.pitotIce = 0; this.carbIce = 0;
     this.soc = 1; this.volts = 28; this.amps = 0; this.powered = true;
     this.suction = fm.rpm > 500 ? 5 : 0; this.gyro = fm.rpm > 500 ? 1 : 0;
-    this.attErr = [0, 0]; this.toppleDir = [Math.random() < 0.5 ? -1 : 1, Math.random() < 0.5 ? -1 : 1];
+    this.attErr = [0, 0]; this.toppleDir = [-1, 1];
     this.hdgErr = 0;
     this.compass = fm.out.heading || 0; this.compassRate = 0;
-    this.tanks = null; this.lastFuel = fm.fuel;
+    // the two tanks share the new aircraft's full fuel load equally
+    this.tanks = [fm.fuel / 2, fm.fuel / 2]; this.lastFuel = fm.fuel;
     this.trapPitot = null; this.trapStatic = null;
-    this.oilLeft = 1; this.seized = false; this.badMag = Math.random() < 0.5 ? 1 : 2;
+    this.oilLeft = 1; this.seized = false; this.badMag = 1;
     this.variation = 0;
     this.events = [];
     this.ind = { ias: 0, altInd: 0, vsInd: 0, pitch: 0, roll: 0, heading: 0, compass: 0, turnRate: 0, slip: 0, suction: 0, volts: 28, amps: 0, oilP: 0, fuelL: 0, fuelR: 0, tcFlag: false, lowVolts: false, lowVac: false };

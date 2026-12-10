@@ -63,7 +63,7 @@ const sound = new Sound();
 const input = new Input(canvas);
 
 const S = {
-  mode: 'menu', view: 'orbit', paused: false, token: 0,
+  mode: 'menu', view: 'orbit', paused: false, token: 0, switching: 0, wxToken: 0,
   airport: null, geo: null, terrain: null, scenery: null, lights: null, runways: [], dep: null,
   aircraftId: DEFAULT_AIRCRAFT, def: null,
   weatherMode: 'live', weather: null, timeMode: 'now', date: new Date(), startMode: 'runway',
@@ -124,52 +124,89 @@ for (const seg of document.querySelectorAll('.seg')) {
     for (const o of seg.children) o.classList.toggle('on', o === b);
     const k = seg.dataset.key;
     if (k === 'time') { S.timeMode = b.dataset.v; applyTime(); }
-    if (k === 'weather') setWeather(b.dataset.v).then(place);
+    if (k === 'weather') setWeather(b.dataset.v);   // setWeather() re-positions with the new weather itself
     if (k === 'start') { S.startMode = b.dataset.v; place(); }
   };
 }
 $('fly').onclick = () => startFlight();
 
 // ------------------------------------------------------------------ world setup
+// Everything that needs the network is fetched before the world is touched. While
+// that is in flight the previous world stays on screen (physics is frozen for the
+// duration, see frame()), so a mid-flight airport change never runs the aircraft
+// through terrain whose coordinate frame has already changed. The swap itself is a
+// single synchronous step: once the next frame renders, terrain, weather and the
+// aircraft's position all belong to the last airport selected.
 async function setAirport(id) {
   const token = ++S.token;
-  const a = await resolveAirport(id);
-  if (!a) return false;
-  if (token !== S.token) return true;
-  if (S.scenery) S.scenery.dispose();
-  if (S.terrain) S.terrain.dispose();
-  if (S.lights) S.lights.dispose();
-  S.airport = a;
-  S.geo = new Geo(a.lat, a.lon);
-  S.runways = layoutRunways(a, S.geo);
-  S.terrain = new Terrain(world, S.geo, renderer);
-  S.terrain.fallbackH = a.elev;
-  S.terrain.setRunways(S.runways);
-  air.terrain = S.terrain;
-  S.scenery = new Scenery(world, S.geo, S.terrain, renderer);
-  S.lights = new RunwayLights(S.runways);
-  world.add(S.lights.points);
-  $('airportName').textContent = a.name; $('airportId').textContent = a.id;
-  await setWeather(S.weatherMode);
-  if (token !== S.token) return true;
-  applyTime();
-  place();
-  return true;
+  S.switching++;
+  try {
+    const a = await resolveAirport(id);
+    if (!a) return false;
+    if (token !== S.token) return true;
+    // resolve the new airport's weather while the old world is still the live one
+    const wxToken = ++S.wxToken;
+    const w = await resolveWeather(S.weatherMode, a);
+    if (token !== S.token) return true;
+    w._wxToken = wxToken;
+    // ---- from here to place() nothing awaits: no frame can see a half-built world
+    if (S.scenery) S.scenery.dispose();
+    if (S.terrain) S.terrain.dispose();
+    if (S.lights) S.lights.dispose();
+    S.airport = a;
+    S.geo = new Geo(a.lat, a.lon);
+    S.runways = layoutRunways(a, S.geo);
+    S.terrain = new Terrain(world, S.geo, renderer);
+    S.terrain.fallbackH = a.elev;
+    S.terrain.setRunways(S.runways);
+    air.terrain = S.terrain;
+    S.scenery = new Scenery(world, S.geo, S.terrain, renderer);
+    S.lights = new RunwayLights(S.runways);
+    world.add(S.lights.points);
+    $('airportName').textContent = a.name; $('airportId').textContent = a.id;
+    applyWeather(w, a, token);
+    applyTime();
+    place();
+    return true;
+  } finally {
+    S.switching--;
+  }
+}
+
+// Fetch the weather for an airport without applying it. The caller stamps the
+// returned report with its own token; applyWeather() then drops any report that a
+// newer selection has superseded, so an older airport's QNH and cloud can never
+// overwrite the latest selection even when responses arrive out of order.
+async function resolveWeather(mode, a) {
+  if (mode === 'live') {
+    try { return await fetchLive(a.lat, a.lon, a.elev); }
+    catch (err) { const w = presetWeather('fair', a.elev); w.source = 'offline'; return w; }
+  }
+  return presetWeather(mode, a.elev);
+}
+
+// Make a resolved weather report the one the world flies. Both tokens guard it: the
+// airport token against an out-of-date setAirport(), wxToken against an out-of-date
+// weather-mode toggle (their network calls are independent and finish in any order).
+function applyWeather(w, a = S.airport, token = S.token) {
+  if (!a || token !== S.token || w._wxToken !== S.wxToken) return;
+  S.weather = w;
+  air.set(w, a.elev);
+  clouds.setWeather(w);
+  if (fm) fm.kollsman = w.qnh * 100;
+  $('metar').textContent = (w.source === 'offline' ? 'No live weather · ' : '') + describe(w, a.elev);
 }
 
 async function setWeather(mode) {
   S.weatherMode = mode;
   const a = S.airport;
   if (!a) return;
-  let w;
-  if (mode === 'live') {
-    try { w = await fetchLive(a.lat, a.lon, a.elev); } catch (err) { w = presetWeather('fair', a.elev); w.source = 'offline'; }
-  } else w = presetWeather(mode, a.elev);
-  S.weather = w;
-  air.set(w, a.elev);
-  clouds.setWeather(w);
-  fm.kollsman = w.qnh * 100;
-  $('metar').textContent = (w.source === 'offline' ? 'No live weather · ' : '') + describe(w, a.elev);
+  const token = S.token, wxToken = ++S.wxToken;
+  const w = await resolveWeather(mode, a);
+  if (token !== S.token || wxToken !== S.wxToken) return;
+  w._wxToken = wxToken;
+  applyWeather(w, a, token);
+  place();
 }
 
 // A date today at which the sun stands where the chosen time of day wants it.
@@ -194,10 +231,14 @@ function applyTime() {
 
 // Put the aircraft at the start of the runway into wind (or on final to it).
 // Swap the aircraft: its definition builds the flight model, the 3D model and the panel.
+// Nothing from the previous aircraft survives the swap — new flight model, new systems
+// (all faults and ice cleared), fresh panel and rig — and place() below then sets the
+// fuel, position and instruments for this one.
 function setAircraft(id) {
   const def = AIRCRAFT[id] || AIRCRAFT[DEFAULT_AIRCRAFT];
   S.aircraftId = def.id; S.def = def;
   if (aircraft) { near.remove(aircraft.group); aircraft.dispose(); }
+  if (cockpit) cockpit.dispose();
   aircraft = buildAircraft(def);
   cockpit = buildCockpit(def);
   cockpit.group.position.copy(aircraft.eye).sub(EYE);        // the panel goes where this aircraft's pilot sits
@@ -210,6 +251,7 @@ function setAircraft(id) {
   ap = new Autopilot(fm);
   systems = new Systems(fm);
   coupler = new Coupler(nav, ap);
+  S.starting = 0;                                           // a starter run from the old aircraft must not carry over
   if (window.sim) Object.assign(window.sim, { fm, ap, systems, coupler, aircraft, cockpit });
   $('planeName').textContent = def.name; $('planeRole').textContent = def.power || def.role || '';
   place();
@@ -218,7 +260,12 @@ function setAircraft(id) {
 // Every aircraft leaves the factory rigged to fly hands-off in cruise: a bent tab on the
 // rudder, a tweak to the aileron rigging, set against the engine's torque and slipstream.
 // Find the same thing here by flying this one in still air and reading what it needed.
+// A definition never changes, so its rig is found once: re-flying it on every aircraft
+// switch was a quarter-second synchronous stall of the frame.
+const rigCache = new Map();
 function rigFor(def) {
+  let rig = rigCache.get(def.id);
+  if (rig) return rig;
   const t = new FlightModel(def, stillAir), a = new Autopilot(t), hb = def.handbook || {};
   const v = (hb.handlingKias || def.limits.vs1 * 2) * KT;
   t.reset({ alt: 1000, speed: v, pitch: 0.03, throttle: 0.6 });
@@ -227,7 +274,9 @@ function rigFor(def) {
     if (def.engine) t.ctl.throttle = THREE.MathUtils.clamp(t.ctl.throttle + 0.012 * (v - t.out.ias) * H, 0.05, 1);
     a.update(H); t.step(H);
   }
-  return { roll: t.ctl.roll, yaw: t.ctl.yaw };
+  rig = { roll: t.ctl.roll, yaw: t.ctl.yaw };
+  rigCache.set(def.id, rig);
+  return rig;
 }
 
 // Fly the aircraft for a few seconds on a hidden autopilot until it holds the
@@ -296,6 +345,9 @@ function place() {
   if (!def.engine) { fm.ctl.throttle = mode === 'final' ? 0.35 : 0; fm.ctl.spoiler = fm.ctl.throttle; }   // a glider's throttle keys are its airbrake lever
   systems.reset();
   fm.kollsman = S.weather.qnh * 100;
+  // gusts belong to the weather we just left; the new airport's air starts calm and builds its own
+  air.out.n = air.out.e = air.out.d = 0;
+  air.out.gu = air.out.gv = air.out.gw = air.out.gp = air.out.gq = air.out.gr = 0;
   S.settled = false; S.placedAt = performance.now(); S.flyby = null; S.chaseHdg = dep.heading;
   S.lastTouch = fm.touchdowns;
   input.yoke.pitch = input.yoke.roll = input.yoke.yaw = 0;
@@ -501,7 +553,10 @@ function frame(now) {
   if (toastT > 0) { toastT -= dt; if (toastT <= 0) $('toast').classList.remove('on'); }
   if (!S.terrain || !S.weather) { renderer.setRenderTarget(null); renderer.clear(); return; }
   const o = fm.out, c = fm.ctl;
-  const flying = S.mode === 'fly' && !S.paused;
+  // While an airport change is loading, the world is frozen but still drawn: physics,
+  // systems and input do not run, so the aircraft cannot crash or drift through terrain
+  // that has not been swapped in yet. The swap itself completes between two frames.
+  const flying = S.mode === 'fly' && !S.paused && S.switching === 0;
 
   // the gear settles onto the real ground once it has streamed in
   if (!S.settled && (S.terrain.levelAt(fm.pos[1], fm.pos[0]) >= 14 || (air.hold === null && now - S.placedAt > 1500))) {

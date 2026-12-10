@@ -686,8 +686,27 @@ export function buildCockpit(def = null) {
   group.add(compassCase, compassMesh, annunMesh);
   mats.push(compassMat);
   let phase = 0;
+  // Every gauge paints onto its own CanvasTexture and every panel part carries
+  // its own geometry/material. Without this, each aircraft switch would leak a
+  // full panel's worth of GPU memory that three.js keeps even off the scene.
+  const dispose = () => {
+    const textures = new Set();
+    group.traverse((m) => {
+      if (m.geometry) m.geometry.dispose();
+      const mm = m.material;
+      if (!mm) return;
+      for (const mat of Array.isArray(mm) ? mm : [mm]) {
+        for (const key in mat) {
+          const v = mat[key];
+          if (v && v.isTexture) textures.add(v);
+        }
+        mat.dispose();
+      }
+    });
+    for (const t of textures) t.dispose();
+  };
   return {
-    group, gauges: g,
+    group, gauges: g, dispose,
     update(dt, fm, d, night, exposure = 1) {
       const o = fm.out, c = fm.ctl;
       // the flight instruments show what the pitot-static system, the gyros and the
