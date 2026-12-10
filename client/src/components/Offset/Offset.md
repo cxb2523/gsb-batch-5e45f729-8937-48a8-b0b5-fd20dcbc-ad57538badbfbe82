@@ -10,14 +10,22 @@
 
 ### How offset works
 
-When the user chooses the mesh, the system takes the uuid the selected mesh and searches the mesh object in the scene object through the function findById. When the system returns the selected mesh object, the system takes the offset that the user has selected and then checks if it is the first time the offset is applied to the mesh. If it is then the system creates a new mesh cloning the geometry and the material of the selected mesh.
+When the user chooses the mesh, the system takes the uuid of the selected mesh and searches the mesh object in the scene object through the function `findById`. The selected mesh is exported as an ASCII STL and sent, together with the offset value, to the `/offset` endpoint. The server moves every vertex along the normalized sum of the normals of the faces that share it (`newPosition = vertex + offset * normal`), then returns the new geometry which is converted into a THREE.Mesh.
 
-It was decided to use the following code `const newMesh = new THREE.Mesh(meshToOffset.geometry.clone(), meshToOffset.material.clone());` instead of `const newMesh = meshToOffset.clone()`, because the last command create a new mesh with references to the cloned mesh. It is problem because when we apply updates on the new mesh them are replied on the original one.
+The new mesh is named `Offset <name of the source mesh>` and added to the scene root, next to the imported models.
 
-To offset a mesh the system applies a scale method to the mesh. To do that the system has to take the center of the original mesh and applies it to the new mesh and set a new position based on the center of the mesh. Then it sets the offset to the scale of the mesh. At the end the system adds the mesh to the scene.
+### Input validation
 
-It was decided to change the opacity and transparency of the mesh to render the new mesh more readable.
+The offset input is validated before any request is sent (`isValidOffset`). An empty value, a whitespace-only value, a non-numeric value or the value `1` (which means "no offset") are ignored: no request is made, no mesh is created and the existing model is never altered.
 
-If in the scene is already present a mesh with the offset and if the user wants to change the offset of this mesh, the system, without creating a new mesh, will apply the same algorithm as above on the existing mesh.
+### Replacing a previous offset
 
-If the user chooses an offset equal 1, the mesh, if presents, it is removed
+Applying an offset when an `Offset <name>` mesh already exists removes the previous offset mesh first and disposes its geometry and material, then adds the new one. Repeating the operation therefore never accumulates objects or leaks GPU memory, and the scene always keeps a single offset mesh per source model.
+
+### Rapid consecutive operations
+
+Each request gets an increasing id and only the result of the latest request is applied to the scene. If the user changes the offset and clicks again while a previous request is still running, the stale response is discarded when it arrives, so the final view always matches the last action. The loading indicator is shown while at least one request is in flight and hidden as soon as the last one settles, including on errors, so it can never get stuck or flash.
+
+### Interaction with clipping
+
+The offset mesh is clippable exactly like the imported meshes. If a clipping is active when an offset is applied, the component emits a `precise:geometry-changed` event; the clipping tools rebuild the section from the current geometry so the colored cut surface stays aligned with the latest shape instead of piercing the offset model.

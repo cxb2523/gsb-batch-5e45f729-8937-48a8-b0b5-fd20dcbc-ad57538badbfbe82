@@ -1,67 +1,29 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useSelector } from "react-redux";
 import * as THREE from "three";
 import clipping from "../../assets/images/icons/white/cut-solid.svg";
-import { getGroup, getPositionVector, getScene, getSceneModified } from "../../features/scene/sceneSlice";
-import { addColorToClippedMesh } from "../../utils/functions/clippingObject";
+import { getScene, getSceneModified } from "../../features/scene/sceneSlice";
+import { applyClipping, clearClipping } from "../../utils/functions/clippingObject";
 import Button from "../atoms/Button/Button";
 import { Checkbox } from "../atoms/Checkbox/Checkbox";
 
 export default function Clipping() {
   const scene = useSelector(getScene);
-  const group = useSelector(getGroup);
   const sceneModified = useSelector(getSceneModified);
-  const positionVector = useSelector(getPositionVector);
 
   const [clipped, setClipped] = useState(false);
-  const [planes, setPlanes] = useState([]);
-  const [planesOriginal, setPlanesOriginal] = useState([]);
+  const [negated, setNegated] = useState(false);
   const [globalClipping, setGlobalClipping] = useState(false);
-  const [active, setActive] = useState(false);
+
+  // The planes of the active clipping kept as immutable snapshots. Keeping the
+  // references in a ref avoids stale closures when the clipping is rebuilt
+  // (reverse view toggle, offset of a mesh).
+  const planesOriginalRef = useRef([]);
 
   // The clipping button is disabled if there is only one plane
   useEffect(() => {
     setGlobalClipping(scene.children && scene.children.filter((object) => object.name.startsWith("Plane")).length <= 1);
   }, [sceneModified]);
-
-  /**
-   * Clipping of the mesh by the planes
-   */
-  const clipMesh = () => {
-    setActive(!active);
-    const result = scene.children.filter((object) => object.name.startsWith("Clipping"));
-
-    if (result.length === 0) {
-      const createdPlanes = createPlanesAndNegated();
-      // Creates the clipping object with colors
-      addColorToClippedMesh(scene, group, positionVector, createdPlanes, createdPlanes, false);
-
-      group.children.map((object) => {
-        object.material.clipIntersection = false;
-      });
-
-      // Saves the planes in another array to use it in the handleNegate function
-      const planesOriginal = createdPlanes.map((item) => item.clone());
-
-      setPlanes(createdPlanes);
-      setPlanesOriginal(planesOriginal);
-    } else {
-      scene.children
-        .filter((object) => object.name.startsWith("Clipping"))
-        .map((object) => {
-          scene.remove(object);
-        });
-
-      setPlanes([]);
-      setPlanesOriginal([]);
-
-      group.children.map((mesh) => {
-        mesh.material.clippingPlanes = [];
-      });
-    }
-
-    setClipped((prev) => !prev);
-  };
 
   /**
    * Creates a plane as THREE.Plane from THREE.PlaneGeometry
@@ -134,48 +96,74 @@ export default function Clipping() {
     return center;
   };
 
-  let count = 0;
+  /**
+   * Rebuilds the clipping with the current planes and the current geometry of
+   * every mesh. Rebuilding from scratch keeps the section aligned with the
+   * latest shape after an offset and never leaves duplicate sections.
+   */
+  const rebuildClipping = (isNegated) => {
+    const originalPlanes = planesOriginalRef.current;
+    const meshPlanes = isNegated ? originalPlanes.map((plane) => plane.clone().negate()) : originalPlanes;
 
-  const handleNegated = () => {
-    count++;
-    const result = scene.children.filter((object) => object.name.startsWith("Clipping"));
+    applyClipping(scene, meshPlanes, originalPlanes, isNegated);
+  };
 
-    if (result.length > 0) {
-      // removes the previous clipping object
-      scene.children
-        .filter((object) => object.name.startsWith("Clipping"))
-        .map((object) => {
-          scene.remove(object);
-        });
-    }
+  /**
+   * Turns the clipping on or off.
+   */
+  const clipMesh = () => {
+    if (!clipped) {
+      const createdPlanes = createPlanesAndNegated();
 
-    if (count % 2 != 0) {
-      planes.forEach((item) => item.negate());
+      planesOriginalRef.current = createdPlanes.map((item) => item.clone());
 
-      // removes the previous clipping planes with negated planes for the mesh and original planes for the colored planes
-      addColorToClippedMesh(scene, group, positionVector, planes, planesOriginal, true);
-
-      group.children.map((object) => {
-        object.material.clipIntersection = true;
-      });
+      applyClipping(scene, createdPlanes, createdPlanes, false);
+      setNegated(false);
+      setClipped(true);
     } else {
-      planes.forEach((item) => item.negate());
-
-      // removes the previous clipping planes with negated planes for the mesh and original planes for the colored planes
-      addColorToClippedMesh(scene, group, positionVector, planesOriginal, planesOriginal, false);
-
-      group.children.map((object) => {
-        object.material.clipIntersection = false;
-      });
+      clearClipping(scene);
+      planesOriginalRef.current = [];
+      setNegated(false);
+      setClipped(false);
     }
   };
 
+  /**
+   * Switches between the standard clipping and the reverse view. The clipping
+   * is rebuilt every time so the screen keeps a single, correct section.
+   */
+  const handleNegated = () => {
+    if (!clipped || planesOriginalRef.current.length === 0) {
+      return;
+    }
+
+    const nextNegated = !negated;
+    rebuildClipping(nextNegated);
+    setNegated(nextNegated);
+  };
+
+  // Rebuild the section from the stored planes whenever the geometry of a mesh
+  // changes while the clipping is active (e.g. an offset mesh is created or
+  // replaced). The custom event is emitted only by the editing tools, so plane
+  // movements or other scene changes do not trigger an unwanted rebuild.
+  useEffect(() => {
+    const handleGeometryChanged = () => {
+      if (clipped && planesOriginalRef.current.length > 0) {
+        rebuildClipping(negated);
+      }
+    };
+
+    window.addEventListener("precise:geometry-changed", handleGeometryChanged);
+    return () => window.removeEventListener("precise:geometry-changed", handleGeometryChanged);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clipped, negated]);
+
   return (
     <div className="flex items-center">
-      <Button typeClass="btn--img btn__icon" img={clipping} onClick={clipMesh} disabled={globalClipping} active={active} title="Clipping" />
+      <Button typeClass="btn--img btn__icon" img={clipping} onClick={clipMesh} disabled={globalClipping} active={clipped} title="Clipping" />
       {clipped && (
         <span style={{ marginLeft: "10px" }}>
-          <Checkbox label="Negated" onChange={handleNegated} className="text-white" />
+          <Checkbox label="Negated" onChange={handleNegated} checked={negated} className="text-white" />
         </span>
       )}
     </div>

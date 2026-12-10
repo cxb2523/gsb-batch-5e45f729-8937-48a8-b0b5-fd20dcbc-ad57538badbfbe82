@@ -3,11 +3,11 @@ import { useDispatch, useSelector } from "react-redux";
 import PropTypes from "prop-types";
 import * as THREE from "three";
 import { getIsTextOpen, setIsTextOpen } from "../../features/comments/commentsSlice";
-import { getGroup, getPositionVector, getScene, getSelectedMesh, setSelectedMesh } from "../../features/scene/sceneSlice";
+import { getGroup, getScene, getSelectedMesh, setSelectedMesh } from "../../features/scene/sceneSlice";
 import ChangeColor from "../ChangeColor/ChangeColor";
 import Modal from "../Modal/Modal";
 import Offset from "../Offset/Offset";
-import { addColorToClippedMesh } from "../../utils/functions/clippingObject";
+import { applyClipping, clearClipping, hasClipping } from "../../utils/functions/clippingObject";
 import { findById } from "../../utils/common-utils";
 import PanelObjectInfo from "../Panel/PanelObjectInfo/PanelObjectInfo";
 import ScaleScrew from "../ScaleScrew/ScaleScrew";
@@ -16,7 +16,6 @@ export default function PanelItem({ uuid, type, name, deleteClick, meshSelected 
   const scene = useSelector(getScene);
   const group = useSelector(getGroup);
   const selectedMesh = useSelector(getSelectedMesh);
-  const positionVector = useSelector(getPositionVector);
   const isTextOpen = useSelector(getIsTextOpen);
   const tControls = scene.children && scene.children.find((obj) => obj.name === "TransformControls");
   const [selected, setSelected] = useState(false);
@@ -24,6 +23,7 @@ export default function PanelItem({ uuid, type, name, deleteClick, meshSelected 
   const [isOpen, setIsOpen] = useState(false);
   const [plane] = useState(new THREE.Plane());
   const [clipped, setClipped] = useState(false);
+  const [negated, setNegated] = useState(false);
   const [openOffset, setOpenOffset] = useState(false);
   const [openObjectInfo, setOpenObjectInfo] = useState(false);
   const [openScaleScrew, setOpenScaleScrew] = useState(false);
@@ -43,6 +43,20 @@ export default function PanelItem({ uuid, type, name, deleteClick, meshSelected 
     // TODO: checks if it is the correct place for this function, every time the useEffect is called the function is called
     selectedPoints(selectedMesh);
   }, [selectedMesh]);
+
+  // Rebuilds the per-plane clipping from the current geometry when a mesh is
+  // offset while the clipping is active, keeping the section aligned.
+  useEffect(() => {
+    const handleGeometryChanged = () => {
+      if (clipped && hasClipping(scene)) {
+        applyClipping(scene, [plane], [plane], negated);
+      }
+    };
+
+    window.addEventListener("precise:geometry-changed", handleGeometryChanged);
+    return () => window.removeEventListener("precise:geometry-changed", handleGeometryChanged);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clipped, negated]);
 
   /**
    * Adds onclick a visible/unvisible functionality
@@ -95,21 +109,18 @@ export default function PanelItem({ uuid, type, name, deleteClick, meshSelected 
   };
 
   /**
-   * Clipping the selected mesh
+   * Clips the meshes with the selected plane or restores the complete model.
+   * The clipping is always rebuilt from the current geometry, so the section
+   * stays aligned with the latest shape (including offsets).
    * @param {Event} e
    */
   const clippingMesh = (e) => {
-    setClipped((prev) => !prev);
-
     const planeUuid = e.target.attributes.id.nodeValue;
     dispatch(setSelectedMesh(planeUuid));
 
-    const result = scene.children.filter((object) => object.name.startsWith("Clipping"));
-
-    if (result.length === 0) {
+    if (!hasClipping(scene)) {
       const planeMesh = scene.children.filter((item) => item.uuid === planeUuid)[0];
 
-      // const plane = new THREE.Plane();
       const normal = new THREE.Vector3();
       const point = new THREE.Vector3();
 
@@ -118,27 +129,30 @@ export default function PanelItem({ uuid, type, name, deleteClick, meshSelected 
       point.copy(planeMesh.position);
       plane.setFromNormalAndCoplanarPoint(normal, point);
 
-      let planes = [plane];
+      const planes = [plane];
 
-      addColorToClippedMesh(scene, group, positionVector, planes, planes);
+      applyClipping(scene, planes, planes, false);
+      setNegated(false);
+      setClipped(true);
     } else {
-      scene.children
-        .filter((object) => object.name.startsWith("Clipping"))
-        .map((object) => {
-          scene.remove(object);
-        });
-
-      group.children.map((mesh) => {
-        mesh.material.clippingPlanes = [];
-      });
+      clearClipping(scene);
+      setNegated(false);
+      setClipped(false);
     }
   };
 
   /**
-   * Handles the negated clipping
+   * Toggles the reverse view of the clipping for the selected plane.
    */
   const handleNegated = () => {
+    if (!hasClipping(scene)) {
+      return;
+    }
+
+    const nextNegated = !negated;
     plane.negate();
+    applyClipping(scene, [plane], [plane], nextNegated);
+    setNegated(nextNegated);
   };
 
   /**
@@ -268,7 +282,7 @@ export default function PanelItem({ uuid, type, name, deleteClick, meshSelected 
                 <span id={uuid} name={name} className="clipping" onClick={(e) => clippingMesh(e)} title="clipping"></span>
                 {clipped && (
                   <span>
-                    <input type="checkbox" name="" id="" onChange={handleNegated} />
+                    <input type="checkbox" name="" id="" onChange={handleNegated} checked={negated} />
                   </span>
                 )}
               </>
