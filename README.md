@@ -64,12 +64,23 @@ Measured by the race verifier, player driving at 88% of normal pace:
 
 | | worst gap to the leader |
 | --- | --- |
-| catch-up off | 2011 m |
-| catch-up on | **692 m** |
+| catch-up off | 1941 m |
+| catch-up on | **360 m** |
 
-The easing is deliberately stronger (16%) than the pushing (5%), and only ever
-applies to cars *ahead* of you — so a car in front can still win, and a player
-doing well gets no help at all.
+The easing is deliberately stronger (16%) than the pushing (5%). A rival has to
+be more than 45 m from you before anything changes at all, so two cars trading
+metres side by side do not see their pace flap; beyond that the effect fades in
+with a smoothstep and is fully developed at 700 m. The gap is the plain
+cumulative race distance, never wrapped to half a lap — a rival a lap and a half
+ahead stays "ahead", rather than reading as half a lap behind at the wrap point
+and snapping its pacing to full push. The pace multiplier itself is a damped
+state (0.45 s time constant) stepped on the physics substep, so the same race
+plays out the same way at 30, 60 or 144 fps. Pause, resume, race finish, restart,
+quit to menu and mid-race car recoveries all reset it to neutral, so no phase
+ever inherits the last one's pacing.
+
+A rival ahead must still be able to win: catch-up is a hand, not a magnet. The
+verifier asserts that too.
 
 ## Credits
 
@@ -254,6 +265,7 @@ shipped code, not a re-implementation.
 npm run typecheck      # tsc --noEmit, strict
 npm run verify         # circuit geometry
 npm run verify:race    # headless full-race simulation
+npm run verify:rhythm  # catch-up pacing + item/shield/stun chain
 npm run verify:pages   # boots the build from a GitHub Pages style subpath
 npm run verify:mobile  # emulated phone: multi-touch, menus, touch targets
 npm run playtest       # real browser, real Chrome (after npm run build)
@@ -274,6 +286,24 @@ power-up field, and asserts that a full three-lap race is completable: every
 car takes the flag, nobody goes off, lap times are plausible and consistent,
 the field finishes together, the ramp is actually jumped, attract mode is
 stable, and restarting reproduces the grid.
+
+### `npm run verify:rhythm` — pacing and the item chain
+
+Two systems that only fail under multi-car traffic, checked directly against the
+shipped rules rather than inferred from a full race:
+
+- **Catch-up pacing.** Sweeps the bias curve for continuity, monotonicity and an
+  exactly-neutral dead zone; proves the sign cannot flip at a lap boundary;
+  converges the same value at 30, 60 and 144 fps over the same simulated
+  duration; and asserts that pause, resume, finish, restart, player reset and
+  AI recovery all return every car to neutral pace.
+- **Hit / shield / stun.** A shield absorbs exactly one hit and is gone before
+  the next; an expired shield cannot block; a stun ends and clamps at zero; ten
+  hits on consecutive frames land once, not ten times; and a scripted sequence
+  produces the same end state at 30 Hz and 240 Hz substeps.
+- **Bounded work.** Live hazards are capped (18 peels, 12 rockets), a burst of
+  320 launches is clamped rather than queued, and a capped field costs roughly
+  what an empty one does.
 
 ### `npm run verify:pages` — deployment check
 

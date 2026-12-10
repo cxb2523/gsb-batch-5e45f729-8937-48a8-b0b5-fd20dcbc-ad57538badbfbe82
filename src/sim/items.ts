@@ -12,7 +12,7 @@
 
 import * as THREE from 'three';
 import { clamp, angleWrap, TAU } from '../core/util';
-import type { CarSim } from './car';
+import type { CarSim, HitOutcome } from './car';
 import type { ItemKind, SimEnv } from './types';
 
 export const ITEM_TYPES: ItemKind[] = ['banana', 'rocket', 'shield', 'turbo'];
@@ -23,6 +23,21 @@ const BOXES_PER_ROW = 8;
 const RESPAWN = 8; // seconds
 const PEEL_LIFE = 50;
 const ROCKET_LIFE = 6.5;
+
+/**
+ * Hard caps on live hazards.
+ *
+ * Every hazard used to live until it expired, so over a long race the peel
+ * and rocket arrays could only grow: each item scanned every car every frame,
+ * which made the per-frame cost scale with how long the race had been running.
+ * Capping the lists and recycling the oldest entry bounds the work per step no
+ * matter how many items were fired, and keeps the transient-state count flat
+ * across a continuous string of races.
+ */
+const MAX_PEELS = 18;
+const MAX_ROCKETS = 12;
+/** Ring-buffer explosions are a fixed pool, already bounded. */
+const FX_COUNT = 10;
 
 interface Box {
   grp: THREE.Group;
@@ -74,6 +89,20 @@ export class ItemField {
   private readonly fx: Fx[] = [];
   private readonly env: SimEnv;
   private allowAiUse: (car: CarSim) => boolean;
+  private fxCursor = 0;
+  /** Reused so a rocket's boulder query does not allocate every substep. */
+  private readonly boulderScratch: { x: number; z: number; r: number }[] = [];
+  /**
+   * Recycled hazard meshes.
+   *
+   * A peel or a rocket used to build a fresh geometry and material every time
+   * it was fired and then leave them to the garbage collector when it expired.
+   * Over a long race that is a steady stream of GPU allocations even though the
+   * live count stays low. Pooling them bounds both the allocations and the
+   * live object count: a mesh goes back to its pool the moment the hazard ends.
+   */
+  private readonly peelPool: THREE.Object3D[] = [];
+  private readonly rocketPool: THREE.Object3D[] = [];
 
   constructor(env: SimEnv) {
     this.env = env;
@@ -85,6 +114,13 @@ export class ItemField {
 
   setAiUsePolicy(fn: (car: CarSim) => boolean): void {
     this.allowAiUse = fn;
+  }
+
+  /** Debug/verification hook: how many transient hazards are live. */
+  debugCounts(): { peels: number; rockets: number; fx: number } {
+    let fxLive = 0;
+    for (const f of this.fx) if (f.life > 0) fxLive++;
+    return { peels: this.peels.length, rockets: this.rockets.length, fx: fxLive };
   }
 
   private buildBoxes(): void {
@@ -135,7 +171,7 @@ export class ItemField {
 
   private buildFxPool(): void {
     const ringGeo = new THREE.RingGeometry(0.55, 0.75, 24);
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < FX_COUNT; i++) {
       const mat = new THREE.MeshBasicMaterial({
         color: new THREE.Color(0xffd9a0).multiplyScalar(2.0),
         transparent: true,
@@ -154,8 +190,11 @@ export class ItemField {
   }
 
   private spawnFx(x: number, y: number, z: number, color: number, big: boolean): void {
-    const slot = this.fx.find((f) => f.life <= 0);
-    if (!slot) return;
+    // Round-robin rather than a search: the effect pool is fixed so a frame
+    // can never scan for a free slot, and an effect fired while all ten are
+    // busy simply replaces the oldest one.
+    const slot = this.fx[this.fxCursor];
+    this.fxCursor = (this.fxCursor + 1) % this.fx.length;
     slot.mesh.visible = true;
     slot.mesh.position.set(x, y, z);
     (slot.mesh.material as THREE.MeshBasicMaterial).color.set(color).multiplyScalar(2.2);
@@ -170,9 +209,9 @@ export class ItemField {
       b.grp.visible = true;
       b.grp.scale.setScalar(1);
     }
-    for (const p of this.peels) this.env.scene.remove(p.mesh);
+    for (const p of this.peels) this.recyclePeel(p.mesh);
     this.peels.length = 0;
-    for (const r of this.rockets) this.env.scene.remove(r.mesh);
+    for (const r of this.rockets) this.recycleRocket(r.mesh);
     this.rockets.length = 0;
   }
 
@@ -209,10 +248,10 @@ export class ItemField {
       const x = car.pos.x - fwdX * 4.5;
       const z = car.pos.z - fwdZ * 4.5;
       const y = this.env.terrain.sampleHeight(x, z) + 0.2;
-      const mesh = makePeelMesh();
+      const mesh = this.takePeelMesh();
       mesh.position.set(x, y, z);
       this.env.scene.add(mesh);
-      this.peels.push({ mesh, x, z, owner: car, arm: 0.15, life: PEEL_LIFE });
+      this.pushPeel({ mesh, x, z, owner: car, arm: 0.15, life: PEEL_LIFE });
       this.env.audio.splat();
       return;
     }
@@ -220,7 +259,7 @@ export class ItemField {
     if (it === 'rocket') {
       const x = car.pos.x + fwdX * 3;
       const z = car.pos.z + fwdZ * 3;
-      const mesh = makeRocketMesh();
+      const mesh = this.takeRocketMesh();
       mesh.position.set(x, car.pos.y + 0.6, z);
       mesh.rotation.y = car.yaw;
       this.env.scene.add(mesh);
@@ -238,7 +277,7 @@ export class ItemField {
           victim = o;
         }
       }
-      this.rockets.push({
+      this.pushRocket({
         mesh,
         x,
         y: car.pos.y + 0.6,
@@ -266,22 +305,23 @@ export class ItemField {
     }
   }
 
-  private hitCar(car: CarSim, heavy: boolean): boolean {
-    if (car.shieldT > 0) {
-      car.shieldT = 0; // a shield absorbs exactly one hit
+  /**
+   * Deliver one hazard hit. The shield / immunity / stun ordering lives on the
+   * car, so every hazard in the game resolves a hit the same way and against
+   * the same physics clock. Returns true if the hit actually did something,
+   * false if a shield ate it or the car was still immune from a previous hit.
+   */
+  private hitCar(car: CarSim, heavy: boolean): HitOutcome {
+    const outcome = car.applyHit(heavy);
+    if (outcome === 'immune') return outcome;
+    if (outcome === 'shielded') {
       this.spawnFx(car.pos.x, car.pos.y + 0.5, car.pos.z, 0x66ccff, false);
       this.env.audio.shieldBlock();
-      return false;
+      return outcome;
     }
-    car.stunT = heavy ? 1.7 : 1.3;
-    car.stunSpin = (Math.random() < 0.5 ? -1 : 1) * (heavy ? 4.6 : 3.6) * (0.8 + Math.random() * 0.4);
-    const keep = heavy ? 0.5 : 0.65;
-    car.vel.x *= keep;
-    car.vel.z *= keep;
-    car.impact = 1;
     this.spawnFx(car.pos.x, car.pos.y + 0.4, car.pos.z, 0xffd9a0, heavy);
     if (heavy) {
-      for (let i = 0; i < 22; i++) {
+      for (let i = 0; i < 18; i++) {
         const a = Math.random() * TAU;
         this.env.dust.emit(
           car.pos.x,
@@ -296,15 +336,34 @@ export class ItemField {
       }
     }
     this.env.audio.explosion();
-    return true;
+    return outcome;
   }
 
+  /**
+   * Simulation-only update. Callers must step this on the fixed physics
+   * substep, not the render frame: hazard collisions, shield lifetimes and
+   * stun timing then all advance on the same clock, so the outcome of a hit
+   * does not depend on the display's frame rate.
+   */
   update(dt: number, cars: CarSim[], standingsOf: (car: CarSim) => number, pickupsEnabled: boolean): void {
     this.updateBoxes(dt, cars, standingsOf, pickupsEnabled);
     this.updatePeels(dt, cars);
     this.updateRockets(dt, cars);
-    this.updateFx(dt);
     this.updateAiUsage(dt, cars);
+  }
+
+  /** Presentation-only animation. Safe to call once per rendered frame. */
+  animate(dt: number): void {
+    for (const b of this.boxes) {
+      if (!b.active) continue;
+      b.phase += dt;
+      b.grp.rotation.y += dt * 1.6;
+      b.grp.position.y = b.y + Math.sin(b.phase * 1.8) * 0.28;
+      const pop = Math.min(1, b.grp.scale.x + dt * 4);
+      if (pop < 1) b.grp.scale.setScalar(pop);
+      (b.core.material as THREE.MeshBasicMaterial).opacity = 0.65 + 0.3 * Math.sin(b.phase * 4);
+    }
+    this.updateFx(dt);
   }
 
   private updateBoxes(dt: number, cars: CarSim[], standingsOf: (c: CarSim) => number, enabled: boolean): void {
@@ -318,13 +377,6 @@ export class ItemField {
         }
         continue;
       }
-      b.phase += dt;
-      b.grp.rotation.y += dt * 1.6;
-      b.grp.position.y = b.y + Math.sin(b.phase * 1.8) * 0.28;
-      const pop = Math.min(1, b.grp.scale.x + dt * 4);
-      if (pop < 1) b.grp.scale.setScalar(pop);
-      (b.core.material as THREE.MeshBasicMaterial).opacity = 0.65 + 0.3 * Math.sin(b.phase * 4);
-
       if (!enabled) continue;
       for (const car of cars) {
         if (car.item) continue;
@@ -342,6 +394,48 @@ export class ItemField {
     }
   }
 
+  /** Keep the hazard lists bounded by evicting the oldest entry. */
+  private pushPeel(p: Peel): void {
+    if (this.peels.length >= MAX_PEELS) {
+      const old = this.peels.shift();
+      if (old) this.recyclePeel(old.mesh);
+    }
+    this.peels.push(p);
+  }
+
+  private pushRocket(r: Rocket): void {
+    if (this.rockets.length >= MAX_ROCKETS) {
+      const old = this.rockets.shift();
+      if (old) this.recycleRocket(old.mesh);
+    }
+    this.rockets.push(r);
+  }
+
+  /** Remove a hazard mesh from the scene and return it to its pool. */
+  private recyclePeel(mesh: THREE.Object3D): void {
+    this.env.scene.remove(mesh);
+    mesh.visible = false;
+    this.peelPool.push(mesh);
+  }
+
+  private recycleRocket(mesh: THREE.Object3D): void {
+    this.env.scene.remove(mesh);
+    mesh.visible = false;
+    this.rocketPool.push(mesh);
+  }
+
+  private takePeelMesh(): THREE.Object3D {
+    const m = this.peelPool.pop() ?? makePeelMesh();
+    m.visible = true;
+    return m;
+  }
+
+  private takeRocketMesh(): THREE.Object3D {
+    const m = this.rocketPool.pop() ?? makeRocketMesh();
+    m.visible = true;
+    return m;
+  }
+
   private updatePeels(dt: number, cars: CarSim[]): void {
     for (let i = this.peels.length - 1; i >= 0; i--) {
       const p = this.peels[i];
@@ -349,14 +443,14 @@ export class ItemField {
       p.arm -= dt;
       p.mesh.rotation.y += dt * 1.2;
       if (p.life <= 0) {
-        this.env.scene.remove(p.mesh);
+        this.recyclePeel(p.mesh);
         this.peels.splice(i, 1);
         continue;
       }
       if (p.arm > 0) continue;
       for (const car of cars) {
         if (car === p.owner) continue;
-        // Swept test against the segment covered this frame: at 250 km/h a
+        // Swept test against the segment covered this substep: at 250 km/h a
         // point test tunnels straight through the hazard.
         const px = car.pos.x - car.vel.x * dt;
         const pz = car.pos.z - car.vel.z * dt;
@@ -367,11 +461,15 @@ export class ItemField {
         const qx = px + ex * t - p.x;
         const qz = pz + ez * t - p.z;
         if (qx * qx + qz * qz < 3.2 && car.grounded) {
-          this.hitCar(car, false);
-          this.env.audio.splat();
-          this.env.scene.remove(p.mesh);
-          this.peels.splice(i, 1);
-          break;
+          // A car still immune from a previous hit sweeps over the peel
+          // without consuming it, so the hazard does not silently evaporate
+          // on a car it could not hurt anyway.
+          if (this.hitCar(car, false) !== 'immune') {
+            this.env.audio.splat();
+            this.recyclePeel(p.mesh);
+            this.peels.splice(i, 1);
+            break;
+          }
         }
       }
     }
@@ -433,6 +531,9 @@ export class ItemField {
           r.vz = Math.cos(a) * spNew;
           // Graze fuse: passed the closest point right beside the victim.
           if (dist < 10 && r.lastD !== undefined && dist > r.lastD + 0.05) {
+            // A rocket that hits a shielded or already-immune car still spends
+            // itself on the contact; it is the car that was protected, not the
+            // explosion that was cancelled.
             this.hitCar(r.target, true);
             r.life = 0;
           }
@@ -479,7 +580,7 @@ export class ItemField {
         }
       }
       if (!detonated) {
-        const bs = this.env.terrain.bouldersNear(r.x, r.z, 1, []);
+        const bs = this.env.terrain.bouldersNear(r.x, r.z, 1, this.boulderScratch);
         for (const b of bs) {
           const dx = b.x - r.x;
           const dz = b.z - r.z;
@@ -492,7 +593,7 @@ export class ItemField {
       }
       if (detonated) {
         this.spawnFx(r.x, r.y, r.z, 0xffd9a0, true);
-        this.env.scene.remove(r.mesh);
+        this.recycleRocket(r.mesh);
         this.rockets.splice(i, 1);
       }
     }

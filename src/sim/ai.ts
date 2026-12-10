@@ -13,12 +13,25 @@
  *     lateral velocity so fast rejoins do not oscillate.
  */
 
-import { clamp, clamp01, angleWrap } from '../core/util';
+import { clamp, clamp01, angleWrap, damp } from '../core/util';
 import { GRAVITY, MAGLEV } from './car';
 import type { CarSim } from './car';
 import type { DriveInput, SimEnv } from './types';
 
 const AI_DT = 1 / 120; // the AI is stepped on the physics substep, not the frame
+
+/**
+ * Pace-bias limits and convergence rate.
+ *
+ * The bias is a pace *tendency*, so it has to be a state that decays rather
+ * than a number sampled fresh from the gap: otherwise it twitches every time
+ * the player and a rival trade a metre. `BIAS_LAMBDA` gives a ~0.45 s time
+ * constant, which is long enough to be invisible and short enough that the
+ * assist still reacts inside a corner.
+ */
+const BIAS_MIN = 0.84;
+const BIAS_MAX = 1.06;
+const BIAS_LAMBDA = 2.2;
 
 export class AIController {
   readonly car: CarSim;
@@ -48,12 +61,37 @@ export class AIController {
 
   /** 1 = drive at normal pace, < 1 = ease off, > 1 = press on. */
   setCatchUp(bias: number): void {
-    this.biasTarget = clamp(bias, 0.8, 1.06);
+    // A non-finite gap (a teleported car, a divide by zero upstream) must not
+    // poison the bias for the rest of the race.
+    if (!Number.isFinite(bias)) return;
+    this.biasTarget = clamp(bias, BIAS_MIN, BIAS_MAX);
+  }
+
+  /**
+   * Return to neutral pace without a transient. Used on race end, restart,
+   * car reset and pause-resume so the next phase never inherits the previous
+   * one's pacing.
+   */
+  resetCatchUp(): void {
+    this.bias = 1;
+    this.biasTarget = 1;
   }
 
   /** Diagnostics only. */
   debugBias(): number {
     return this.bias;
+  }
+
+  /** Diagnostics only: the gap the last director update produced. */
+  debugBiasTarget(): number {
+    return this.biasTarget;
+  }
+
+  /** Called once per physics substep so the bias converges in sim time. */
+  stepBias(dt: number): void {
+    this.bias = damp(this.bias, this.biasTarget, BIAS_LAMBDA, dt);
+    // Kill float residue at the neutral point so debugBias() reads exactly 1.
+    if (Math.abs(this.bias - 1) < 1e-4 && Math.abs(this.biasTarget - 1) < 1e-4) this.bias = 1;
   }
 
   computeInput(env: SimEnv, rivals: CarSim[]): DriveInput {
@@ -62,7 +100,6 @@ export class AIController {
     const sp = car.speed;
     const input: DriveInput = { throttle: 0, brake: 0, steer: 0, handbrake: false, boost: false };
 
-    this.bias += (this.biasTarget - this.bias) * 0.02;
     const skill = this.skill * this.bias;
     const bold = this.boldness * this.bias;
 
@@ -74,6 +111,9 @@ export class AIController {
       input.steer = Math.sin(this.recoverTimer * 9) * 0.8;
       if (car.stuckTimer > 3.2) {
         car.resetToTrack(env);
+        // Coming back from a spin is a phase boundary of its own: drop the
+        // assist rather than clinging to pace from before the reset.
+        this.resetCatchUp();
         this.recoverTimer = 0;
       }
       return input;

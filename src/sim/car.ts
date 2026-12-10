@@ -23,6 +23,19 @@ import { clamp, clamp01, lerp, damp, angleWrap, smoothstep } from '../core/util'
 import { NEUTRAL_INPUT } from './types';
 import type { DriveInput, ItemKind, SimEnv } from './types';
 
+/**
+ * Grace window after a hit resolves.
+ *
+ * Hazards are resolved on the fixed physics substep, so without this two hits
+ * that land on consecutive substeps would both scrub speed and re-arm the
+ * stun - a stack whose depth depends on the frame rate. One hit per window is
+ * both cheaper and reproducible: at 60 fps a car can be struck at most once
+ * per ~27 frames regardless of how many rockets are in the air.
+ */
+export const HIT_IMMUNITY = 0.45;
+
+export type HitOutcome = 'immune' | 'shielded' | 'stunned';
+
 export const GRAVITY = 2.6;
 export const RIDE_HEIGHT = 0.58;
 export const ENGINE_ACCEL = 21.0;
@@ -63,6 +76,16 @@ export class CarSim {
   turboT = 0;
   stunT = 0;
   stunSpin = 0;
+  /**
+   * Short post-hit immunity, in simulation seconds. Without it two hazards
+   * resolved within the same few frames (a rocket and a peel, or two rockets
+   * from different owners) would both scrub speed and re-arm the stun, which
+   * makes the damage taken depend on the frame rate rather than on what the
+   * player actually drove into.
+   */
+  invulnT = 0;
+  /** Monotonic hit counter; drives the deterministic stun-spin direction. */
+  hitCount = 0;
   shieldMesh: THREE.Object3D | null = null;
   tag: THREE.Sprite | null = null;
   ai: unknown = null;
@@ -159,10 +182,71 @@ export class CarSim {
     this.totalDist = Math.floor(this.totalDist / env.track.length) * env.track.length + back;
     this.boost = Math.max(this.boost, 0.3);
     this.stunT = 0;
+    this.stunSpin = 0;
+    this.invulnT = 0;
     this.stuckTimer = 0;
     this.wrongWayT = 0;
     this.offRoadT = 0;
     this.vel.multiplyScalar(0.2);
+  }
+
+  /**
+   * Resolve a hazard hit against this car. The single place where the
+   * shield / immunity / stun ordering lives, so a rocket and a dropped peel
+   * cannot disagree about what a hit means.
+   *
+   * Order is shield first, then immunity, then damage. A shield is a real,
+   * currently-up defence and it is spent the instant it absorbs - it grants no
+   * grace window of its own, so a shield that has just vanished can never go
+   * on blocking damage. Only a hit that actually stuns starts the short
+   * immunity, which is what keeps two hazards landing on consecutive
+   * substeps from stacking into two scrubs and two stun re-arms.
+   *
+   * Shield timers are owned by advanceStatus(), which runs on the same fixed
+   * substep as this call, so "is the shield up?" is always answered against
+   * the physics clock and never against the render frame.
+   */
+  applyHit(heavy: boolean): HitOutcome {
+    if (this.shieldT > 0) {
+      // A shield absorbs exactly one hit, and the consumed shield is gone
+      // before the next hit is evaluated.
+      this.shieldT = 0;
+      return 'shielded';
+    }
+    if (this.invulnT > 0) return 'immune';
+    this.stunT = Math.max(this.stunT, heavy ? 1.7 : 1.3);
+    // Spin direction on the per-car hit count rather than a dice roll, so
+    // repeated hits cannot coincidentally all spin the same way and the
+    // verifier can predict the sign.
+    const spin = heavy ? 4.6 : 3.6;
+    this.stunSpin = (this.hitCount++ & 1 ? -1 : 1) * spin * 0.9;
+    const keep = heavy ? 0.5 : 0.65;
+    this.vel.x *= keep;
+    this.vel.z *= keep;
+    this.impact = 1;
+    this.invulnT = HIT_IMMUNITY;
+    return 'stunned';
+  }
+
+  /**
+   * Advance the status timers by one simulation step.
+   *
+   * Split out of step() (which calls it exactly once, first thing) so the
+   * hit/shield/stun chain can be exercised deterministically without a
+   * terrain or a track. Every timer is clamped at zero, so a status can never
+   * go negative and then be "still on" by accident.
+   */
+  advanceStatus(dt: number): void {
+    this.turboT = Math.max(0, this.turboT - dt);
+    this.shieldT = Math.max(0, this.shieldT - dt);
+    this.invulnT = Math.max(0, this.invulnT - dt);
+    this.stunT = Math.max(0, this.stunT - dt);
+    this.turboing = this.turboT > 0;
+  }
+
+  /** True while a stun is suppressing driver input. */
+  get stunned(): boolean {
+    return this.stunT > 0;
   }
 
   step(rawInput: DriveInput, dt: number, env: SimEnv): void {
@@ -170,16 +254,10 @@ export class CarSim {
     let input: DriveInput = this.disabled ? NEUTRAL_INPUT : rawInput;
     this.braking = input.brake > 0 && this.speed > 2;
 
-    this.turboT = Math.max(0, this.turboT - dt);
-    this.shieldT = Math.max(0, this.shieldT - dt);
-    this.turboing = this.turboT > 0;
+    this.advanceStatus(dt);
 
-    let stunned = false;
-    if (this.stunT > 0) {
-      this.stunT -= dt;
-      stunned = true;
-      input = NEUTRAL_INPUT;
-    }
+    const stunned = this.stunned;
+    if (stunned) input = NEUTRAL_INPUT;
 
     const groundH = terrain.sampleHeight(this.pos.x, this.pos.z);
     const heightAbove = this.pos.y - groundH - RIDE_HEIGHT;

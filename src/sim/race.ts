@@ -12,7 +12,7 @@
  */
 
 import * as THREE from 'three';
-import { clamp01 } from '../core/util';
+import { clamp, clamp01, smoothstep } from '../core/util';
 import { LIVERIES } from '../core/liveries';
 import type { Livery } from '../core/liveries';
 import { CarSim } from './car';
@@ -36,13 +36,42 @@ const MAX_SUBSTEPS = 6;
  * making everyone slower, rivals close and open the gap by a few percent based
  * on where they are relative to the player.
  *
- * Deliberately asymmetric. Easing (10%) is stronger than pushing (3%), which
+ * Deliberately asymmetric. Easing (16%) is stronger than pushing (5%), which
  * means a struggling player is helped more than a dominant one is punished,
  * and a car ahead of you can still win the race.
+ *
+ * The gap is the raw cumulative distance difference. It is NOT wrapped to
+ * +/- half a lap: with three laps on the clock, a rival a lap and a half ahead
+ * has a positive difference of 1.5 L, and wrapping that would report it as
+ * half a lap BEHIND and flip its pacing to full push. That sign flip at the
+ * half-lap mark is exactly what made the adjustment snap between extremes.
+ *
+ * Inside the dead zone there is no adjustment at all, so two cars trading
+ * metres side by side do not oscillate. Outside it, the effect fades in with a
+ * smoothstep rather than a linear ramp, so the derivative is zero at the edge
+ * and the pace tendency has no kink.
  */
 const CATCHUP_RANGE = 700; // metres of gap before the effect is at full strength
 const CATCHUP_EASE = 0.16;
 const CATCHUP_PUSH = 0.05;
+const CATCHUP_DEAD = 45; // metres around the player where nothing changes
+
+/**
+ * Pace multiplier for a rival, purely as a function of its signed gap to the
+ * player (positive = ahead).
+ *
+ * Exported so the behaviour can be asserted directly rather than inferred
+ * from a full race: the interesting properties are that the sign never flips
+ * with the wrap point, that the dead zone is exactly neutral, and that the
+ * curve is continuous and monotonic on each side.
+ */
+export function catchUpBias(gap: number): number {
+  if (!Number.isFinite(gap)) return 1;
+  const mag = Math.abs(gap);
+  if (mag <= CATCHUP_DEAD) return 1;
+  const t = smoothstep(CATCHUP_DEAD, CATCHUP_RANGE, mag);
+  return gap > 0 ? 1 - CATCHUP_EASE * t : 1 + CATCHUP_PUSH * t;
+}
 
 /**
  * How a car is built. The browser passes a factory that also creates the mesh,
@@ -216,18 +245,37 @@ export class RaceDirector {
       c.shieldT = 0;
       c.turboT = 0;
       c.stunT = 0;
+      c.stunSpin = 0;
+      c.invulnT = 0;
+      c.hitCount = 0;
       c.wrongWayT = 0;
       c.offRoadT = 0;
       c.stuckTimer = 0;
+      // Crisp grid: no rival carries a pace tendency out of the last race.
+      (c.ai as AIController | null)?.resetCatchUp();
     }
     this.recomputeOrder();
     this.events.onStateChange?.(this.state);
+  }
+
+  /**
+   * Drop every pacing tendency back to neutral immediately.
+   *
+   * Used at phase boundaries - pause, resume, finish, reset, restart, quit -
+   * so a car never resumes after a menu with the pace bias it had while
+   * chasing someone, and the next race starts from a clean slate.
+   */
+  private neutralizeCatchUp(): void {
+    for (const c of this.cars) (c.ai as AIController | null)?.resetCatchUp();
   }
 
   pause(): void {
     if (this.state !== 'race' && this.state !== 'countdown') return;
     this.resumeTo = this.state;
     this.state = 'paused';
+    // Freeze the match, not the tendencies: the pulse stops here so resuming
+    // does not lurch into a stale pace.
+    this.neutralizeCatchUp();
     this.env.audio.duck(true);
     this.events.onStateChange?.(this.state);
   }
@@ -237,6 +285,10 @@ export class RaceDirector {
   resume(): void {
     if (this.state !== 'paused') return;
     this.state = this.resumeTo;
+    // Begin again at neutral pace; the next updateCatchUp re-derives the gap
+    // from the current positions, which is the only input the assist uses.
+    this.neutralizeCatchUp();
+    this.acc = 0; // never carry a pause's worth of unspent sim time
     this.env.audio.duck(false);
     this.events.onStateChange?.(this.state);
   }
@@ -244,7 +296,11 @@ export class RaceDirector {
   quitToMenu(): void {
     this.state = 'attract';
     this.env.audio.duck(true);
+    // Clear the previous race's hazards too: the attract pack must not inherit
+    // a field of dropped peels and rockets still homing on cars that are gone.
+    this.items.reset();
     this.spawnAttractPack();
+    this.neutralizeCatchUp();
     this.events.onCountdown?.(null);
     this.events.onStateChange?.(this.state);
   }
@@ -253,6 +309,8 @@ export class RaceDirector {
     if (this.state !== 'race') return;
     this.player.resetToTrack(this.env);
     this.player.disabled = false;
+    // A reset car rejoins at normal pace; it does not keep any assist it had.
+    (this.player.ai as AIController | null)?.resetCatchUp();
   }
 
   // ---- per-frame ---------------------------------------------------------
@@ -261,16 +319,20 @@ export class RaceDirector {
     switch (this.state) {
       case 'attract':
         this.simulate(dt, 4);
+        this.items.animate(dt);
         break;
       case 'countdown':
         this.updateCountdown(dt);
+        this.items.animate(dt);
         break;
       case 'race':
         this.raceStep(dt);
+        this.items.animate(dt);
         break;
       case 'results':
         // Slow-motion roll behind the results board.
         this.simulate(dt * 0.35, 4);
+        this.items.animate(dt * 0.35);
         break;
       case 'paused':
         break;
@@ -361,8 +423,6 @@ export class RaceDirector {
     }
     this.usedItemPrev = useNow;
 
-    this.items.update(dt, this.cars, (car) => this.order.indexOf(car) + 1, true);
-
     let near: CarSim | null = null;
     let nd = Infinity;
     for (const c of this.cars) {
@@ -387,7 +447,7 @@ export class RaceDirector {
   private wasBoosting = false;
 
   private physicsSubstep(dt: number): void {
-    this.updateCatchUp();
+    this.updateCatchUp(dt);
     for (const c of this.cars) {
       let input: DriveInput;
       if (c === this.player && !this.env.autopilot) {
@@ -407,6 +467,11 @@ export class RaceDirector {
 
     for (const c of this.cars) this.raceLogic(c);
 
+    // Hazards on the same fixed clock as the cars. A rocket that connects on
+    // substep N shields or stuns on substep N; the ordering and the damage
+    // taken are therefore identical at 30, 60 and 144 fps.
+    this.items.update(dt, this.cars, (car) => this.order.indexOf(car) + 1, true);
+
     // Recovery: an AI that ends up facing the wrong way, off in the boulder
     // field, or wedged, is put back on the line rather than left stranded.
     for (const c of this.cars) {
@@ -421,30 +486,75 @@ export class RaceDirector {
       if (c.wrongWayT > 4 || c.stuckTimer > 5 || c.offRoadT > 6) {
         c.resetToTrack(this.env);
         c.lastS = c.s;
+        // A recovery teleport is a fresh start, not a continuation: the car
+        // must not come back still carrying a pace assist from before.
+        (c.ai as AIController | null)?.resetCatchUp();
         this.recomputeOrder();
       }
     }
   }
 
+  /** Set directly by tests to pin the phase and check pacing neutrality. */
+  setStateForTest(state: RaceState): void {
+    this.state = state;
+  }
+
+  /**
+   * Drive one catch-up update with the given frame step. Exposed so the
+   * verifier can prove the bias converges in *simulation* time: the same
+   * elapsed race time at any frame size must land on the same bias.
+   */
+  stepCatchUpForTest(dt: number): void {
+    this.updateCatchUp(dt);
+  }
+
+  /**
+   * Signed gap from the player to a rival, in metres, as a plain difference
+   * of cumulative race distance.
+   *
+   * `totalDist` is the one quantity that is continuous through BOTH line
+   * crossings: `raceLogic` adds the wrapped arc delta every step, so the
+   * opening crossing (where the grid starts just behind the line and the very
+   * first pass arms lap 1 without incrementing the lap counter) costs nothing
+   * special. The difference must NOT be wrapped to +/- half a lap: over three
+   * laps a rival a lap and a half ahead has a positive difference of 1.5 L,
+   * and wrapping that reports it as half a lap behind and flips its pacing to
+   * full push - the sign snap at the half-lap mark that made the adjustment
+   * jump between extremes.
+   */
+  private gapToPlayer(c: CarSim, p: CarSim): number {
+    const gap = c.totalDist - p.totalDist;
+    return Number.isFinite(gap) ? gap : 0;
+  }
+
   /**
    * Give every rival a small pace adjustment from its gap to the player.
    *
-   * Computed on arc distance, not raw coordinates, so a rival a lap behind is
-   * correctly treated as "behind" rather than "ahead and far away".
+   * This is a *tendency*, not a force: it writes a target every substep and
+   * the AIController damps towards it at a fixed rate per simulation second.
+   * Running it on the physics substep (rather than once per render frame) is
+   * what makes the pace independent of the frame rate: at 30 fps and 144 fps
+   * the same simulated race produces the same biases.
    */
-  private updateCatchUp(): void {
-    if (!this.catchUp) return;
-    const p = this.player;
+  private updateCatchUp(dt: number): void {
     const L = this.env.track.length;
+    // With catch-up off, or once the player has finished, every rival returns
+    // to neutral: the last phase's pacing must not leak into results.
+    const active = this.catchUp && !this.player.finished;
+    const p = this.player;
     for (const c of this.cars) {
-      if (c === p || c.finished) continue;
       const ai = c.ai as AIController | null;
       if (!ai) continue;
-      let gap = c.totalDist - p.totalDist;
-      if (gap > L / 2) gap -= L;
-      if (gap < -L / 2) gap += L;
-      const t = Math.min(Math.abs(gap) / CATCHUP_RANGE, 1);
-      ai.setCatchUp(gap > 0 ? 1 - CATCHUP_EASE * t : 1 + CATCHUP_PUSH * t);
+      if (c === p || !active) {
+        ai.setCatchUp(1);
+        ai.stepBias(dt);
+        continue;
+      }
+      // Clamp into the plausible race envelope so a recovery teleport or a
+      // re-projection cannot spike the target.
+      const gap = clamp(this.gapToPlayer(c, p), -LAPS * L, LAPS * L);
+      ai.setCatchUp(c.finished ? 1 : catchUpBias(gap));
+      ai.stepBias(dt);
     }
   }
 
@@ -591,6 +701,9 @@ export class RaceDirector {
   private showResults(): void {
     this.state = 'results';
     this.recomputeOrder();
+    // The flag is the clearest phase boundary there is: buffs and pacing stop
+    // mattering the instant the classification is fixed.
+    this.neutralizeCatchUp();
     const leaderT = this.order[0].finishTime || this.clock;
     this.events.onResults?.({
       position: this.order.indexOf(this.player) + 1,
@@ -632,7 +745,12 @@ export class RaceDirector {
     return this.player.item;
   }
 
-  /** Debug/verification hook: the current grid, for headless assertions. */
+  /** Debug/verification hook: live hazard / effect counts. */
+  itemDebugCounts(): { peels: number; rockets: number; fx: number } {
+    return this.items.debugCounts();
+  }
+
+  /** Debug/verification hook: current grid, for headless assertions. */
   grid(): GridRow[] {
     return this.cars.map((c) => ({
       name: c.name,
