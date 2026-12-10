@@ -1,18 +1,31 @@
-import { loadVideoFromFile, loadVideoFromUrl, loadVideoFromYoutube, loadSubtitle, completeVideoFromFile } from '@client/store/player';
+import {
+    loadVideoFromFile,
+    loadVideoFromUrl,
+    loadVideoFromYoutube,
+    loadSubtitle,
+    completeVideoFromFile,
+    videoError,
+    subtitleError,
+} from '@client/store/player';
 import HeadRequest from '@client/http/HeadRequest';
+import TokenRegistry from '@client/service/TokenRegistry';
 
 const FILENAME_MATCHER = /^\/?(.+)\.(\w+)$/i;
 
+const VIDEO_MIME_TYPES = ['video/webm', 'video/mp4', 'video/quicktime'];
+const VTT_MIME_TYPES = ['text/vtt'];
+const SRT_MIME_TYPES = ['text/srt', 'application/x-subrip'];
+
 export default class DropHandler {
-    constructor(store, converter, youtube) {
+    constructor(store, converter, youtube, registry = new TokenRegistry()) {
         this.store = store;
         this.converter = converter;
         this.youtube = youtube;
+        this.registry = registry;
 
         this.onDragOver = this.onDragOver.bind(this);
         this.onDrop = this.onDrop.bind(this);
         this.onPaste = this.onPaste.bind(this);
-        this.handleDrop = this.handleDrop.bind(this);
         this.handleFile = this.handleFile.bind(this);
         this.handleText = this.handleText.bind(this);
         this.handleVideo = this.handleVideo.bind(this);
@@ -32,150 +45,216 @@ export default class DropHandler {
     onDrop(event) {
         event.preventDefault();
 
-        const { items } = event.dataTransfer;
+        const files = Array.from(event.dataTransfer.items || [])
+            .filter(item => item.kind === 'file')
+            .map(item => item.getAsFile())
+            .filter(Boolean);
 
-        Array.from(items).forEach(this.handleDrop);
+        if (!files.length) {
+            return;
+        }
+
+        // A single drop is one atomic switch: all files share the same
+        // generation token, and videos are committed before subtitles so the
+        // subtitles land on the video they were dropped with.
+        const token = this.beginGeneration();
+
+        files.forEach(file => this.handleFile(file, token));
     }
 
     onPaste(event) {
         const content = (event.clipboardData || window.clipboardData).getData('text');
 
-        content.split('\n').forEach(line => this.handleText(line.trim()));
+        content.split('\n').forEach(line => {
+            const value = line.trim();
+
+            if (value) {
+                this.handleText(value);
+            }
+        });
     }
 
-    handleDrop(item) {
-        const { kind, type } = item;
-
-        switch (kind) {
-            case 'file':
-                this.handleFile(item.getAsFile());
-                break;
-
-            case 'string':
-                item.getAsString(this.handleText);
-                break;
-
-            default:
-                console.info(`Could not handle drop ${kind} ${type}`);
-                break;
-        }
-
+    /**
+     * Start a new loading generation and return its token. The previous
+     * generation's object URLs are revoked at this point.
+     */
+    beginGeneration() {
+        return this.registry.next();
     }
 
-    handleFile(file) {
+    /**
+     * Token of the generation currently represented in the store.
+     */
+    activeGeneration() {
+        return this.store.getState().player.generation;
+    }
+
+    handleFile(file, explicitToken = null) {
         const { name, type } = file;
-
-        switch (type) {
-            case 'video/webm':
-            case 'video/mp4':
-            case 'video/quicktime':
-                this.handleVideo(file);
-                break;
-
-            case 'text/vtt':
-                this.handleSubtitle(file);
-                break;
-
-            case 'text/srt':
-                this.handleSrtSubtitle(file);
-                break;
-
-            default:
-                if (type) {
-                    console.info(`File type "${type}" not supported.`);
-                }
-        }
-
         const extension = this.getExtention(name);
+        const token = explicitToken || this.registry.current();
+        const isVideo = VIDEO_MIME_TYPES.includes(type) || extension === 'mkv';
+        const isVtt = VTT_MIME_TYPES.includes(type) || extension === 'vtt';
+        const isSrt = SRT_MIME_TYPES.includes(type) || extension === 'srt';
 
-        switch (extension) {
-            case 'srt':
-                this.handleSrtSubtitle(file);
-                break;
+        if (!isVideo && !isVtt && !isSrt) {
+            if (type) {
+                console.info(`File type "${type}" not supported.`);
+            }
 
-            case 'vtt':
-                this.handleSubtitle(file);
-                break;
-
-            case 'mkv':
-                this.handleVideo(file);
-                break;
-
-            default:
+            if (extension) {
                 console.info(`File extension "${extension}" not supported.`);
+            }
+
+            return;
         }
+
+        if (isVideo) {
+            return this.handleVideo(file, token);
+        }
+
+        if (isVtt) {
+            return this.handleSubtitle(file, token);
+        }
+
+        return this.handleSrtSubtitle(file, token);
     }
 
-    handleVideo(file) {
+    handleVideo(file, token = this.registry.current()) {
         const { player } = this.store.getState();
         const isFileFromServer = player.source === 'file' && player.fromServer;
         const action = isFileFromServer ? completeVideoFromFile : loadVideoFromFile;
+        const url = this.registry.track(token, URL.createObjectURL(file));
 
-        this.store.dispatch(
-            action(URL.createObjectURL(file), file.name, file.size, file.type)
+        this.store.dispatch(action(url, file.name, file.type, token));
+    }
+
+    handleSubtitle(file, token = this.registry.current()) {
+        const url = this.registry.track(token, URL.createObjectURL(file));
+
+        this.dispatchSubtitle(url, file.name, token);
+    }
+
+    handleSrtSubtitle(file, token = this.registry.current()) {
+        this.converter.srtFileToVttFile(
+            file,
+            vtt => {
+                if (!this.registry.isCurrent(token)) {
+                    return;
+                }
+
+                const url = this.registry.track(token, URL.createObjectURL(vtt));
+
+                this.dispatchSubtitle(url, vtt.name, token);
+            },
+            error => this.dispatchSubtitleError(file.name, error, token)
         );
     }
 
-    handleSubtitle(file) {
-        this.store.dispatch(loadSubtitle(URL.createObjectURL(file), file.name));
+    handleVideoUrl(url, name, type, token) {
+        if (!this.registry.isCurrent(token)) {
+            return;
+        }
+
+        this.store.dispatch(loadVideoFromUrl(url, name, type, token));
     }
 
-    handleSrtSubtitle(file) {
-        this.converter.srtFileToVttFile(file, this.handleSubtitle);
+    handleSubtitleUrl(url, name, type, token) {
+        if (!this.registry.isCurrent(token)) {
+            return;
+        }
+
+        this.dispatchSubtitle(url, name, token);
     }
 
-    handleVideoUrl(url, name, type) {
-        this.store.dispatch(loadVideoFromUrl(url, name, type));
+    handleSrtSubtitleUrl(url, name, token) {
+        this.converter.srtUrlToVttFile(
+            url,
+            vtt => {
+                if (!this.registry.isCurrent(token)) {
+                    return;
+                }
+
+                const objectUrl = this.registry.track(token, URL.createObjectURL(vtt));
+
+                this.dispatchSubtitle(objectUrl, vtt.name, token);
+            },
+            error => this.dispatchSubtitleError(name, error, token)
+        );
     }
 
-    handleSubtitleUrl(url, name, type) {
-        this.store.dispatch(loadSubtitle(url, name, type));
+    /**
+     * Commit a subtitle only when it still belongs to the active video.
+     */
+    dispatchSubtitle(url, label, token) {
+        if (!this.registry.isCurrent(token) || token !== this.activeGeneration()) {
+            URL.revokeObjectURL(url);
+
+            return;
+        }
+
+        this.store.dispatch(loadSubtitle(url, label, token));
     }
 
-    handleSrtSubtitleUrl(url) {
-        this.converter.srtUrlToVttFile(url, this.handleSubtitle);
+    dispatchSubtitleError(label, error, token) {
+        console.error(error);
+
+        if (!this.registry.isCurrent(token)) {
+            return;
+        }
+
+        this.store.dispatch(subtitleError(label, error ? error.message : null));
     }
 
     handleText(value) {
         const id = this.youtube.getVideoId(value);
 
         if (id) {
-            return this.store.dispatch(loadVideoFromYoutube(id));
+            const token = this.beginGeneration();
+
+            return this.store.dispatch(loadVideoFromYoutube(id, token));
         }
 
         const { href, pathname } = this.getUrl(value);
 
         if (href) {
+            const token = this.beginGeneration();
+
             return new HeadRequest(href, ['Content-Type', 'Content-Length'], ([type]) => {
-                switch (type) {
-                    case 'video/webm':
-                    case 'video/mp4':
-                    case 'application/octet-stream':
-                        this.handleVideoUrl(href, pathname, type);
-                        break;
-
-                    case 'text/vtt':
-                        this.handleSubtitleUrl(href, pathname, type);
-                        break;
-
-                    case 'text/srt':
-                        this.handleSrtSubtitleUrl(href, pathname, type);
-                        break;
+                if (!this.registry.isCurrent(token)) {
+                    return;
                 }
 
-                switch (this.getExtention(pathname)) {
-                    case 'vtt':
-                        this.handleSubtitleUrl(href, pathname, type);
-                        break;
+                const extension = this.getExtention(pathname);
+                const isVideo = VIDEO_MIME_TYPES.includes(type) || extension === 'mkv';
+                const isVtt = VTT_MIME_TYPES.includes(type) || extension === 'vtt';
+                const isSrt = SRT_MIME_TYPES.includes(type) || extension === 'srt';
 
-                    case 'srt':
-                        this.handleSrtSubtitleUrl(href, pathname, type);
-                        break;
+                if (isVideo) {
+                    return this.handleVideoUrl(href, pathname, type, token);
+                }
+
+                if (isVtt) {
+                    return this.handleSubtitleUrl(href, pathname, type, token);
+                }
+
+                if (isSrt) {
+                    return this.handleSrtSubtitleUrl(href, pathname, token);
                 }
 
                 console.info(`Url "${value}" of type "${type}" not supported.`);
-            }, error => console.error(error));
+            }, error => this.dispatchVideoError(pathname || href, error, token));
         }
+    }
+
+    dispatchVideoError(label, error, token) {
+        console.error(error);
+
+        if (!this.registry.isCurrent(token)) {
+            return;
+        }
+
+        this.store.dispatch(videoError(label, error ? error.message : null));
     }
 
     getExtention(filename) {

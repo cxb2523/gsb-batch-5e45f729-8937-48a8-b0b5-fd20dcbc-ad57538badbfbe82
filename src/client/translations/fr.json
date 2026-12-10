@@ -7,6 +7,13 @@
             "title": "Autoriser la lecture ?",
             "content": "Sur ce navigateur, Synchroplayer a besoin de votre autorisation pour lancer la video.",
             "ok": "Accepter"
+        },
+        "error": {
+            "video_title": "Lecture impossible",
+            "video_content": "La vidéo \"{{name}}\" n'a pas pu être chargée.",
+            "subtitle_title": "Sous-titres indisponibles",
+            "subtitle_content": "Le fichier de sous-titres \"{{name}}\" n'a pas pu être chargé ou converti.",
+            "ok": "Fermer"
         }
     },
     "room": {

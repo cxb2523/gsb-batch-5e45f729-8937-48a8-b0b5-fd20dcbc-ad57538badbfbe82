@@ -7,11 +7,13 @@ import { Video, YoutubeVideo } from '@client/components/video';
 import Controls from '@client/components/Controls';
 import Timeline from '@client/components/Timeline';
 import AuthorizationModal from '@client/components/AuthorizationModal';
+import PlayerErrorModal from '@client/components/PlayerErrorModal';
 import Showtime from '@client/common/Showtime';
 
 class Player extends Component {
     static propTypes = {
         source: PropTypes.string.isRequired,
+        generation: PropTypes.number.isRequired,
         setShowtime: PropTypes.func.isRequired,
     };
 
@@ -45,13 +47,13 @@ class Player extends Component {
     }
 
     onTimeUpdate() {
-        if (this.timeline) {
+        if (this.timeline && this.video && this.video.element) {
             this.timeline.setTime(this.video.currentTime, this.video.duration);
         }
     }
 
     onProgress() {
-        if (this.timeline) {
+        if (this.timeline && this.video && this.video.element) {
             this.timeline.setLoadedParts(this.video.buffered, this.video.duration);
         }
     }
@@ -62,17 +64,21 @@ class Player extends Component {
     }
 
     onSeek(progress) {
-        if (typeof progress === 'number' && !isNaN(progress)) {
+        if (typeof progress === 'number' && !isNaN(progress) && this.video && this.video.element) {
             this.api.seek(progress * this.video.duration);
         }
     }
 
     onPlay() {
-        this.api.play(this.video.currentTime);
+        if (this.video && this.video.element) {
+            this.api.play(this.video.currentTime);
+        }
     }
 
     onPause() {
-        this.api.pause(this.video.currentTime);
+        if (this.video && this.video.element) {
+            this.api.pause(this.video.currentTime);
+        }
     }
 
     onStop() {
@@ -80,21 +86,27 @@ class Player extends Component {
     }
 
     onBackward() {
-        this.api.seek(Math.max(this.video.currentTime - 10, 0));
+        if (this.video && this.video.element) {
+            this.api.seek(Math.max(this.video.currentTime - 10, 0));
+        }
     }
 
     onForward() {
-        this.api.seek(Math.min(this.video.currentTime + 10, this.video.duration));
+        if (this.video && this.video.element) {
+            this.api.seek(Math.min(this.video.currentTime + 10, this.video.duration));
+        }
     }
 
     render() {
-        const { source } = this.props;
+        const { source, generation } = this.props;
         const VideoComponent = source === 'youtube' ? YoutubeVideo : Video;
 
         return (
             <figure className="player">
                 <AuthorizationModal />
+                <PlayerErrorModal />
                 <VideoComponent
+                    key={`${source}-${generation}`}
                     ref={this.setVideo}
                     onTimeUpdate={this.onTimeUpdate}
                     onDurationChange={this.onTimeUpdate}
@@ -127,6 +139,7 @@ class Player extends Component {
 export default connect(
     state => ({
         source: state.player.source,
+        generation: state.player.generation,
     }),
     dispatch => ({
         setShowtime: showtime => dispatch(setShowtime(showtime)),

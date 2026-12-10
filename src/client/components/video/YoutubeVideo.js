@@ -2,7 +2,6 @@ import { Component } from 'react';
 import { get } from '@client/container';
 import Loop from '@client/common/Loop';
 import Video from '@client/components/video/Video';
-// import Subtitles from '@client/components/Subtitles';
 
 export default class YoutubeVideo extends Component {
     static propTypes = Video.propTypes;
@@ -16,14 +15,13 @@ export default class YoutubeVideo extends Component {
         this.element = null;
         this.player = null;
         this.ready = false;
+        this.mounted = false;
         this.authorizedOnce = false;
+        this.authorizationTimeout = null;
         this.options = {
             controls: 0,
             showInfo: 0,
-            // fs: 0,
-            // disablekb: 1,
             enablejsapi: 1,
-            // playsinline: 0,
             modestbranding: 1,
             autoplay: 0,
             origin: location.origin
@@ -36,6 +34,7 @@ export default class YoutubeVideo extends Component {
         this.onStateChange = this.onStateChange.bind(this);
         this.onError = this.onError.bind(this);
         this.play = this.play.bind(this);
+        this.pause = this.pause.bind(this);
         this.seek = this.seek.bind(this);
     }
 
@@ -44,7 +43,9 @@ export default class YoutubeVideo extends Component {
     get buffered() { return this.player.getVideoLoadedFraction(); }
 
     componentDidMount() {
+        this.mounted = true;
         this.props.setLoaded(false);
+        this.props.clearError('video');
         window.addEventListener('resize', this.onResize);
         this.player = new YT.Player(
             this.element.id,
@@ -60,12 +61,23 @@ export default class YoutubeVideo extends Component {
     }
 
     componentWillUnmount() {
+        this.mounted = false;
         window.removeEventListener('resize', this.onResize);
-        this.player.destroy();
+        this.loop.stop();
+        this.cancelAuthorizationCheck();
+
+        if (this.player) {
+            this.player.destroy();
+            this.player = null;
+        }
     }
 
     componentDidUpdate(prevProps) {
         const { time, playing, volume } = this.props;
+
+        if (!this.ready) {
+            return;
+        }
 
         if (playing !== prevProps.playing) {
             playing ? this.play(time) : this.pause(time);
@@ -98,11 +110,6 @@ export default class YoutubeVideo extends Component {
         }
     }
 
-    stop() {
-        this.cancelAuthorizationCheck();
-        this.player.stopVideo();
-    }
-
     seek(time) {
         if (typeof time === 'number' && this.ready) {
             this.player.seekTo(time);
@@ -119,19 +126,25 @@ export default class YoutubeVideo extends Component {
     }
 
     schedulAuthtorizationCheck() {
-        if (!this.authorizedOnce) {
+        if (!this.authorizedOnce && this.mounted) {
+            this.cancelAuthorizationCheck();
             this.authorizationTimeout = setTimeout(this.checkAuthorization, 2000);
         }
     }
 
     cancelAuthorizationCheck() {
-        if (!this.authorizedOnce) {
-            this.authorizationTimeout = clearTimeout(this.authorizationTimeout) || null;
+        if (this.authorizationTimeout) {
+            clearTimeout(this.authorizationTimeout);
+            this.authorizationTimeout = null;
         }
     }
 
     checkAuthorization() {
-        this.cancelAuthorizationCheck();
+        this.authorizationTimeout = null;
+
+        if (!this.mounted || !this.player) {
+            return;
+        }
 
         if (this.player.getPlayerState() === 1) {
             this.onAuthorized();
@@ -141,14 +154,14 @@ export default class YoutubeVideo extends Component {
     }
 
     onAuthorized() {
-        if (!this.props.authorized) {
+        if (this.mounted && !this.props.authorized) {
             this.props.setAuthorized(true);
             this.authorizedOnce = true;
         }
     }
 
     onNotAuthorized() {
-        if (this.props.authorized) {
+        if (this.mounted && this.props.authorized) {
             this.props.setAuthorized(false);
         }
     }
@@ -160,6 +173,10 @@ export default class YoutubeVideo extends Component {
     }
 
     onReady() {
+        if (!this.mounted) {
+            return;
+        }
+
         this.ready = true;
         this.props.setName(this.player.getVideoData().title);
         this.props.setLoaded(true);
@@ -169,21 +186,19 @@ export default class YoutubeVideo extends Component {
     }
 
     onStateChange(event) {
+        if (!this.mounted) {
+            return;
+        }
+
         switch (event.data) {
             case YT.PlayerState.ENDED:
-                // this.loop.stop();
                 this.props.end();
                 this.props.onEnded();
                 break;
             case YT.PlayerState.PLAYING:
-                /* if (!this.props.loaded) {
-                    this.props.setLoaded(true);
-                }*/
                 this.props.onPlayed();
-                // this.loop.start();
                 break;
             case YT.PlayerState.PAUSED:
-                // this.loop.stop();
                 this.props.onPaused();
                 break;
             default:
@@ -192,12 +207,21 @@ export default class YoutubeVideo extends Component {
     }
 
     onDurationChange() {
+        if (!this.mounted) {
+            return;
+        }
+
         this.props.setDuration(this.duration);
         this.props.onDurationChange();
     }
 
     onError(event, data) {
         console.error('onError', event, data);
+
+        if (this.mounted) {
+            this.props.setLoaded(false);
+            this.props.videoError(this.props.name || this.props.src);
+        }
     }
 
     getEmbedUrl() {

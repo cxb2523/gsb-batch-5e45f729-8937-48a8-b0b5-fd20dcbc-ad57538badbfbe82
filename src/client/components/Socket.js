@@ -11,10 +11,11 @@ class Socket extends Component {
         room: PropTypes.string.isRequired,
         ready: PropTypes.bool.isRequired,
         video: PropTypes.shape({
-            url: PropTypes.string.isRequired,
+            url: PropTypes.string,
             source: PropTypes.string.isRequired,
-            name: PropTypes.string.isRequired,
+            name: PropTypes.string,
             fromServer: PropTypes.bool.isRequired,
+            generation: PropTypes.number.isRequired,
         }),
         // Dispatchers
         onOpen: PropTypes.func.isRequired,
@@ -38,6 +39,7 @@ class Socket extends Component {
         super(props);
 
         this.api = get('api');
+        this.registry = get('tokens');
 
         this.onError = this.onError.bind(this);
         this.onVideoFile = this.onVideoFile.bind(this);
@@ -98,7 +100,9 @@ class Socket extends Component {
             this.api.setReady(ready);
         }
 
-        if (video && (!prevProps.video || video.url !== prevProps.video.url) && !video.fromServer) {
+        // Only broadcast a video that originates from a local action; remote
+        // summaries are new generations on their own and must not be echoed.
+        if (video && (!prevProps.video || video.generation !== prevProps.video.generation) && !video.fromServer) {
             const { source, name, url } = video;
 
             this.api.loadVideo(source, name, url);
@@ -108,19 +112,19 @@ class Socket extends Component {
     onVideoUrl(event) {
         const { name, url } = event.detail;
 
-        this.props.onVideo('url', name, url);
+        this.props.onVideo('url', name, url, this.registry.next());
     }
 
     onVideoYoutube(event) {
         const { name, url } = event.detail;
 
-        this.props.onVideo('youtube', name, url);
+        this.props.onVideo('youtube', name, url, this.registry.next());
     }
 
     onVideoFile(event) {
         const { name } = event.detail;
 
-        this.props.onVideo('file', name);
+        this.props.onVideo('file', name, null, this.registry.next());
     }
 
     /**
@@ -139,12 +143,12 @@ class Socket extends Component {
 
 export default connect(
     state => {
-        const { loaded, authorized, url, source, name, fromServer } = state.player;
+        const { loaded, authorized, url, source, name, fromServer, generation } = state.player;
         const { connected } = state.room;
 
         return {
             ready: connected && loaded && authorized,
-            video: connected && url && source && name ? { url, source, name, fromServer } : null,
+            video: connected && source ? { url, source, name, fromServer, generation } : null,
         };
     },
     dispatch => ({
@@ -158,6 +162,6 @@ export default connect(
         onControlPause: event => dispatch(pause(event.detail)),
         onControlSeek: event => dispatch(seek(event.detail)),
         onControlStop: event => dispatch(stop(event.detail)),
-        onVideo: (source, name, url = null) => dispatch(loadVideoFromServer(source, name, url)),
+        onVideo: (source, name, url = null, generation) => dispatch(loadVideoFromServer(source, name, url, generation)),
     })
 )(Socket);

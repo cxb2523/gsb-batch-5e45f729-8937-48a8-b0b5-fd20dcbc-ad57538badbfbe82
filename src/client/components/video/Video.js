@@ -5,6 +5,8 @@ import Subtitles from '@client/components/Subtitles';
 export default class Video extends Component {
     static propTypes = {
         src: PropTypes.string.isRequired,
+        name: PropTypes.string,
+        generation: PropTypes.number.isRequired,
         playing: PropTypes.bool.isRequired,
         time: PropTypes.number.isRequired,
         authorized: PropTypes.bool.isRequired,
@@ -12,6 +14,8 @@ export default class Video extends Component {
         setDuration: PropTypes.func.isRequired,
         setLoaded: PropTypes.func.isRequired,
         setAuthorized: PropTypes.func.isRequired,
+        videoError: PropTypes.func.isRequired,
+        clearError: PropTypes.func.isRequired,
         end: PropTypes.func.isRequired,
         onTimeUpdate: PropTypes.func.isRequired,
         onDurationChange: PropTypes.func.isRequired,
@@ -25,19 +29,20 @@ export default class Video extends Component {
 
     static defaultProps = {
         preload: 'auto',
+        name: null,
     };
 
     constructor(props) {
         super(props);
 
         this.element = null;
-        this.ready = false;
+        this.mounted = false;
 
         this.setElement = this.setElement.bind(this);
         this.play = this.play.bind(this);
+        this.pause = this.pause.bind(this);
         this.onLoadStart = this.onLoadStart.bind(this);
         this.onCanPlay = this.onCanPlay.bind(this);
-        this.onCanPlayThrough = this.onCanPlayThrough.bind(this);
         this.onDurationChange = this.onDurationChange.bind(this);
         this.onNotAuthorized = this.onNotAuthorized.bind(this);
         this.onEnded = this.onEnded.bind(this);
@@ -45,13 +50,27 @@ export default class Video extends Component {
         this.onError = this.onError.bind(this);
     }
 
-
     get currentTime() { return parseFloat(this.element.currentTime.toFixed(3), 10); }
     get duration() { return parseFloat(this.element.duration.toFixed(3), 10); }
     get buffered() { return this.element.buffered; }
 
+    componentDidMount() {
+        this.mounted = true;
+        // A fresh element means the previous video's "loaded" state cannot apply.
+        this.props.setLoaded(false);
+        this.props.clearError('video');
+    }
+
+    componentWillUnmount() {
+        this.mounted = false;
+    }
+
     componentDidUpdate(prevProps) {
         const { time, playing, volume } = this.props;
+
+        if (!this.element) {
+            return;
+        }
 
         if (playing !== prevProps.playing) {
             playing ? this.play(time) : this.pause(time);
@@ -95,63 +114,74 @@ export default class Video extends Component {
         this.seek(time);
     }
 
-    stop() {
-        this.element.stop();
-    }
-
     seek(time) {
-        if (typeof time === 'number') {
+        if (typeof time === 'number' && this.element) {
             this.element.currentTime = time;
         }
     }
 
     onAuthorized() {
-        if (!this.props.authorized) {
+        if (this.mounted && !this.props.authorized) {
             this.props.setAuthorized(true);
         }
     }
 
     onNotAuthorized(error) {
-        if (error instanceof DOMException && error.name === 'NotAllowedError' && this.props.authorized) {
+        if (this.mounted && error instanceof DOMException && error.name === 'NotAllowedError' && this.props.authorized) {
             this.props.setAuthorized(false);
         }
     }
 
     onLoadStart() {
-        if (this.props.loaded) {
+        if (this.mounted && this.props.loaded) {
             this.props.setLoaded(false);
         }
     }
 
     onCanPlay() {
-        if (!this.props.loaded) {
-            this.props.setLoaded(true);
+        if (!this.mounted || this.props.loaded) {
+            return;
+        }
 
-            if (this.props.time > this.element.currentTime) {
-                this.seek(this.props.time);
-            }
+        this.props.setLoaded(true);
+
+        if (this.props.time > this.element.currentTime) {
+            this.seek(this.props.time);
         }
     }
 
-    onCanPlayThrough() {
-
-    }
-
     onDurationChange() {
-        this.props.setDuration(this.element.duration);
-        this.props.onDurationChange();
+        if (!this.mounted) {
+            return;
+        }
+
+        const duration = this.element.duration;
+
+        if (Number.isFinite(duration)) {
+            this.props.setDuration(duration);
+            this.props.onDurationChange();
+        }
     }
 
     onEnded() {
+        if (!this.mounted) {
+            return;
+        }
+
         this.props.end();
         this.props.onEnded();
     }
 
-    onError(error) {
-        console.error(error);
+    onError(event) {
+        console.error(event);
+
+        if (this.mounted) {
+            this.props.setLoaded(false);
+            this.props.videoError(this.props.name || this.props.src);
+        }
     }
 
-    render(){
+    render() {
         const { src, preload } = this.props;
 
         return (
@@ -162,12 +192,12 @@ export default class Video extends Component {
                 onLoadStart={this.onLoadStart}
                 onProgress={this.props.onProgress}
                 onCanPlay={this.onCanPlay}
-                onCanPlayThrough={this.onCanPlayThrough}
                 onDurationChange={this.onDurationChange}
                 onTimeUpdate={this.props.onTimeUpdate}
                 onPlay={this.props.onPlayed}
                 onPause={this.props.onPaused}
                 onEnded={this.onEnded}
+                onError={this.onError}
             >
                 <Subtitles />
             </video>

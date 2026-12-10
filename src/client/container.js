@@ -2,6 +2,7 @@ import { Container } from '@elao/container.js';
 import createStore from '@client/store';
 import DropHandler from '@client/service/DropHandler';
 import SubtitleConverter from '@client/service/SubtitleConverter';
+import TokenRegistry from '@client/service/TokenRegistry';
 import Router from '@client/navigation/Router';
 import Api from '@client/service/Api';
 import Youtube from '@client/service/Youtube';
@@ -24,7 +25,8 @@ container.registerParameter('config:debug', process.env.NODE_ENV === 'developmen
 container.registerCallback('store', createStore, ['config:debug']);
 
 // Services:
-container.registerService('drop-handler', DropHandler, ['store', 'converter', 'youtube']);
+container.registerService('tokens', TokenRegistry);
+container.registerService('drop-handler', DropHandler, ['store', 'converter', 'youtube', 'tokens']);
 container.registerService('converter', SubtitleConverter);
 container.registerService('router', Router, ['store']);
 container.registerService('api', Api, ['config:host', 'config:protocol']);

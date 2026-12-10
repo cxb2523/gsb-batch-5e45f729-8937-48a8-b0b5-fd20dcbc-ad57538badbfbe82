@@ -9,6 +9,7 @@ class Subtitles extends Component {
             PropTypes.shape({
                 url: PropTypes.string,
                 label: PropTypes.string,
+                generation: PropTypes.number,
             })
         ).isRequired,
     };
@@ -20,10 +21,10 @@ class Subtitles extends Component {
     }
 
     renderSubtitle(subtitle, index) {
-        const { label, url } = subtitle;
+        const { label, url, generation } = subtitle;
         const active = index === this.props.current;
 
-        return <track key={url} src={url} label={label} default={active} kind="subtitles" />;
+        return <track key={`${generation}-${url}`} src={url} label={label} default={active} kind="subtitles" />;
     }
 
     render() {

@@ -11,20 +11,42 @@ export default class SubtitleConverter {
         '$1.vtt',
     ];
 
-    srtFileToVttFile(file, callback) {
+    /**
+     * Convert a local SRT file into a VTT File.
+     *
+     * @param {File} file
+     * @param {Function} onSuccess Receives the converted VTT File.
+     * @param {Function} onError   Receives the read/convert error.
+     */
+    srtFileToVttFile(file, onSuccess, onError) {
         this.readFromFile(
             file,
-            content => callback(this.convertToVtt(content, file.name)),
-            error => callback(error)
+            content => this.handleResult(() => this.convertToVtt(content, file.name), onSuccess, onError),
+            onError
         );
     }
 
-    srtUrlToVttFile(url, callback) {
+    /**
+     * Convert a remote SRT url into a VTT File.
+     *
+     * @param {String} url
+     * @param {Function} onSuccess Receives the converted VTT File.
+     * @param {Function} onError   Receives the request/convert error.
+     */
+    srtUrlToVttFile(url, onSuccess, onError) {
         new GetRequest(
             url,
-            content => callback(this.convertToVtt(content, url)),
-            error => callback(error)
+            content => this.handleResult(() => this.convertToVtt(content, url), onSuccess, onError),
+            onError
         );
+    }
+
+    handleResult(convert, onSuccess, onError) {
+        try {
+            onSuccess(convert());
+        } catch (error) {
+            onError(error);
+        }
     }
 
     convertToVtt(content, filename) {

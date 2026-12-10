@@ -1,5 +1,13 @@
 import { connect } from 'react-redux';
-import { setLoaded, setAuthorized, setDuration, setName, end } from '@client/store/player';
+import {
+    setLoaded,
+    setAuthorized,
+    setDuration,
+    setName,
+    end,
+    videoError,
+    clearError,
+} from '@client/store/player';
 import VideoComponent from '@client/components/video/Video';
 import YoutubeVideoComponent from '@client/components/video/YoutubeVideo';
 
@@ -7,10 +15,12 @@ export default function Wrapper(Component) {
     return connect(
         state => ({
             src: state.player.url,
+            generation: state.player.generation,
             playing: state.player.playing,
             time: state.player.time,
             authorized: state.player.authorized,
             loaded: state.player.loaded,
+            name: state.player.name,
             volume: state.options.volume,
         }),
         dispatch => ({
@@ -19,6 +29,8 @@ export default function Wrapper(Component) {
             setAuthorized: authorized => dispatch(setAuthorized(authorized)),
             setName: name => dispatch(setName(name)),
             end: () => dispatch(end()),
+            videoError: label => dispatch(videoError(label)),
+            clearError: kind => dispatch(clearError(kind)),
         }),
         null,
         { forwardRef: true }
