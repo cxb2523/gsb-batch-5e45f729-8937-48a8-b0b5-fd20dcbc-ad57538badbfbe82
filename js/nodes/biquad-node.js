@@ -48,4 +48,13 @@ export class BiquadNodeUI extends DSPNode {
         this.initializeParams();
         this.computeHeight();
     }
+
+    onRemoved() {
+        if (this.node) {
+            try { this.node.disconnect(); } catch (e) { }
+            this.node = null;
+        }
+        if (this.inputs && this.inputs[0]) this.inputs[0].node = null;
+        if (this.outputs && this.outputs[0]) this.outputs[0].node = null;
+    }
 }

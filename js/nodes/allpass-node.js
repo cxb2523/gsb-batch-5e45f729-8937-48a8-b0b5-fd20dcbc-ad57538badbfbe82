@@ -180,10 +180,13 @@ export class AllpassNodeUI extends DSPNode {
 
     onRemoved() {
         if (this.workletNode) {
-            try { this.inputNode.disconnect(this.workletNode); } catch (e) { }
-            try { this.workletNode.disconnect(); } catch (e) { }
-            try { this.workletNode.port.postMessage({ type: 'reset' }); } catch (e) { }
+            const wn = this.workletNode;
             this.workletNode = null;
+            try { this.inputNode && this.inputNode.disconnect(wn); } catch (e) { }
+            try { wn.port.onmessage = null; } catch (e) { }
+            try { wn.port.postMessage({ type: 'reset' }); } catch (e) { }
+            try { wn.port.close(); } catch (e) { }
+            try { wn.disconnect(); } catch (e) { }
         }
         if (this.legacyGraph) {
             try { this.delay.disconnect(); } catch (e) { }
@@ -192,8 +195,11 @@ export class AllpassNodeUI extends DSPNode {
             try { this.sumIn.disconnect(); } catch (e) { }
             try { this.sumOut.disconnect(); } catch (e) { }
         }
-        try { this.inputNode.disconnect(); } catch (e) { }
-        try { this.outputNode.disconnect(); } catch (e) { }
+        try { this.inputNode && this.inputNode.disconnect(); } catch (e) { }
+        try { this.outputNode && this.outputNode.disconnect(); } catch (e) { }
+        if (this.inputs && this.inputs[0]) this.inputs[0].node = null;
+        if (this.outputs && this.outputs[0]) this.outputs[0].node = null;
+        this.context = null;
     }
 }
 

@@ -27,4 +27,17 @@ export class AdderNodeUI extends DSPNode {
         this.initializeParams();
         this.computeHeight();
     }
+
+    onRemoved() {
+        (this.inputGains || []).forEach(g => {
+            try { g.disconnect(); } catch (e) { }
+        });
+        if (this.sumGain) {
+            try { this.sumGain.disconnect(); } catch (e) { }
+            this.sumGain = null;
+        }
+        (this.inputs || []).forEach(inp => { if (inp) inp.node = null; });
+        if (this.outputs && this.outputs[0]) this.outputs[0].node = null;
+        this.inputGains = [];
+    }
 }

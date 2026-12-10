@@ -165,6 +165,24 @@ export class App {
         this.dynamicNodes = new Set();
         this.lastTickTime = performance.now();
 
+        // ---- Graph rebuild lifecycle ----
+        // Rebuilds are serialized through one chain and each request carries a
+        // monotonically increasing id. Only the newest request is allowed to
+        // commit a graph; queued/abandoned requests are skipped wholesale so
+        // a fast burst of preset switches can never leave an older graph (or
+        // its asynchronous worklet attachments) behind.
+        this._rebuildChain = Promise.resolve();
+        this._latestGraphRequest = 0;
+        this._graphEpoch = 0;
+        this._currentEpoch = 0;
+        // epoch -> Set<AudioNode> created while that generation was current.
+        // Used as a safety net to release every audio resource of a discarded
+        // graph even when an individual node misses its own cleanup.
+        this._resourceSets = new Map();
+        this._audioTrackingInstalled = false;
+        this._audioReadyPromise = null;
+        this.installAudioResourceTracking();
+
         this.resize();
         window.addEventListener('resize', () => this.resize());
         window.addEventListener('keydown', (e) => {
@@ -258,98 +276,411 @@ export class App {
         this.loop();
     }
 
-    async startAudio() {
-        if (this.audioCtx) {
-            if (this.audioCtx.state === 'suspended') await this.audioCtx.resume();
-            if (SampleHoldNodeUI.shouldUseWorklet(this.audioCtx)) {
+    // Single shared audio-start promise: concurrent callers (preset load,
+    // canvas gesture, mic node, toolbar) all wait on the same context and the
+    // one-time initialization of the startup nodes happens exactly once.
+    startAudio() {
+        if (this._audioReadyPromise) {
+            if (this.audioCtx && this.audioCtx.state === 'suspended') {
+                this.audioCtx.resume().catch(() => { });
+            }
+            return this._audioReadyPromise;
+        }
+
+        const ctx = new (window.AudioContext || window.webkitAudioContext)(
+            { latencyHint: 0.01 }
+        );
+        this.audioCtx = ctx;
+
+        console.log('Base Latency: ' + ctx.baseLatency);
+        console.log('Output Latency: ' + ctx.outputLatency);
+
+        AudioUtils.init(ctx);
+
+        // Nodes that already exist when the context is created (the startup
+        // output/source pair). Captured by reference; after the async worklet
+        // preloads we only initialize them if they are still the live graph,
+        // so a reset/rebuild that happened during startup cannot be resurrected.
+        const initialNodes = this.nodes.slice();
+
+        this._audioReadyPromise = (async () => {
+            if (ctx.state === 'suspended') {
                 try {
-                    await SampleHoldNodeUI.ensureWorklet(this.audioCtx);
+                    await ctx.resume();
+                } catch (err) {
+                    console.warn('AudioContext resume failed', err);
+                }
+            }
+            if (SampleHoldNodeUI.shouldUseWorklet(ctx)) {
+                try {
+                    await SampleHoldNodeUI.ensureWorklet(ctx);
                 } catch (err) {
                     console.error('Sample & Hold worklet preload failed', err);
                 }
             }
-            if (AllpassNodeUI.shouldUseWorklet(this.audioCtx)) {
+            if (AllpassNodeUI.shouldUseWorklet(ctx)) {
                 try {
-                    await AllpassNodeUI.ensureWorklet(this.audioCtx);
+                    await AllpassNodeUI.ensureWorklet(ctx);
                 } catch (err) {
                     console.error('Allpass worklet preload failed', err);
                 }
             }
-            return;
-        }
-        this.audioCtx = new (window.AudioContext || window.webkitAudioContext)(
-            { latencyHint: 0.01 }
-        );
+            initialNodes.forEach(n => {
+                if (this.nodes.includes(n) && !n._audioInitialized) {
+                    this.initNodeAudio(n, ctx);
+                }
+            });
+        })();
 
-        console.log('Base Latency: ' + this.audioCtx.baseLatency);
-        console.log('Output Latency: ' + this.audioCtx.outputLatency);
+        return this._audioReadyPromise;
+    }
 
-        AudioUtils.init(this.audioCtx);
-        if (SampleHoldNodeUI.shouldUseWorklet(this.audioCtx)) {
-            try {
-                await SampleHoldNodeUI.ensureWorklet(this.audioCtx);
-            } catch (err) {
-                console.error('Sample & Hold worklet preload failed', err);
-            }
+    // Initialize a node's audio graph through one guarded entry point so a
+    // node can never be initialized twice (which would duplicate its nodes
+    // and wet paths) and async initAudio implementations are observed.
+    initNodeAudio(node, ctx) {
+        if (!node || typeof node.initAudio !== 'function') return undefined;
+        if (node._audioInitialized) return undefined;
+        let result;
+        try {
+            result = node.initAudio(ctx || this.audioCtx);
+        } catch (err) {
+            console.error(`Node ${node.type || node.title || '?'} initAudio failed`, err);
+            return undefined;
         }
-        if (AllpassNodeUI.shouldUseWorklet(this.audioCtx)) {
-            try {
-                await AllpassNodeUI.ensureWorklet(this.audioCtx);
-            } catch (err) {
-                console.error('Allpass worklet preload failed', err);
-            }
+        node._audioInitialized = true;
+        if (result && typeof result.then === 'function') {
+            result.catch(err => console.error(`Node ${node.type || node.title || '?'} async init failed`, err));
         }
-        this.nodes.forEach(n => n.initAudio(this.audioCtx));
+        return result;
+    }
+
+    // Track every Web Audio object created by the shared context, tagged with
+    // the graph generation that owns it. This gives the rebuild teardown a
+    // deterministic release path independent of individual node cleanup and
+    // keeps the live AudioNode count (and the debug graph map) flat across
+    // dozens of rebuilds.
+    installAudioResourceTracking() {
+        if (this._audioTrackingInstalled || typeof window === 'undefined') return;
+        this._audioTrackingInstalled = true;
+        const app = this;
+
+        const track = (node) => {
+            if (!node) return node;
+            const epoch = app._currentEpoch || 0;
+            let set = app._resourceSets.get(epoch);
+            if (!set) {
+                set = new Set();
+                app._resourceSets.set(epoch, set);
+            }
+            set.add(node);
+            try { node.__dspGraphEpoch = epoch; } catch (e) { /* readonly-ish */ }
+            return node;
+        };
+        this._trackAudioNode = track;
+
+        try {
+            const proto = AudioContext.prototype;
+            const factoryNames = [
+                'createGain', 'createDelay', 'createBiquadFilter', 'createOscillator',
+                'createConstantSource', 'createAnalyser', 'createDynamicsCompressor',
+                'createWaveShaper', 'createStereoPanner', 'createChannelSplitter',
+                'createChannelMerger', 'createBufferSource', 'createMediaStreamSource',
+                'createScriptProcessor', 'createPanner', 'createConvolver'
+            ];
+            factoryNames.forEach(name => {
+                const orig = proto[name];
+                if (typeof orig !== 'function' || orig.__dspTracked) return;
+                const wrapped = function (...args) {
+                    return track(orig.apply(this, args));
+                };
+                wrapped.__dspTracked = true;
+                try {
+                    proto[name] = wrapped;
+                } catch (e) { /* prototype may be locked; node onRemoved still covers cleanup */ }
+            });
+        } catch (e) {
+            console.warn('Audio factory tracking unavailable', e);
+        }
+
+        try {
+            const OrigWorkletNode = window.AudioWorkletNode;
+            if (typeof OrigWorkletNode === 'function' && !OrigWorkletNode.__dspTracked) {
+                const WrappedWorkletNode = function (...args) {
+                    const node = new OrigWorkletNode(...args);
+                    return track(node);
+                };
+                WrappedWorkletNode.prototype = OrigWorkletNode.prototype;
+                WrappedWorkletNode.__dspTracked = true;
+                window.AudioWorkletNode = WrappedWorkletNode;
+            }
+        } catch (e) {
+            console.warn('AudioWorkletNode tracking unavailable', e);
+        }
+    }
+
+    // Fully release every AudioNode owned by a retired generation: stop
+    // sources, silence worklet ports and disconnect all edges (internal
+    // feedback loops included). Safe to call repeatedly.
+    _releaseEpochResources(epoch) {
+        const set = this._resourceSets.get(epoch);
+        if (!set) return;
+        for (const node of Array.from(set)) {
+            try {
+                if (typeof node.stop === 'function') {
+                    try { node.stop(); } catch (e) { /* already stopped */ }
+                }
+            } catch (e) { }
+            try {
+                if (node.port) {
+                    try { node.port.onmessage = null; } catch (e) { }
+                    try { node.port.close(); } catch (e) { }
+                }
+            } catch (e) { }
+            try { node.disconnect(); } catch (e) { }
+        }
+        set.clear();
+        this._resourceSets.delete(epoch);
+    }
+
+    // Diagnostic used by the verification harness / console: how many audio
+    // objects are still tracked per generation.
+    getAudioResourceStats() {
+        const epochs = [];
+        let total = 0;
+        this._resourceSets.forEach((set, epoch) => {
+            epochs.push({ epoch, nodes: set.size });
+            total += set.size;
+        });
+        let waEdges = 0;
+        if (typeof window.getWaGraph === 'function') {
+            try {
+                window.getWaGraph().forEach(dstSet => { waEdges += dstSet.size; });
+            } catch (e) { }
+        }
+        return {
+            currentEpoch: this._currentEpoch,
+            trackedNodes: total,
+            epochs,
+            appNodes: this.nodes.length,
+            connections: this.connections.length,
+            waEdges
+        };
     }
 
     reset() {
-        if (this.connections.length > 0) {
-            this.connections.forEach(c => this.disconnect(c));
-        }
+        // Invalidate any rebuild request still queued behind this Clear action.
+        this._latestGraphRequest += 1;
+        this._resetInteractionState();
+        this._teardownCurrentGraph();
+
+        // The default graph is a fresh generation so its resources are tracked
+        // and released independently.
+        this._graphEpoch += 1;
+        this._currentEpoch = this._graphEpoch;
+
+        const width = this.displayWidth || window.innerWidth;
+        const height = this.displayHeight || window.innerHeight;
+        this.addNode('output', width - 200, height / 2 - 50);
+        this.addNode('audio-source', 50, height / 2 - 100);
+        this.lastAudioSourceNode = this.nodes.find(n => n.type === 'audio-source' || n.type === 'sampler') || this.nodes[1];
+    }
+
+    // Clear all transient pointer/selection state and reset the view, matching
+    // the state a freshly loaded graph starts from.
+    _resetInteractionState() {
         this.clearSelection();
         this.draggingSelection = null;
         this.draggingAnchor = null;
+        this.draggingNode = null;
+        this.draggingCable = null;
+        this.draggingParam = null;
+        this.hoveredPort = null;
+        this.hoveredCable = null;
+        this.lassoStart = null;
+        this.lassoEnd = null;
         this.viewOffset.x = 0;
         this.viewOffset.y = 0;
         this.isPanning = false;
         this.panStart = null;
         this.panStartOffset = null;
-        this.canvas.style.cursor = 'default';
+        if (this.canvas) {
+            this.canvas.style.cursor = 'default';
+        }
+    }
+
+    // Tear down the live graph: modeled cables first (so modulation subscribers
+    // and WA edges are removed through the normal paths), then every node's
+    // own cleanup, then the generation resource sweep as a final guarantee.
+    _teardownCurrentGraph() {
+        this.connections.slice().forEach(c => {
+            try {
+                this.disconnect(c);
+            } catch (e) {
+                console.warn('Error disconnecting connection during rebuild', e);
+            }
+        });
         this.connections = [];
+
         this.nodes.forEach(n => {
             if (this.dynamicNodes.has(n)) this.unregisterDynamicNode(n);
-            if (typeof n.onRemoved === 'function') n.onRemoved();
+            n._disposed = true;
+            try {
+                if (typeof n.onRemoved === 'function') n.onRemoved();
+            } catch (err) {
+                console.error(`Node ${n.type || n.title || '?'} cleanup failed`, err);
+            }
         });
         this.dynamicNodes.clear();
         this.nodes = [];
+
+        this._releaseEpochResources(this._currentEpoch);
         this.activeSourceForLoad = null;
-        const width = this.displayWidth || window.innerWidth;
-        const height = this.displayHeight || window.innerHeight;
-        this.addNode('output', width - 200, height / 2 - 50);
-        this.addNode('audio-source', 50, height / 2 - 100);
-        this.lastAudioSourceNode = this.nodes[1];
+        this.selectedNodes.clear();
     }
 
     async loadPreset(name) {
         if (!name) return;
-        // Auto-start audio on preset load
-        if (!this.audioStarted) {
-            this.audioStarted = true;
-            await this.startAudio();
-        }
         const presetId = name.trim();
         if (!presetId) return;
+
+        // Mint the request id at click time so the LAST CLICK wins even if
+        // earlier preset fetches resolve later.
+        const requestId = this._beginGraphRequest();
+        this.audioStarted = true;
+        try {
+            await this.startAudio();
+        } catch (err) {
+            console.error('Audio engine start failed before preset load', err);
+        }
+
         try {
             const response = await fetch(`presets/${encodeURIComponent(presetId)}.json`, { cache: 'no-cache' });
             if (!response.ok) {
                 throw new Error(`HTTP ${response.status}`);
             }
             const data = await response.json();
-            await this.loadGraphFromData(data);
+            // A newer switch (or Clear) happened while this fetch was in flight.
+            if (requestId !== this._latestGraphRequest) {
+                console.log(`Preset "${presetId}" superseded before apply (request ${requestId}, latest ${this._latestGraphRequest})`);
+                return;
+            }
+            await this.loadGraphFromData(data, requestId);
         } catch (err) {
             console.error(`Failed to load preset "${presetId}"`, err);
             alert(`Unable to load preset: ${presetId}`);
         }
+    }
+
+    // All graph replacements go through this serialized, latest-wins entry.
+    // Returns a promise that resolves to { applied, superseded, ... } so
+    // callers (and tests) can await the exact commit they triggered.
+    loadGraphFromData(data, requestId) {
+        if (!data) return Promise.resolve({ applied: false, reason: 'empty-data' });
+        const id = (typeof requestId === 'number' && Number.isFinite(requestId))
+            ? requestId
+            : this._beginGraphRequest();
+
+        const job = this._rebuildChain.then(() => this._commitGraph(data, id));
+        // Keep the queue itself rejection-free; the returned job still rejects
+        // to the caller for explicit error handling.
+        this._rebuildChain = job.catch(() => { });
+        return job;
+    }
+
+    _beginGraphRequest() {
+        this._latestGraphRequest += 1;
+        return this._latestGraphRequest;
+    }
+
+    // Serialized commit: only the newest request reaches this point with a
+    // matching id. The actual replacement is one synchronous critical section
+    // (node construction + wiring), so the render loop and input handlers can
+    // never observe a half-built graph.
+    async _commitGraph(data, requestId) {
+        await this.startAudio();
+
+        if (requestId !== this._latestGraphRequest) {
+            console.log(`Graph request ${requestId} superseded by ${this._latestGraphRequest}; skipping rebuild`);
+            return { applied: false, superseded: true, requestId, latest: this._latestGraphRequest };
+        }
+
+        try {
+            this._resetInteractionState();
+            this._teardownCurrentGraph();
+
+            // New generation for the graph about to be built; all audio nodes
+            // created below are tagged with this epoch.
+            this._graphEpoch += 1;
+            this._currentEpoch = this._graphEpoch;
+
+            const nodeMap = await this._buildGraphNodes(data, requestId);
+            this._wireGraphConnections(data, nodeMap);
+
+            const sources = this.nodes.filter(n => n.type === 'audio-source' || n.type === 'sampler');
+            if (sources.length > 0) {
+                this.lastAudioSourceNode = sources[0];
+            }
+
+            console.log(`Graph committed (request ${requestId}, epoch ${this._currentEpoch}): ${this.nodes.length} nodes, ${this.connections.length} connections`);
+            return {
+                applied: true,
+                requestId,
+                epoch: this._currentEpoch,
+                nodeCount: this.nodes.length,
+                connectionCount: this.connections.length
+            };
+        } catch (err) {
+            console.error('Graph rebuild failed', err);
+            return { applied: false, error: String(err && err.message || err), requestId };
+        }
+    }
+
+    async _buildGraphNodes(data, requestId) {
+        const nodeMap = {};
+        for (const nData of (data.nodes || [])) {
+            if (!nData || !nData.type) continue;
+            const node = this.createNodeInstance(nData.type, nData.x, nData.y);
+            node.id = nData.id || crypto.randomUUID();
+            node._graphRequest = requestId;
+
+            // Awaiting lets nodes with async initAudio (e.g. envelope follower
+            // worklet) finish their audio graph before cables are wired.
+            await this.initNodeAudio(node, this.audioCtx);
+
+            if (nData.extra) {
+                node.restoreExtraData(nData.extra);
+            }
+
+            if (Array.isArray(nData.params)) {
+                nData.params.forEach((val, i) => {
+                    if (node.params && node.params[i]) {
+                        this.setNodeParam(node, i, val);
+                    }
+                });
+            }
+
+            if (typeof node.computeHeight === 'function') {
+                node.computeHeight();
+            }
+
+            this.nodes.push(node);
+            nodeMap[node.id] = node;
+        }
+        return nodeMap;
+    }
+
+    _wireGraphConnections(data, nodeMap) {
+        (data.connections || []).forEach(c => {
+            if (!c) return;
+            const from = nodeMap[c.fromNodeId];
+            const to = nodeMap[c.toNodeId];
+            if (from && to) {
+                this.connect(from, c.fromPort, to, c.toPort, c.kind || 'audio', c.mode);
+            } else {
+                console.warn('Skipping connection with missing endpoint', c);
+            }
+        });
     }
 
     // Helper to set params by index
@@ -480,78 +811,6 @@ export class App {
 
     /* SAVE / LOAD SYSTEM */
 
-    async loadGraphFromData(data) {
-        if (!data) return;
-
-        await this.startAudio();
-
-        this.connections.forEach(c => this.disconnect(c));
-        this.connections = [];
-        this.nodes.forEach(n => {
-            if (this.dynamicNodes.has(n)) this.unregisterDynamicNode(n);
-            if (typeof n.onRemoved === 'function') n.onRemoved();
-        });
-        this.dynamicNodes.clear();
-        this.nodes = [];
-        this.activeSourceForLoad = null;
-        this.clearSelection();
-        this.draggingSelection = null;
-        this.draggingAnchor = null;
-        this.draggingNode = null;
-        this.draggingCable = null;
-        this.draggingParam = null;
-        this.hoveredPort = null;
-        if (this.viewOffset) {
-            this.viewOffset.x = 0;
-            this.viewOffset.y = 0;
-        }
-        this.isPanning = false;
-        if (this.canvas) {
-            this.canvas.style.cursor = 'default';
-        }
-
-        const nodeMap = {};
-        (data.nodes || []).forEach(nData => {
-            if (!nData || !nData.type) return;
-            const node = this.createNodeInstance(nData.type, nData.x, nData.y);
-            node.id = nData.id || crypto.randomUUID();
-            node.initAudio(this.audioCtx);
-
-            if (nData.extra) {
-                node.restoreExtraData(nData.extra);
-            }
-
-            if (Array.isArray(nData.params)) {
-                nData.params.forEach((val, i) => {
-                    if (node.params && node.params[i]) {
-                        this.setNodeParam(node, i, val);
-                    }
-                });
-            }
-
-            if (typeof node.computeHeight === 'function') {
-                node.computeHeight();
-            }
-
-            this.nodes.push(node);
-            nodeMap[node.id] = node;
-        });
-
-        (data.connections || []).forEach(c => {
-            if (!c) return;
-            const from = nodeMap[c.fromNodeId];
-            const to = nodeMap[c.toNodeId];
-            if (from && to) {
-                this.connect(from, c.fromPort, to, c.toPort, c.kind || 'audio', c.mode);
-            }
-        });
-
-        const sources = this.nodes.filter(n => n.type === 'audio-source' || n.type === 'sampler');
-        if (sources.length > 0) {
-            this.lastAudioSourceNode = sources[0];
-        }
-    }
-
     saveGraph() {
         const data = {
             nodes: this.nodes.map(n => n.getSnapshot()),
@@ -575,6 +834,7 @@ export class App {
     loadGraph(input) {
         const file = input.files[0];
         if (!file) return;
+        this.audioStarted = true;
         const reader = new FileReader();
         reader.onload = async (e) => {
             try {
@@ -608,7 +868,7 @@ export class App {
         y = Math.round(y / 20) * 20;
 
         const n = this.createNodeInstance(type, x, y);
-        if (this.audioCtx) n.initAudio(this.audioCtx);
+        if (this.audioCtx) this.initNodeAudio(n, this.audioCtx);
         this.nodes.push(n);
         if (type === 'audio-source' || type === 'sampler' || type === 'synth') this.lastAudioSourceNode = n;
         console.log(`finished adding node ID: ${n.id}`);
@@ -655,8 +915,24 @@ export class App {
     deleteNode(node) {
         console.log(`Deleting node ID: ${node.id}`);
         if (node.type === 'output') return; // Keep output
+
+        // Disconnect every modeled cable first, while the node's port AudioNodes
+        // are still referenced by its inputs/outputs descriptors.
+        this.connections = this.connections.filter(c => {
+            if (c.fromNode === node || c.toNode === node) {
+                try { this.disconnect(c); } catch (e) { }
+                return false;
+            }
+            return true;
+        });
+
         if (this.dynamicNodes.has(node)) this.unregisterDynamicNode(node);
-        if (typeof node.onRemoved === 'function') node.onRemoved();
+        node._disposed = true;
+        try {
+            if (typeof node.onRemoved === 'function') node.onRemoved();
+        } catch (err) {
+            console.error(`Node ${node.type || node.title || '?'} removal failed`, err);
+        }
         if (this.activeSourceForLoad === node) this.activeSourceForLoad = null;
         if (this.selectedNodes.has(node)) {
             this.selectedNodes.delete(node);
@@ -673,13 +949,6 @@ export class App {
             }
         }
 
-        this.connections = this.connections.filter(c => {
-            if (c.fromNode === node || c.toNode === node) {
-                this.disconnect(c);
-                return false;
-            }
-            return true;
-        });
         this.nodes = this.nodes.filter(n => n !== node);
         console.log(`Deleted node ID: ${node.id}`);
     }

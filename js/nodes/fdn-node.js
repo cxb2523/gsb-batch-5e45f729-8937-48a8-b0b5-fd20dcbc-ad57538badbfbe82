@@ -206,4 +206,36 @@ export class FDNNodeUI extends DSPNode {
         const now = ctx.currentTime;
         this.lfoGains.forEach(gn => gn.gain.setTargetAtTime(depth, now, 0.02));
     }
+
+    onRemoved() {
+        // Stop the per-tap modulation oscillators and sever every internal
+        // feedback/modulation edge so the FDN's delay network and tails are
+        // fully released on rebuild or node deletion.
+        (this.lfos || []).forEach(osc => {
+            try { osc.stop(); } catch (e) { }
+            try { osc.disconnect(); } catch (e) { }
+        });
+        const nodes = [
+            this.inputGain, this.outputMixer, this.matrixSum,
+            ...(this.delays || []),
+            ...(this.feedbackGains || []),
+            ...(this.dampers || []),
+            ...(this.lfoGains || [])
+        ];
+        nodes.forEach(n => {
+            if (n) {
+                try { n.disconnect(); } catch (e) { }
+            }
+        });
+        if (this.inputs && this.inputs[0]) this.inputs[0].node = null;
+        if (this.outputs && this.outputs[0]) this.outputs[0].node = null;
+        this.lfos = [];
+        this.lfoGains = [];
+        this.delays = [];
+        this.feedbackGains = [];
+        this.dampers = [];
+        this.inputGain = null;
+        this.outputMixer = null;
+        this.matrixSum = null;
+    }
 }

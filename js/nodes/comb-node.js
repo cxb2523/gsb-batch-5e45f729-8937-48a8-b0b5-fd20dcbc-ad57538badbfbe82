@@ -92,4 +92,22 @@ export class CombNodeUI extends DSPNode {
 
         this.dampFilter.frequency.setTargetAtTime(frequency, ctx.currentTime, 0.02);
     }
+
+    onRemoved() {
+        // Tear down the internal feedback loop explicitly; the graph editor
+        // only tracks external cables, so without this the delay/filter/
+        // feedback cycle (and its buffered tail) survives the node.
+        [this.inputGain, this.output, this.delay, this.feedbackGain, this.dampFilter].forEach(n => {
+            if (n) {
+                try { n.disconnect(); } catch (e) { }
+            }
+        });
+        if (this.inputs && this.inputs[0]) this.inputs[0].node = null;
+        if (this.outputs && this.outputs[0]) this.outputs[0].node = null;
+        this.inputGain = null;
+        this.output = null;
+        this.delay = null;
+        this.feedbackGain = null;
+        this.dampFilter = null;
+    }
 }

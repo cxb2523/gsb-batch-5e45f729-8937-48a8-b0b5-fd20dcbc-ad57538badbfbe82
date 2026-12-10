@@ -23,4 +23,17 @@ export class MixerNodeUI extends DSPNode {
         this.initializeParams();
         this.computeHeight();
     }
+
+    onRemoved() {
+        (this.gains || []).forEach(g => {
+            try { g.disconnect(); } catch (e) { }
+        });
+        if (this.outNode) {
+            try { this.outNode.disconnect(); } catch (e) { }
+            this.outNode = null;
+        }
+        (this.inputs || []).forEach((inp, i) => { if (inp) inp.node = null; });
+        if (this.outputs && this.outputs[0]) this.outputs[0].node = null;
+        this.gains = [];
+    }
 }

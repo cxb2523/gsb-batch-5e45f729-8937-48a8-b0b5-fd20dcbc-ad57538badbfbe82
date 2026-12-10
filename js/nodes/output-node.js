@@ -30,4 +30,22 @@ export class OutputNode extends DSPNode {
 
         this.inputs[0].node = this.analyser;
     }
+
+    onRemoved() {
+        // The output node owns the only path to ctx.destination. Without this
+        // cleanup every rebuilt graph would leave an analyser + limiter chain
+        // wired to the destination, accumulating audio objects across loads.
+        if (this.analyser) {
+            try { this.analyser.disconnect(); } catch (e) { }
+            this.analyser = null;
+        }
+        if (this.limiter) {
+            try { this.limiter.disconnect(); } catch (e) { }
+            this.limiter = null;
+        }
+        if (this.inputs && this.inputs[0]) {
+            this.inputs[0].node = null;
+        }
+        this.visualData = null;
+    }
 }

@@ -22,6 +22,11 @@ export class PitchShiftNodeUI extends DSPNode {
         this.deferredInit = false;
         this.latencySamples = 0;
         this._bypassCleanupTimer = null;
+        // Lifecycle guards: every asynchronous worklet callback carries an
+        // attach token and refuses to touch a node that was removed or
+        // superseded by a newer graph rebuild.
+        this._disposed = false;
+        this._attachToken = 0;
 
         this.fftSize = PitchShiftNodeUI.defaultFFTSize;
         this.overlap = PitchShiftNodeUI.defaultOverlap;
@@ -82,8 +87,14 @@ export class PitchShiftNodeUI extends DSPNode {
         this.initializeParams();
         this.computeHeight();
 
+        this._disposed = false;
+        this._attachToken += 1;
+
+        // Align the dry delay to the nominal processing latency up front, using
+        // an exact value rather than a ramp from zero; the worklet's reported
+        // latency then re-applies the same (actual) number once it is ready.
         this.latencySamples = this.estimateLatency(this.fftSize, this.overlap);
-        this.updateDryDelay(ctx);
+        this.applyDryLatency(this.latencySamples, ctx);
         this.updateMix(ctx);
 
         this.prepareWorklet(ctx);
@@ -144,12 +155,42 @@ export class PitchShiftNodeUI extends DSPNode {
         }
     }
 
-    updateDryDelay(ctx) {
+    // Set the dry delay to the exact processing latency (in samples). The
+    // value is applied immediately instead of being ramped from zero, so the
+    // dry/wet alignment is stable as soon as the graph is rebuilt and does
+    // not depend on the timing of the worklet's latency message.
+    applyDryLatency(samples, ctx) {
         if (!this.dryDelay) return;
         const context = ctx || this.context;
         if (!context) return;
-        const seconds = Math.min(0.9, Math.max(0, this.latencySamples / context.sampleRate));
-        this.dryDelay.delayTime.setTargetAtTime(seconds, context.currentTime, 0.02);
+        const numeric = Number(samples);
+        if (!Number.isFinite(numeric)) return;
+        const seconds = Math.min(0.9, Math.max(0, numeric / (context.sampleRate || 44100)));
+        this.latencySamples = Math.max(0, Math.round(numeric));
+        const param = this.dryDelay.delayTime;
+        try {
+            param.cancelScheduledValues(context.currentTime);
+            param.value = seconds;
+        } catch (e) {
+            try { param.setValueAtTime(seconds, context.currentTime); } catch (e2) { param.value = seconds; }
+        }
+    }
+
+    // Backwards-compatible name for any external callers.
+    updateDryDelay(ctx) {
+        this.applyDryLatency(this.latencySamples, ctx);
+    }
+
+    // True only while this node instance still owns the given context and its
+    // attach token is current. Used to invalidate asynchronous worklet
+    // attachments belonging to abandoned rebuilds. Note: this must NOT check
+    // app.nodes membership, because the synchronous ready-worklet attach runs
+    // inside initAudio(), before the node is pushed into app.nodes.
+    isAttachable(ctx, token) {
+        if (this._disposed || !this.context || this.context !== ctx) return false;
+        if (typeof token === 'number' && token !== this._attachToken) return false;
+        if (this.workletNode) return false;
+        return true;
     }
 
     prepareWorklet(ctx) {
@@ -158,9 +199,10 @@ export class PitchShiftNodeUI extends DSPNode {
             return;
         }
 
+        const token = this._attachToken;
         const attachIfReady = () => {
-            if (this.audioCtxActive(ctx) && !this.workletNode) {
-                this.attachWorklet(ctx);
+            if (this.isAttachable(ctx, token)) {
+                this.attachWorklet(ctx, token);
             }
         };
 
@@ -177,18 +219,22 @@ export class PitchShiftNodeUI extends DSPNode {
             })
             .catch((err) => {
                 this.deferredInit = false;
+                if (this._disposed || this.context !== ctx) return;
                 PitchShiftNodeUI.markUnsupported(ctx);
                 console.error('Pitch shifter worklet load failed', err);
             });
     }
 
     audioCtxActive(ctx) {
-        return !!this.context && this.context === ctx;
+        return !!this.context && this.context === ctx && !this._disposed;
     }
 
-    attachWorklet(ctx) {
+    attachWorklet(ctx, token) {
+        if (!this.isAttachable(ctx, token)) return;
+
+        let workletNode;
         try {
-            this.workletNode = new AudioWorkletNode(ctx, 'hq-pitch-shifter', {
+            workletNode = new AudioWorkletNode(ctx, 'hq-pitch-shifter', {
                 numberOfInputs: 1,
                 numberOfOutputs: 1,
                 outputChannelCount: [2],
@@ -207,53 +253,80 @@ export class PitchShiftNodeUI extends DSPNode {
             return;
         }
 
-        this.inputGain.connect(this.workletNode);
-        this.workletNode.connect(this.wetGain);
+        this.workletNode = workletNode;
+
+        // Bind the message handler before any wiring/messages can be missed and
+        // make sure a late latency report from a superseded node is ignored.
+        workletNode.port.onmessage = (event) => {
+            if (this._disposed || token !== this._attachToken || this.workletNode !== workletNode) return;
+            this.handleWorkletMessage(event && event.data);
+        };
+
+        try {
+            this.inputGain.connect(workletNode);
+            workletNode.connect(this.wetGain);
+        } catch (err) {
+            console.error('Pitch shifter worklet wiring failed', err);
+            try { workletNode.disconnect(); } catch (e) { }
+            this.workletNode = null;
+            return;
+        }
 
         if (this.bypassGain) {
-            const fadeEnd = ctx.currentTime + 0.05;
-            this.bypassGain.gain.setValueAtTime(this.bypassGain.gain.value, ctx.currentTime);
-            this.bypassGain.gain.linearRampToValueAtTime(0, fadeEnd);
+            const bypass = this.bypassGain;
+            try {
+                const fadeEnd = ctx.currentTime + 0.05;
+                bypass.gain.cancelScheduledValues(ctx.currentTime);
+                bypass.gain.setValueAtTime(Math.max(0, bypass.gain.value), ctx.currentTime);
+                bypass.gain.linearRampToValueAtTime(0, fadeEnd);
+            } catch (e) { }
             if (this._bypassCleanupTimer) {
                 clearTimeout(this._bypassCleanupTimer);
             }
             this._bypassCleanupTimer = setTimeout(() => {
-                if (!this.audioCtxActive(ctx) || !this.bypassGain) return;
-                try { this.inputGain.disconnect(this.bypassGain); } catch (e) { }
-                try { this.bypassGain.disconnect(); } catch (e) { }
-                this.bypassGain = null;
+                this._bypassCleanupTimer = null;
+                if (this._disposed || token !== this._attachToken || !this.bypassGain || this.bypassGain !== bypass) return;
+                try { this.inputGain.disconnect(bypass); } catch (e) { }
+                try { bypass.disconnect(); } catch (e) { }
+                if (this.bypassGain === bypass) this.bypassGain = null;
             }, 80);
         }
 
         this.updatePitchParam(ctx);
+        // Re-assert the alignment with the nominal latency for this exact
+        // processor configuration; the processor's latency message refines it.
+        this.applyDryLatency(this.estimateLatency(this.fftSize, this.overlap), ctx);
         this.sendConfiguration();
-
-        this.workletNode.port.onmessage = (event) => {
-            this.handleWorkletMessage(event.data);
-        };
     }
 
     sendConfiguration() {
         if (!this.workletNode) return;
-        this.workletNode.port.postMessage({
-            type: 'configure',
-            fftSize: this.fftSize,
-            overlap: this.overlap
-        });
+        try {
+            this.workletNode.port.postMessage({
+                type: 'configure',
+                fftSize: this.fftSize,
+                overlap: this.overlap
+            });
+        } catch (e) { }
     }
 
     handleWorkletMessage(data) {
         if (!data || typeof data !== 'object') return;
         if (data.type === 'latency') {
             const samples = Number(data.samples);
-            if (Number.isFinite(samples)) {
-                this.latencySamples = samples;
-                this.updateDryDelay();
+            if (Number.isFinite(samples) && samples >= 0) {
+                // This report comes from the worklet instance currently wired
+                // into this node; apply its actual processing delay exactly.
+                this.applyDryLatency(samples, this.context);
             }
         }
     }
 
     onRemoved() {
+        // Invalidate every pending asynchronous attach/callback first.
+        this._disposed = true;
+        this._attachToken += 1;
+
         if (this._bypassCleanupTimer) {
             clearTimeout(this._bypassCleanupTimer);
             this._bypassCleanupTimer = null;
@@ -262,32 +335,24 @@ export class PitchShiftNodeUI extends DSPNode {
         this.deferredInit = false;
 
         if (this.workletNode) {
-            try { this.workletNode.port.postMessage({ type: 'reset' }); } catch (e) { }
-            try { this.workletNode.port.onmessage = null; } catch (e) { }
-            try { this.workletNode.disconnect(); } catch (e) { }
+            const node = this.workletNode;
+            this.workletNode = null;
+            try { node.port.onmessage = null; } catch (e) { }
+            try { node.port.postMessage({ type: 'reset' }); } catch (e) { }
+            try { node.port.close(); } catch (e) { }
+            try { node.disconnect(); } catch (e) { }
         }
-        this.workletNode = null;
 
         if (this.bypassGain) {
             try { this.bypassGain.disconnect(); } catch (e) { }
             this.bypassGain = null;
         }
 
-        if (this.inputGain) {
-            try { this.inputGain.disconnect(); } catch (e) { }
-        }
-        if (this.dryDelay) {
-            try { this.dryDelay.disconnect(); } catch (e) { }
-        }
-        if (this.dryGain) {
-            try { this.dryGain.disconnect(); } catch (e) { }
-        }
-        if (this.wetGain) {
-            try { this.wetGain.disconnect(); } catch (e) { }
-        }
-        if (this.outputGain) {
-            try { this.outputGain.disconnect(); } catch (e) { }
-        }
+        [this.inputGain, this.dryDelay, this.dryGain, this.wetGain, this.outputGain].forEach(n => {
+            if (n) {
+                try { n.disconnect(); } catch (e) { }
+            }
+        });
 
         this.inputGain = null;
         this.outputGain = null;
