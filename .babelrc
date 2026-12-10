@@ -1,0 +1,18 @@
+{
+	"env": {
+		"test": {
+			"presets": ["@babel/env"]
+		}
+	},
+	"presets": [
+		[
+			"@babel/env",
+			{
+				"modules": false
+			}
+		]
+	],
+	"plugins": [
+		"transform-class-properties"
+	]
+}
