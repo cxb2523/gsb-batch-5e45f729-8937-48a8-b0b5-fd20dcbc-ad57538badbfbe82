@@ -22,6 +22,19 @@ import type {
 } from './types.js';
 
 /**
+ * Creates an abort error compatible with both DOMException and plain Error hosts.
+ */
+const createAbortError = (): Error => {
+  if (typeof DOMException === 'function') {
+    return new DOMException('CDG load was aborted.', 'AbortError');
+  }
+
+  const error = new Error('CDG load was aborted.');
+  error.name = 'AbortError';
+  return error;
+};
+
+/**
  * CDGPlayer executes instruction packets and keeps frame advancement in sync
  * with the audio timeline supplied by the host runtime.
  */
@@ -101,13 +114,19 @@ export class CDGPlayer {
 
   /**
    * Asynchronously parses and loads CD+G data in chunks to avoid long main-thread blocks.
+   *
+   * When a `signal` is supplied and aborts mid-parse, this method rejects without
+   * replacing the currently loaded instruction stream, so a superseded load cannot
+   * overwrite a newer track.
    */
   async loadAsync({
     data,
     chunkPackets = DEFAULT_ASYNC_PARSE_CHUNK_PACKETS,
+    signal,
   }: {
     data: ByteLike;
     chunkPackets?: number;
+    signal?: AbortSignal;
   }): Promise<CDGPlayer> {
     const parser = new CDGParser();
     const parsedInstructions: CdgInstructionLike[] = [];
@@ -115,6 +134,10 @@ export class CDGPlayer {
     let packetsSinceYield = 0;
 
     for (let offset = 0; offset < data.length; offset += PACKET_SIZE) {
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
+
       parsedInstructions.push(parser.parseInstruction({ bytes: data, offset }));
       packetsSinceYield += 1;
 
@@ -122,6 +145,10 @@ export class CDGPlayer {
         packetsSinceYield = 0;
         await yieldToEventLoop();
       }
+    }
+
+    if (signal?.aborted) {
+      throw createAbortError();
     }
 
     this.instructions = parsedInstructions;

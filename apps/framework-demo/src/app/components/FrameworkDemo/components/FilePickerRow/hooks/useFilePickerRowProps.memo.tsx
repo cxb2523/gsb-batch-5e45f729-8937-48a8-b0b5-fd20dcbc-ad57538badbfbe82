@@ -1,5 +1,6 @@
 import { useCallback } from 'react';
 import type { ChangeEvent } from 'react';
+import { isLoadAbortError } from '@cxing/media-player';
 import useFrameworkDemoContext from '../../../hooks/useFrameworkDemo.context';
 
 const VIDEO_EXTENSION_TO_MIME: Record<string, string> = {
@@ -124,6 +125,11 @@ function useFilePickerRowProps(): FilePickerRowResolvedProps {
 
         showStatusMessage('Track loaded.');
       } catch (errorValue: unknown) {
+        // A newer selection superseded this load; the winner owns the UI.
+        if (isLoadAbortError({ errorValue })) {
+          return;
+        }
+
         // Keep status user-friendly while preserving details through Error.message.
         const message =
           errorValue instanceof Error

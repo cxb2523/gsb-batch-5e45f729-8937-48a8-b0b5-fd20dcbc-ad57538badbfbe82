@@ -28,6 +28,8 @@ const {
 
 vi.mock('@cxing/media-player', () => ({
   createPlayer: createPlayerMock,
+  isLoadAbortError: ({ errorValue }: { errorValue: unknown }) =>
+    errorValue instanceof Error && errorValue.name === 'AbortError',
 }));
 
 vi.mock('@cxing/media-playback-controls', () => ({
@@ -456,6 +458,76 @@ describe('AppElement', () => {
     expect(status?.textContent).toBe('Load failed: Broken zip');
     expect(shell?.classList.contains('show-player')).toBe(true);
     expect(shell?.classList.contains('has-track')).toBe(false);
+    expect(input.value).toBe('');
+
+    document.body.removeChild(app);
+  });
+
+  it('ignores a superseded load rejection instead of showing a failure', async () => {
+    const abortError = new Error('Player load was superseded.');
+    abortError.name = 'AbortError';
+
+    const player = {
+      addEventListener: vi.fn(),
+      getState: vi.fn(() => ({ status: 'loading' })),
+      load: vi.fn(async () => {
+        throw abortError;
+      }),
+      stop: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const model = {
+      subscribe: vi.fn(() => vi.fn()),
+      togglePlayPause: vi.fn(async () => undefined),
+      dispose: vi.fn(),
+    };
+    const controlDisposers = Array.from({ length: 7 }, () => ({
+      dispose: vi.fn(),
+    }));
+
+    createPlayerMock.mockReturnValue(player);
+    createControlsModelMock.mockReturnValue(model);
+    createPlayPauseControlMock.mockReturnValue(controlDisposers[0]);
+    createCurrentTimeDisplayMock.mockReturnValue(controlDisposers[1]);
+    createProgressControlMock.mockReturnValue(controlDisposers[2]);
+    createDurationDisplayMock.mockReturnValue(controlDisposers[3]);
+    createVolumeControlMock.mockReturnValue(controlDisposers[4]);
+    createTempoControlMock.mockReturnValue(controlDisposers[5]);
+    createKeyControlMock.mockReturnValue(controlDisposers[6]);
+
+    registerAppElement();
+
+    const app = document.createElement('cdgplayer-demo-app') as AppElement;
+    document.body.appendChild(app);
+
+    const input = app.querySelector<HTMLInputElement>('#track-input');
+    const status = app.querySelector<HTMLElement>('[data-role="status"]');
+    const shell = app.querySelector<HTMLElement>('[data-role="app-shell"]');
+    const file = new File(['zip-content'], 'replacement.zip', {
+      type: 'application/zip',
+    });
+
+    if (!input) {
+      throw new Error('Expected file input to exist.');
+    }
+
+    Object.defineProperty(input, 'files', {
+      configurable: true,
+      value: {
+        item: (index: number) => (index === 0 ? file : null),
+        length: 1,
+        0: file,
+      },
+    });
+
+    input.dispatchEvent(new Event('change'));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // The newer request owns the UI; an aborted load must not flip to error.
+    expect(status?.textContent).toBe('Loading track...');
+    expect(shell?.classList.contains('has-track')).toBe(false);
+    expect(shell?.classList.contains('has-video')).toBe(false);
     expect(input.value).toBe('');
 
     document.body.removeChild(app);

@@ -57,6 +57,7 @@ const instructions = parser.parseInstructions({ bytes: cdgBytes });
 
 - `@cxing/media-player` is the recommended package for most app integrations.
 - `@cxing/media-parser-cdg` is intentionally lower-level and best for custom runtimes/tooling.
+- `CDGPlayer.loadAsync({ data, signal })` accepts an optional `AbortSignal`. When it aborts mid-parse, the promise rejects with an `AbortError` and the previously loaded instruction stream is left untouched, so a superseded parse cannot overwrite a newer track.
 
 ## Docs
 

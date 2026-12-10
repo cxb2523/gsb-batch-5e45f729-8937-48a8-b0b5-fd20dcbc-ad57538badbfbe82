@@ -1,6 +1,6 @@
 import './app.element.css';
 import { createScopedLogger } from '@cxing/logger';
-import { createPlayer, type CdgPlayer } from '@cxing/media-player';
+import { createPlayer, isLoadAbortError, type CdgPlayer } from '@cxing/media-player';
 import {
   createControlsModel,
   createCurrentTimeDisplay,
@@ -573,6 +573,16 @@ export class AppElement extends HTMLElement {
             this.setStatusMessage('Track loaded.');
           })
           .catch((errorValue: unknown) => {
+            // A superseded load is expected when the user switches songs quickly;
+            // the newer request owns the UI, so ignore this rejection.
+            if (isLoadAbortError({ errorValue })) {
+              logger.debug({
+                message: 'player.load aborted by newer request',
+                fileName: selectedFile.name,
+              });
+              return;
+            }
+
             // Show a user-facing status, but keep detailed error info in debug logs.
             const message =
               errorValue instanceof Error

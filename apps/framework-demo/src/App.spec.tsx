@@ -14,6 +14,8 @@ const { createPlayerMock, createControlsModelMock } = vi.hoisted(() => ({
 
 vi.mock('@cxing/media-player', () => ({
   createPlayer: createPlayerMock,
+  isLoadAbortError: ({ errorValue }: { errorValue: unknown }) =>
+    errorValue instanceof Error && errorValue.name === 'AbortError',
 }));
 
 vi.mock('@cxing/media-playback-controls', () => ({

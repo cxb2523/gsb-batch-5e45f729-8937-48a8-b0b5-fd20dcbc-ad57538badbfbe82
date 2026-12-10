@@ -53,6 +53,29 @@ player.addEventListener('statechange', () => {
 - Failure paths use `error()` severity and are not hidden behind debug gating.
 - `statechange` is the primary state event; load failures dispatch `error` with `detail.errorValue`.
 
+## Track Switching Contract
+
+`load()` is newest-request-wins. The following guarantees apply to audio-only,
+graphics (CDG) + audio, and video tracks alike:
+
+- Starting a new `load()` stops the outgoing song before any payload work runs:
+  audio playback pauses, CDG frame scheduling stops, progress resets to zero,
+  the rendered graphics frame is cleared, and the stage element not used by the
+  new track (audio vs. video) is paused with its `src` removed.
+- The outgoing track's temporary object URL is revoked, so old media cannot be
+  replayed or keep memory alive.
+- A superseded in-flight load rejects with an `AbortError`. Its continuation
+  never applies state, never swaps media elements, and never creates new
+  resources; only the newest request may present a track.
+- `dispose()` aborts in-flight loads. A loader that resolves afterwards is a
+  no-op, so it cannot touch state, the DOM, or re-acquire resources.
+- A failed attachment (unsupported/undecodable video, aborted signal, loader
+  error) rolls back any partially bound URL and media source and leaves the
+  player in a retryable `error` state. A later `load()` still works normally.
+
+Use `isLoadAbortError({ errorValue })` to distinguish superseded/aborted loads
+from real failures when updating UI.
+
 ## Public Constants And Functions
 
 The following utility functions are publicly exported from `@cxing/media-player`.
@@ -61,6 +84,7 @@ The following utility functions are publicly exported from `@cxing/media-player`
 
 - `asMilliseconds({ seconds })`
 - `canElementPlayMimeType({ media, mimeType })`
+- `isLoadAbortError({ errorValue })`
 
 ## Common Mistakes
 
@@ -69,6 +93,7 @@ The following utility functions are publicly exported from `@cxing/media-player`
 - Updating your UI from stale references instead of reading `player.getState()` on events.
 - Treating `setPlaybackRate` as primary in new code; use `setTempo` first.
 - Assuming every `.mp4` file is browser-compatible; older codecs such as MPEG-4 Part 2 (`mp4v`) may load audio while failing video decode.
+- Treating an `AbortError` from a superseded `load()` as a user-facing failure; use `isLoadAbortError` and ignore it instead.
 
 ## Cross References
 

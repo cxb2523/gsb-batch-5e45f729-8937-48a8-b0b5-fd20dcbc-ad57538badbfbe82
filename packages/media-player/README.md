@@ -71,6 +71,46 @@ player.setPitchSemitones({ value: -2 });
 - A container can look supported and still fail decode; the player performs extra runtime checks for video metadata and decoded dimensions.
 - Always call `dispose()` on teardown.
 
+## Track Switching And Cleanup
+
+`load()` follows "newest request wins" semantics, so quickly switching songs
+never leaves a stale track playing or rendered:
+
+- Starting a new `load()` immediately stops and detaches the previous song:
+  its audio, stage video, graphics frame, and progress are cleared before the
+  new payload is prepared.
+- The previous song's temporary object URL and idle media sources are revoked,
+  and the other media element (audio vs. video) is deactivated with its source
+  removed.
+- Any in-flight load that is superseded by a newer one rejects with an
+  `AbortError` and is ignored: it cannot overwrite the winner's state, render
+  frames, or re-create resources.
+- If a load fails (unsupported codec, undecodable video, aborted signal), the
+  player returns to a retryable `error` state with no dangling URL or half-bound
+  media, so another `load()` can succeed immediately.
+- `dispose()` aborts any in-flight load; a late-resolving loader can no longer
+  mutate state, the DOM, or allocate new resources.
+
+Use `isLoadAbortError` to distinguish superseded/aborted loads from real
+failures when updating UI:
+
+```ts
+import { isLoadAbortError } from '@cxing/media-player';
+
+try {
+  await player.load({ input: { kind: 'file', file } });
+} catch (errorValue) {
+  if (isLoadAbortError({ errorValue })) {
+    // A newer selection took over; keep the current UI as-is.
+    return;
+  }
+  showLoadFailure(errorValue);
+}
+```
+
+Passing `loaderOptions.signal` is also supported; aborting it stops the load,
+releases resources, and rejects with the same abort shape.
+
 ## Public Constants And Functions
 
 Only the utility functions below are exported from `@cxing/media-player`.
@@ -79,6 +119,7 @@ Only the utility functions below are exported from `@cxing/media-player`.
 
 - `asMilliseconds({ seconds })`
 - `canElementPlayMimeType({ media, mimeType })`
+- `isLoadAbortError({ errorValue })`
 
 ## Docs
 

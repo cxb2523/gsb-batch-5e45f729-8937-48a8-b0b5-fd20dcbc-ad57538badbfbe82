@@ -155,6 +155,46 @@ describe('Framework demo components', () => {
     expect(exportPerfArtifact).toHaveBeenCalledOnce();
   });
 
+  it('ignores a superseded load rejection instead of reporting a failure', async () => {
+    const showStatusMessage = vi.fn();
+    const abortError = new Error('Player load was superseded.');
+    abortError.name = 'AbortError';
+    const player = {
+      stop: vi.fn(),
+      load: vi.fn(async () => {
+        throw abortError;
+      }),
+    };
+
+    mockUseFrameworkDemoContext.mockReturnValue(
+      createContextValue({
+        player,
+        showStatusMessage,
+      }),
+    );
+
+    render(<FilePickerRow />);
+
+    const input = screen.getByLabelText(
+      'Select media or karaoke zip (audio/*, video/*, .zip)',
+    );
+    const file = new File(['zip-content'], 'replacement.zip', {
+      type: 'application/zip',
+    });
+
+    await act(async () => {
+      fireEvent.change(input, { target: { files: [file] } });
+    });
+
+    // The newer selection owns the UI; the aborted load stays quiet.
+    expect(showStatusMessage).toHaveBeenCalledWith('Loading track...');
+    expect(
+      showStatusMessage.mock.calls.some((call) =>
+        String(call[0]).startsWith('Load failed:'),
+      ),
+    ).toBe(false);
+  });
+
   it('renders playing stage metadata/hud and forwards transport/settings actions', () => {
     const togglePlayPause = vi.fn(async () => undefined);
     const seekPercent = vi.fn();

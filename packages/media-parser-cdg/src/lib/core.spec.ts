@@ -191,6 +191,99 @@ describe('CDGPlayer', () => {
     vi.useRealTimers();
   });
 
+  it('aborts a chunked async load without replacing the current instructions', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(performance, 'now').mockReturnValue(0);
+    const context = {
+      hOffset: 0,
+      vOffset: 0,
+      keyColor: null,
+      backgroundColor: null,
+      borderColor: null,
+      memoryColor: null,
+      clut: [],
+      pixels: [],
+      buffer: [],
+      canvas: {} as HTMLCanvasElement,
+      ctx: {} as CanvasRenderingContext2D,
+      imageData: {
+        data: new Uint8ClampedArray(0),
+        width: 0,
+        height: 0,
+      } as ImageData,
+      setPixel: () => undefined,
+      getPixel: () => 0,
+      setCLUTEntry: () => undefined,
+      reset: () => undefined,
+      renderFrame: () => undefined,
+    } satisfies CdgRenderContext;
+
+    const player = new CDGPlayer({ context });
+    const existingInstructions = [{ execute: () => undefined }];
+    player.instructions = existingInstructions;
+    player.pc = 0;
+
+    const controller = new AbortController();
+    const bytes = new Uint8Array(PACKET_SIZE * 300);
+    const loadPromise = player.loadAsync({
+      data: bytes,
+      chunkPackets: 1,
+      signal: controller.signal,
+    });
+    // Attach the rejection expectation before flushing timers so Vitest never
+    // observes an unhandled rejection from the aborted parse.
+    const rejectionAssertion = expect(loadPromise).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+
+    controller.abort();
+    await vi.runAllTimersAsync();
+    await rejectionAssertion;
+
+    // The aborted load must not overwrite the already-loaded instruction stream.
+    expect(player.instructions).toBe(existingInstructions);
+
+    vi.useRealTimers();
+  });
+
+  it('rejects immediately when an already-aborted signal is supplied', async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    const player = new CDGPlayer({
+      context: {
+        hOffset: 0,
+        vOffset: 0,
+        keyColor: null,
+        backgroundColor: null,
+        borderColor: null,
+        memoryColor: null,
+        clut: [],
+        pixels: [],
+        buffer: [],
+        canvas: {} as HTMLCanvasElement,
+        ctx: {} as CanvasRenderingContext2D,
+        imageData: {
+          data: new Uint8ClampedArray(0),
+          width: 0,
+          height: 0,
+        } as ImageData,
+        setPixel: () => undefined,
+        getPixel: () => 0,
+        setCLUTEntry: () => undefined,
+        reset: () => undefined,
+        renderFrame: () => undefined,
+      } satisfies CdgRenderContext,
+    });
+
+    await expect(
+      player.loadAsync({
+        data: new Uint8Array(PACKET_SIZE),
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
   it('steps and fast-forwards instruction stream, then stops at end', () => {
     const context = {
       hOffset: 0,
