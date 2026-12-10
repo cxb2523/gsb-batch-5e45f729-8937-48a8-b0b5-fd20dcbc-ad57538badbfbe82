@@ -14,6 +14,7 @@ const TESTS = [
   'src/main/stem-files.test.ts',
   'src/renderer/src/stem-layout.test.ts',
   'src/worklet/deck-processor.test.ts',
+  'src/worklet/deck-processor-live.test.ts',
   'src/renderer/src/camelot.test.ts',
   'src/renderer/src/stem-queue.test.ts'
 ]

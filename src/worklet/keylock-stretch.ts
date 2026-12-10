@@ -61,9 +61,13 @@ export class KeylockStretch {
   }
 
   /** Restart from new audio: the first `primeLength` input samples are the
-   *  history up to the read head. Output is valid from the next `process`. */
+   *  history up to the read head. Output is valid from the next `process`.
+   *  `_reset` clears the streaming state left by whatever the stretcher was
+   *  doing before (idle tails, probe blocks): `_seek` alone crossfades from
+   *  that stale position, replaying a slice of already-played audio. */
   prime(tempo: number, semitones: number): void {
     this.wasm._setTransposeSemitones(semitones, TONALITY_HZ / this.sampleRate)
+    this.wasm._reset()
     this.wasm._seek(this.primeLength, tempo)
   }
 

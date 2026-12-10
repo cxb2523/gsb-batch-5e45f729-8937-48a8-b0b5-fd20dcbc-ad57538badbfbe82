@@ -10,6 +10,9 @@ declare module 'virtual:signalsmith-core' {
     _inputLatency(): number
     _outputLatency(): number
     _setTransposeSemitones(semitones: number, tonalityLimit: number): void
+    /** Clears the streaming state (kept config), so the next `seek` starts
+     *  clean instead of crossfading from the stale position. */
+    _reset(): void
     /** Prime with `inputSamples` of history from the input buffers, so output is valid at once. */
     _seek(inputSamples: number, playbackRate: number): void
     _process(inputSamples: number, outputSamples: number): void

@@ -130,10 +130,12 @@ export class DeckEngine {
     })
     this.dryDelay = ctx.createDelay(Math.max(1, stretchLatencySeconds + 0.1))
     this.dryDelay.delayTime.value = stretchLatencySeconds
+    // Both correction taps start silent: the vocal only reaches them while
+    // autotune is enabled (the deck routes the vocal stem to them then).
     this.wetGain = ctx.createGain()
-    this.wetGain.gain.value = this.autotuneSettings.mix
+    this.wetGain.gain.value = 0
     this.dryGain = ctx.createGain()
-    this.dryGain.gain.value = 1 - this.autotuneSettings.mix
+    this.dryGain.gain.value = 0
     this.trim = ctx.createGain()
     this.eqLow = ctx.createBiquadFilter()
     this.eqLow.type = 'lowshelf'
@@ -295,11 +297,7 @@ export class DeckEngine {
     this.autotuneSettings = { ...this.autotuneSettings, ...settings }
     this.autotune.port.postMessage({ type: 'settings', settings })
     if (settings.mix !== undefined) {
-      const mix = Math.max(0, Math.min(1, settings.mix))
-      this.autotuneSettings.mix = mix
-      const now = this.ctx.currentTime
-      this.wetGain.gain.setTargetAtTime(mix, now, 0.01)
-      this.dryGain.gain.setTargetAtTime(1 - mix, now, 0.01)
+      this.autotuneSettings.mix = Math.max(0, Math.min(1, settings.mix))
     }
     if (settings.enabled !== undefined) {
       this.node.port.postMessage({
@@ -307,6 +305,16 @@ export class DeckEngine {
         enabled: settings.enabled,
         leadSamples: this.vocalLeadSamples
       })
+    }
+    if (settings.mix !== undefined || settings.enabled !== undefined) {
+      // While disabled, both taps must be silent: the stretch node keeps
+      // draining its latency buffer after the deck stops feeding it, and an
+      // open tap would replay the vocal a second time, a latency behind the
+      // main mix.
+      const { enabled, mix } = this.autotuneSettings
+      const now = this.ctx.currentTime
+      this.wetGain.gain.setTargetAtTime(enabled ? mix : 0, now, 0.015)
+      this.dryGain.gain.setTargetAtTime(enabled ? 1 - mix : 0, now, 0.015)
     }
     if (
       settings.formant !== undefined &&

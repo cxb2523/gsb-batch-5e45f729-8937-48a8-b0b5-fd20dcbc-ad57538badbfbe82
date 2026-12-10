@@ -72,6 +72,9 @@ class DeckProcessor extends AudioWorkletProcessor {
   private keylock = false
   private vocalRoute = false
   private vocalLeadSamples = 0
+  /** Requested vocal routing, applied on the next transition block so the
+   *  vocal never jumps between outputs mid-block. */
+  private pendingRoute: { enabled: boolean; leadSamples: number } | null = null
   /** One entry per loaded stem; sized on load (a track can have up to 9). */
   private stemGains: number[] = []
   private smoothedGains: number[] = []
@@ -117,6 +120,7 @@ class DeckProcessor extends AudioWorkletProcessor {
         // A new track starts with every stem audible — otherwise stems muted
         // on the previous track stay silent while the UI shows them active.
         this.resetStemGains()
+        this.applyPendingRoute()
         this.resetStretch()
         this.postPosition(true)
         break
@@ -127,6 +131,7 @@ class DeckProcessor extends AudioWorkletProcessor {
         this.position = 0
         this.reportPos = 0
         this.resetStemGains()
+        this.applyPendingRoute()
         this.resetStretch()
         break
       case 'play':
@@ -170,7 +175,9 @@ class DeckProcessor extends AudioWorkletProcessor {
           // rather than jumping the read heads.
           const change = this.stretch.lead(msg.value) - this.stretch.lead(this.tempo)
           this.owed += change
-          this.owedVocal += change + this.vocalLeadSamples * (msg.value - this.tempo)
+          const vocal = this.stretchVocal ?? this.stretch
+          this.owedVocal +=
+            vocal.lead(msg.value) - vocal.lead(this.tempo) + this.vocalLeadSamples * (msg.value - this.tempo)
         }
         this.tempo = msg.value
         break
@@ -178,28 +185,18 @@ class DeckProcessor extends AudioWorkletProcessor {
         this.pitchSemitones = msg.semitones
         break
       case 'keylock':
+        // Just record the intent: process() notices the mode change and runs
+        // the crossfaded transition. Touching the read heads here would
+        // corrupt the old path's farewell block.
         this.keylock = msg.enabled
-        // Continue from what the listener is hearing, not the read head
-        this.position = this.reportPos
-        this.resetStretch()
         break
       case 'vocalRoute':
         {
-          const routeChanged = this.vocalRoute !== msg.enabled
-          const nextLeadSamples = Number.isFinite(msg.leadSamples)
-            ? Math.max(0, msg.leadSamples)
-            : 0
-          const leadChanged = this.vocalLeadSamples !== nextLeadSamples
-          this.vocalRoute = msg.enabled
-          this.vocalLeadSamples = nextLeadSamples
-          if (!routeChanged && !leadChanged) break
-          // The stretcher may hold audio from the old routing: rebuild from
-          // the audible point so both pipelines start aligned. (The direct
-          // path reads the vocal ahead on the fly.)
-          if (this.stretching) {
-            this.position = this.reportPos
-            this.resetStretch()
-          }
+          const leadSamples = Number.isFinite(msg.leadSamples) ? Math.max(0, msg.leadSamples) : 0
+          const sameAsApplied = msg.enabled === this.vocalRoute && leadSamples === this.vocalLeadSamples
+          // Latest request wins: toggling back before the next block cancels
+          // the move entirely, so rapid flipping converges to the last state.
+          this.pendingRoute = sameAsApplied ? null : { enabled: msg.enabled, leadSamples }
         }
         break
       case 'stemGain':
@@ -217,6 +214,15 @@ class DeckProcessor extends AudioWorkletProcessor {
   private resetStemGains(): void {
     this.stemGains = new Array<number>(this.stems.length).fill(1)
     this.smoothedGains = new Array<number>(this.stems.length).fill(1)
+  }
+
+  /** Take the requested vocal routing now: from the silence of load/unload,
+   *  or inside the transition crossfade after the old configuration's block. */
+  private applyPendingRoute(): void {
+    if (!this.pendingRoute) return
+    this.vocalRoute = this.pendingRoute.enabled
+    this.vocalLeadSamples = this.pendingRoute.leadSamples
+    this.pendingRoute = null
   }
 
   /** Re-place the read heads from the audible position before the next stretched block. */
@@ -382,7 +388,7 @@ class DeckProcessor extends AudioWorkletProcessor {
     }
 
     const wants = this.wantsStretch()
-    if (wants === this.stretching) {
+    if (wants === this.stretching && this.pendingRoute === null) {
       if (wants) this.renderStretch(left, right, vocalLeft, vocalRight, numFrames, false)
       else this.renderDirect(left, right, vocalLeft, vocalRight, numFrames, false)
     } else {
@@ -393,9 +399,11 @@ class DeckProcessor extends AudioWorkletProcessor {
   }
 
   /**
-   * Change between direct and stretched playback without a click: render the
-   * old path one block ahead (then undo its effect on the play position),
-   * render the new path from the same point, and crossfade between them.
+   * Change the playback configuration without a click: render the old
+   * configuration one block ahead (then undo its effect on the transport),
+   * render the new configuration from the same point, and crossfade between
+   * them. Covers both the direct/stretched mode switch and vocal-route
+   * (autotune) changes, which re-route stems between the outputs.
    */
   private switchPath(
     stretch: boolean,
@@ -411,12 +419,23 @@ class DeckProcessor extends AudioWorkletProcessor {
     oldVR.fill(0)
     const audible = this.reportPos
     const gains = this.smoothedGains.slice()
+    const positionVocal = this.positionVocal
+    const owed = this.owed
+    const owedVocal = this.owedVocal
     if (this.stretching) this.renderStretch(oldL, oldR, oldVL, oldVR, frames, true)
     else this.renderDirect(oldL, oldR, oldVL, oldVR, frames, true)
+    // The probe block only exists for the crossfade: undo every side effect
+    // it had on the transport, so the new configuration starts exactly where
+    // the listener is.
     this.reportPos = audible
     this.position = audible
+    this.positionVocal = positionVocal
+    this.owed = owed
+    this.owedVocal = owedVocal
     this.smoothedGains = gains
 
+    // Only now may the new configuration take effect.
+    this.applyPendingRoute()
     this.stretching = stretch
     if (stretch) this.needsPrime = true
     const playing = stretch
