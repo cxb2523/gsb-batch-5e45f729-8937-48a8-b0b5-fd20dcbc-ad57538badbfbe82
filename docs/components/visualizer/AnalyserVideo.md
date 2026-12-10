@@ -31,3 +31,9 @@ const playerConfig = {
 | `dim`          | Number  | Dimming multiplier applied to each pixel value.      |
 | `debug`        | Boolean | Enables canvas-based visual debugging.               |
 | `analyseTimer` | Number  | Delay between analysis iterations (in milliseconds). |
+
+## Behavior
+
+- Analysis is only active when the current engine supports video analysis and the loaded media is a video. Audio-only media and engines without a video surface are never sampled.
+- Frames are only grabbed when the video element exposes a valid resolution. A transient failure (e.g. a frame that is not decodable yet) is logged once and does not disable the analyser, so it recovers automatically.
+- Media events are subscribed exactly once for the lifetime of the component, so play/pause cycles and engine switches cannot accumulate listeners.

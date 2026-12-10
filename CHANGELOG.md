@@ -6,6 +6,17 @@ This project adheres to [Semantic Versioning](https://semver.org) and follows th
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- **VisualizerAmbient**: The ambient glow now stays in sync with the visible picture in all common situations.
+    - Seeking or jumping while paused immediately samples the new frame and smoothly converges to it instead of keeping the pre-seek color.
+    - Returning from Picture-in-Picture, fullscreen or casting resumes updates automatically and realigns to the current frame; overlapping display states no longer re-enable the visualizer prematurely.
+    - Setting the opacity to zero now fully stops frame grabbing and rendering, and raising it again restores the glow aligned to the current frame without stale or black colors.
+    - Audio-only media no longer attempts to grab video frames, and a transient frame grab failure no longer disables the analyser permanently.
+    - Event subscriptions and loops are registered once and no longer accumulate across repeated seeks or display state changes.
+
 ## [1.4.0] - 2026-09-07
 
 ### Added

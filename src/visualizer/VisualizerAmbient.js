@@ -14,10 +14,23 @@ import { extend, isString } from '../../lib/util/object.js';
  * @requires lib/util/math
  * @augments module:src/visualizer/AnalyserVideo
  * @author   Frank Kudermann - alphanull
- * @version  1.1.1
+ * @version  1.2.0
  * @license  MIT
  */
 export default class VisualizerAmbient extends AnalyserVideo {
+
+    /**
+     * Number of render frames used to smoothly converge to a newly sampled frame while paused.
+     * At ~60fps this corresponds to roughly 1.5 seconds of transition.
+     * @type {number}
+     */
+    static #BURST_FRAMES = 90;
+
+    /**
+     * Interpolation factor used while converging to a new frame during a paused seek burst.
+     * @type {number}
+     */
+    static #BURST_LERP = 0.12;
 
     /**
      * Configuration options for the VisualizerAmbient component.
@@ -77,7 +90,7 @@ export default class VisualizerAmbient extends AnalyserVideo {
 
     /**
      * Pixel data from the current analysis frame.
-     * @type {ImageData}
+     * @type {ImageData|boolean}
      */
     #pixelData;
 
@@ -88,10 +101,23 @@ export default class VisualizerAmbient extends AnalyserVideo {
     #prevPixelData;
 
     /**
-     * Render Loop Instance, used for updating the scrubber.
+     * Render Loop Instance, used for updating the ambient glow.
      * @type {module:lib/util/Looper}
      */
     #renderLoop;
+
+    /**
+     * Set of active display-state reasons that hide the player surface (e.g. 'pip', 'airplay', 'chromecast', 'fullscreen').
+     * Using a set prevents one mode's exit from re-enabling the visualizer while another mode is still active.
+     * @type {Set<string>}
+     */
+    #displayModes = new Set();
+
+    /**
+     * Remaining render frames of the convergence burst used while paused.
+     * @type {number}
+     */
+    #burstTicks = 0;
 
     /**
      * Creates an instance of the VisualizerAmbient component.
@@ -116,7 +142,7 @@ export default class VisualizerAmbient extends AnalyserVideo {
         }, config);
 
         const attachNode = document.querySelector(configExt.selector);
-        if (!attachNode) throw new Error(`[VisualizerAmbient] provided selector: ${config.selector} yielded no match.`);
+        if (!attachNode) throw new Error(`[VisualizerAmbient] provided selector: ${configExt.selector} yielded no match.`);
 
         super(player, configExt, apiKey); // Call the parent class constructor with the extended configuration.
 
@@ -188,23 +214,81 @@ export default class VisualizerAmbient extends AnalyserVideo {
 
         this.#scaleCtx = this.#scaleCanvas.getContext('2d', { alpha: false });
 
-        // NOTE: This methods are explicitly bound with .bind(this) to guarantee the correct this context in subclasses,
-        // allowing overrides and super.method() calls to work reliably.
+        // NOTE: These subscriptions are registered exactly once and never re-created, so repeated display
+        // state changes or seeks cannot accumulate listeners. Handlers only reconcile the internal state.
         this.#subscriptions = [
-            ['media/enterpictureinpicture', this.stopLoop.bind(this)],
-            ['media/leavepictureinpicture', this.startLoop.bind(this)],
-            ['airplay/start', this.stopLoop.bind(this)],
-            ['airplay/stop', this.startLoop.bind(this)],
-            ['chromecast/start', this.stopLoop.bind(this)],
-            ['chromecast/stop', this.startLoop.bind(this)],
-            ['fullscreen/enter', this.disable.bind(this)],
-            ['fullscreen/leave', this.enable.bind(this)]
+            ['media/enterpictureinpicture', () => this.#setDisplayMode('pip', false)],
+            ['media/leavepictureinpicture', () => this.#setDisplayMode('pip', true)],
+            ['airplay/start', () => this.#setDisplayMode('airplay', false)],
+            ['airplay/stop', () => this.#setDisplayMode('airplay', true)],
+            ['chromecast/start', () => this.#setDisplayMode('chromecast', false)],
+            ['chromecast/stop', () => this.#setDisplayMode('chromecast', true)],
+            ['fullscreen/enter', () => this.#setDisplayMode('fullscreen', false)],
+            ['fullscreen/leave', () => this.#setDisplayMode('fullscreen', true)]
         ].map(([event, handler]) => player.subscribe(event, handler));
+
+        this.#applyVisibility();
 
     }
 
     /**
-     * Starts the ambient visualizer render loop.
+     * Decides whether the visualizer should actually be sampling and drawing right now.
+     * @returns {boolean} `true` if video analysis is active, the surface is displayed and opacity is above zero.
+     */
+    #isVisible() {
+
+        return this.isEnabled() && this.#displayModes.size === 0 && Number(this.#config.opacity) > 0;
+
+    }
+
+    /**
+     * Toggles the visibility class of the ambient wrapper based on the current state.
+     */
+    #applyVisibility() {
+
+        this.#dom?.wrapper?.classList.toggle('is-visible', this.#isVisible());
+
+    }
+
+    /**
+     * Updates a display state reason and resumes or suspends the loops accordingly.
+     * @param {string}  mode     The display mode, e.g. 'pip', 'airplay', 'chromecast' or 'fullscreen'.
+     * @param {boolean} visible  Whether the player surface is visible again after the given mode ended.
+     */
+    #setDisplayMode(mode, visible) {
+
+        const wasVisible = this.#displayModes.size === 0;
+
+        if (visible) this.#displayModes.delete(mode);
+        else this.#displayModes.add(mode);
+
+        const isVisible = this.#displayModes.size === 0;
+
+        if (wasVisible === isVisible) return;
+
+        if (isVisible) this.#resume();
+        else this.stopLoop();
+
+        this.#applyVisibility();
+
+    }
+
+    /**
+     * Resumes updating: restarts the loops and, while paused, aligns the glow with the currently visible frame.
+     */
+    #resume() {
+
+        if (!this.#isVisible()) return;
+
+        // Restart the loops and sample the currently visible frame immediately, so a display state
+        // change (PiP, fullscreen, casting) never leaves a frozen glow or stale colors behind.
+        this.startLoop();
+        this.refresh();
+
+    }
+
+    /**
+     * Starts the ambient visualizer render loop and the underlying analysis loop.
      * @override
      * @listens module:src/casting/ChromeCast#chromecast/stop
      * @listens module:src/casting/AirPlay#airplay/stop
@@ -212,15 +296,27 @@ export default class VisualizerAmbient extends AnalyserVideo {
      */
     startLoop() {
 
-        if (this.#player.getState('media.paused') /* || !this.#enabled */) return;
+        if (!this.#isVisible()) {
+            super.stopLoop();
+            this.#renderLoop?.stop();
+            return;
+        }
+
+        if (this.#player.getState('media.paused') !== false) {
+            // Paused: no frame grabbing, only allow an already scheduled convergence burst to render.
+            super.stopLoop();
+            if (this.#burstTicks > 0) this.#renderLoop?.start();
+            else this.#renderLoop?.stop();
+            return;
+        }
 
         super.startLoop();
-        this.#renderLoop.start();
+        this.#renderLoop?.start();
 
     }
 
     /**
-     * Stops the ambient visualizer render loop.
+     * Stops the ambient visualizer render loop and the underlying analysis loop.
      * @override
      * @listens module:src/casting/ChromeCast#chromecast/start
      * @listens module:src/casting/AirPlay#airplay/start
@@ -229,46 +325,79 @@ export default class VisualizerAmbient extends AnalyserVideo {
     stopLoop() {
 
         super.stopLoop();
-        this.#renderLoop.stop();
+        this.#burstTicks = 0;
+        this.#renderLoop?.stop();
 
     }
 
     /**
-     * Performs one iteration of the analysis loop and schedules the next.
+     * Performs one iteration of the analysis loop and stores the resulting pixel data.
      * @override
      */
     analyseLoop() {
 
-        this.#pixelData = super.analyseLoop();
+        const data = super.analyseLoop();
+
+        if (data?.width) this.#pixelData = data;
 
     }
 
     /**
-     * Refreshes the visualization immediately. Used when seeking.
+     * Refreshes the visualization immediately. Used when seeking or when resuming from a display state change.
      * @override
      * @listens module:src/core/Media#media/seeked
      * @listens module:src/core/Media#media/canplay
      */
     refresh() {
 
-        if (this.#player.getConfig('visualizerAmbient.opacity') === 0 || !this.#player.getState('media.paused')) return;
+        if (!this.#isVisible()) return false;
 
-        this.#pixelData = super.refresh();
-        // start some render iterations to get a smooth transition even when the video is paused
-        this.#renderLoop.start(20);
+        const data = super.refresh();
+
+        if (!data?.width) return false;
+
+        this.#pixelData = data;
+
+        if (this.#player.getState('media.paused') === false) {
+            // while playing, the running render loop will converge on its own
+            this.#renderLoop?.start();
+        } else {
+            // paused: run a short limited render burst so the glow smoothly converges to the new frame
+            this.#burstTicks = VisualizerAmbient.#BURST_FRAMES;
+            this.#renderLoop?.start();
+        }
+
+        return true;
 
     }
 
     /**
      * Renders the ambient visualization. Applies linear interpolation to smooth pixel data,
      * draws the processed image onto the scale canvas, and then draws the scaled image onto the render canvas.
-     * @param {number} [lr]  Interpolation factor for smoothing.
      */
-    #render = (lr = 1 - this.#config.smooth) => {
+    #render = () => {
 
-        if (!this.#pixelData?.width) return;
+        const playing = this.#player.getState('media.paused') === false;
+
+        this.#drawFrame(playing ? 1 - this.#config.smooth : VisualizerAmbient.#BURST_LERP);
+
+        if (!playing) {
+            this.#burstTicks -= 1;
+            if (this.#burstTicks <= 0) this.#renderLoop.stop();
+        }
+
+    };
+
+    /**
+     * Draws a single frame, interpolating the previous color buffer towards the current pixel data.
+     * @param {number} lr  Interpolation factor (0..1).
+     */
+    #drawFrame(lr) {
+
+        if (!this.#pixelData?.width || !this.#scaleCtx || !this.#renderCtx) return;
 
         const avgData = new ImageData(this.#pixelData.width, this.#pixelData.height);
+
         for (let i = 0; i < avgData.data.length; i += 1) {
             avgData.data[i] = lerp(this.#prevPixelData[i], this.#pixelData.data[i], lr);
         }
@@ -277,7 +406,25 @@ export default class VisualizerAmbient extends AnalyserVideo {
         this.#scaleCtx.putImageData(avgData, 0, 0);
         this.#renderCtx.drawImage(this.#scaleCanvas, 0, 0, this.#renderCanvas.width, this.#renderCanvas.height);
 
-    };
+    }
+
+    /**
+     * Samples the current frame once and draws it without any transition. Used to eliminate stale
+     * colors after the visualizer was off while the picture behind it may have changed.
+     */
+    #snapToCurrentFrame() {
+
+        if (!this.#isVisible()) return;
+
+        const data = super.refresh();
+
+        if (!data?.width) return;
+
+        this.#pixelData = data;
+        this.#prevPixelData = new Uint8ClampedArray(data.data);
+        this.#drawFrame(1);
+
+    }
 
     /**
      * Sets the ambient visualizer opacity.
@@ -285,44 +432,57 @@ export default class VisualizerAmbient extends AnalyserVideo {
      */
     #setOpacity = ({ target }) => {
 
-        const oldOpacity = this.#config.opacity,
+        const oldOpacity = Number(this.#config.opacity),
               newOpacity = Number(target.value);
 
         this.#config.opacity = this.#dom.renderCanvas.style.opacity = newOpacity;
         this.#player.setConfig({ visualizerAmbient: { opacity: newOpacity } });
-        this.#menu.slider.setAttribute('aria-valuetext', `${newOpacity * 100}%`);
+        this.#menu?.slider.setAttribute('aria-valuetext', `${newOpacity * 100}%`);
 
-        if (oldOpacity === 0 && newOpacity) {
-            this.#menu.slider.style.opacity = 1;
-            this.enable();
+        if (oldOpacity === 0 && newOpacity > 0) {
+            if (this.#menu) this.#menu.slider.style.opacity = 1;
+            this.#applyVisibility();
+            // align to the frame currently on screen so no stale color remains from before it was off
+            this.#snapToCurrentFrame();
             this.startLoop();
-        } else if (newOpacity === 0) {
-            this.disable();
+        } else if (newOpacity === 0 && oldOpacity > 0) {
+            // fully stop frame grabbing and drawing, nothing should keep running in the background
             this.stopLoop();
-            this.#menu.slider.style.opacity = 0.5;
+            this.#applyVisibility();
+            if (this.#menu) this.#menu.slider.style.opacity = 0.5;
         }
+
     };
 
     /**
-     * Enables the analyser and restarts the analysis loop if playback is ongoing.
+     * Enables the analyser and applies the visibility state.
+     * @override
      */
     enable() {
 
-        this.#dom.wrapper.classList.add('is-visible');
-        this.#menu?.mount();
+        const wasEnabled = this.isEnabled();
+
         super.enable();
+        this.#menu?.mount();
+        this.#applyVisibility();
+
+        // If analysis just became active again (e.g. back from a cast session or an audio item),
+        // the picture may have changed in the meantime - realign the glow with the visible frame.
+        if (!wasEnabled && this.isEnabled() && this.#player.getState('media.paused') !== false && this.#isVisible()) {
+            this.#snapToCurrentFrame();
+        }
 
     }
 
     /**
-     * Disables the analyser.
+     * Disables the analyser and applies the visibility state.
+     * @override
      */
     disable() {
 
-        this.#dom?.wrapper?.classList.remove('is-visible');
-        this.#menu?.unmount();
-        this.#renderLoop?.stop();
         super.disable();
+        this.#menu?.unmount();
+        this.#applyVisibility();
 
     }
 

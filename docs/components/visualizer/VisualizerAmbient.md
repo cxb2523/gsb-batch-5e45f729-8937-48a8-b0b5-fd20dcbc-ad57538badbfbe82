@@ -27,5 +27,12 @@ const playerConfig = {
 | `gridSize`     | Number | Number of grid cells per row and column.                     |
 | `gridScale`    | Number | Scaling factor applied to each grid cell.                    |
 | `smooth`       | Number | Interpolation factor for temporal smoothing of color transitions. |
-| `opacity`      | Number | Opacity value of the visualizer canvas (range: 0 to 1).      |
+| `opacity`      | Number | Opacity value of the visualizer canvas (range: 0 to 1). Setting it to `0` stops frame grabbing and rendering entirely. |
 | `analyseTimer` | Number | Delay between analysis iterations in milliseconds.           |
+
+## Behavior
+
+- The glow follows the currently visible frame. Seeking or jumping while paused samples the new frame immediately and transitions to it smoothly.
+- Entering Picture-in-Picture, fullscreen or a casting session suspends sampling and rendering. Leaving it resumes automatically and realigns the glow to the current frame. Overlapping display states are tracked independently, so leaving one mode does not re-enable the visualizer while another is still active.
+- Audio-only media never triggers video frame grabbing, and transient frame grab failures do not disable the analyser permanently.
+- Event subscriptions and loops are created once and do not accumulate across display state changes or repeated seeking.

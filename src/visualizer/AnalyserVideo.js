@@ -14,7 +14,7 @@ import DomSmith from '../../lib/dom/DomSmith.js';
  * @requires lib/util/Looper
  * @requires lib/dom/DomSmith
  * @author   Frank Kudermann - alphanull
- * @version  1.1.0
+ * @version  1.2.0
  * @license  MIT
  */
 export default class AnalyserVideo {
@@ -38,13 +38,14 @@ export default class AnalyserVideo {
     #player;
 
     /**
-     * Holds tokens of subscriptions (for this subclass only).
+     * Holds the subscription token for engine capability changes.
      * @type {number[]}
      */
     #subsEngine;
 
     /**
-     * Holds tokens of subscriptions (for this subclass only).
+     * Holds tokens of the runtime subscriptions (media/data events). Registered once and kept for the
+     * lifetime of the component to avoid accumulating subscribers on repeated state changes.
      * @type {number[]}
      */
     #subscriptions;
@@ -57,10 +58,22 @@ export default class AnalyserVideo {
     #apiKey;
 
     /**
-     * Flag indicating whether the analyser is enabled.
+     * Flag indicating whether video analysis is currently active. Active when the engine supports it and the current media is a video.
      * @type {boolean}
      */
     #enabled = false;
+
+    /**
+     * Flag indicating whether the current engine supports video analysis.
+     * @type {boolean}
+     */
+    #capable = true;
+
+    /**
+     * The media type of the currently loaded item ('video', 'audio' or an empty string if unknown).
+     * @type {string}
+     */
+    #mediaType = '';
 
     /**
      * Canvas element for processing video frames.
@@ -117,7 +130,7 @@ export default class AnalyserVideo {
     #oldPixelData;
 
     /**
-     * Analyse Loop Instance, used for updating the viedeo data.
+     * Analyse Loop Instance, used for updating the video data.
      * @type {module:lib/util/Looper}
      */
     #analyseLoop;
@@ -127,6 +140,12 @@ export default class AnalyserVideo {
      * @type {number|undefined}
      */
     #refreshDelayId;
+
+    /**
+     * Prevents flooding the console when frame grabbing repeatedly fails.
+     * @type {boolean}
+     */
+    #frameErrorReported = false;
 
     /**
      * Creates an instance of the AnalyserVideo component.
@@ -151,11 +170,26 @@ export default class AnalyserVideo {
         this.#apiKey = apiKey;
         this.#analyseLoop = new Looper(() => this.analyseLoop(), this.#config.analyseTimer);
 
+        // Initialise from the currently active engine (calling without an engine id returns the current
+        // one), so e.g. provider or casting engines without video capability are not sampled prematurely.
+        this.#capable = this.#player.getEngine(apiKey)?.capabilities?.analyseVideo !== false;
+
         this.#subsEngine = [
-            this.#player.subscribe('player/engine/set', ({ from, to, options }) => {
-                if (!from.capabilities.analyseVideo && to.capabilities.analyseVideo) this.enable(options);
-                if (from.capabilities.analyseVideo && !to.capabilities.analyseVideo) this.disable(options);
+            this.#player.subscribe('player/engine/set', ({ to }) => {
+                this.#capable = to?.capabilities?.analyseVideo === true;
+                this.#syncEnabled();
             })
+        ];
+
+        // NOTE: These subscriptions are registered exactly once. State changes (play/pause, engine switches,
+        // display mode changes) must never re-register them, otherwise listeners would accumulate over time.
+        this.#subscriptions = [
+            this.#player.subscribe('data/ready', this.#onDataReady),
+            this.#player.subscribe('data/nomedia', this.#onNoMedia),
+            this.#player.subscribe('media/play', this.startLoop.bind(this)),
+            this.#player.subscribe('media/pause', this.stopLoop.bind(this)),
+            this.#player.subscribe('media/seeked', this.#refreshBounce.bind(this)),
+            this.#player.subscribe('media/canplay', this.#refreshBounce.bind(this))
         ];
 
         if (this.#config.debug) {
@@ -189,6 +223,16 @@ export default class AnalyserVideo {
     }
 
     /**
+     * Returns whether video analysis is currently active.
+     * @returns {boolean} `true` if the engine supports analysis and the current media is a video.
+     */
+    isEnabled() {
+
+        return this.#enabled;
+
+    }
+
+    /**
      * Handles "data/ready" events to activate video analysis based on media type. Deactivated when media type is audio.
      * @param {module:src/core/Data~mediaItem} mediaItem            Object containing media type info.
      * @param {string}                         mediaItem.mediaType  Type of the media ('video' or 'audio').
@@ -196,9 +240,32 @@ export default class AnalyserVideo {
      */
     #onDataReady = ({ mediaType }) => {
 
-        if (mediaType === 'video') this.enable(); else this.disable();
+        this.#mediaType = mediaType || 'video';
+        this.#frameErrorReported = false;
+        this.#syncEnabled();
 
     };
+
+    /**
+     * Handles "data/nomedia" events by deactivating the analyser.
+     * @listens module:src/core/Data#data/nomedia
+     */
+    #onNoMedia = () => {
+
+        this.#mediaType = '';
+        this.disable();
+
+    };
+
+    /**
+     * Enables or disables the analyser based on the current engine capabilities and media type.
+     */
+    #syncEnabled() {
+
+        if (this.#capable && this.#mediaType !== 'audio') this.enable();
+        else this.disable();
+
+    }
 
     /**
      * Starts the analysis loop by initiating the first iteration.
@@ -222,18 +289,17 @@ export default class AnalyserVideo {
 
     /**
      * Performs one iteration of the analysis loop.
-     * @returns {ImageData} Calculated Image Data.
+     * @returns {ImageData|boolean} Calculated Image Data, or `false` if no data could be retrieved.
      */
     analyseLoop() {
+
+        if (!this.#enabled) return false;
 
         const result = this.#getPixelData();
 
         if (result === false) return false;
 
-        if (this.#config.debug) {
-            this.#debugInputCtx.drawImage(this.#canvas, 0, 0, this.#debugInput.width, this.#debugInput.height);
-            createImageBitmap(this.#pixelData).then(img => { this.#debugOutputCtx.drawImage(img, 0, 0, this.#debugInput.width, this.#debugInput.height); });
-        }
+        this.#drawDebugOutput();
 
         return this.#pixelData;
 
@@ -247,22 +313,34 @@ export default class AnalyserVideo {
      */
     #getPixelData(lerpVal = 1 - this.#config.lerp) {
 
-        const videoStream = this.#player.media.getElement(this.#apiKey),
-              { gridSize, gridScale } = this.#config,
+        const { gridSize, gridScale } = this.#config,
               gridScaleItems = gridScale * gridScale,
               gridScaleSize = gridSize * gridScale;
 
         let pixels;
 
         try {
+            const videoStream = this.#player.media.getElement(this.#apiKey);
+
+            // Never attempt to grab frames when there is no usable video surface (audio-only media,
+            // metadata not loaded yet, or the element being re-created during an engine switch).
+            if (!this.#ctx || !videoStream || !videoStream.videoWidth || !videoStream.videoHeight) return false;
+
             // generate thumbnail for pixel analysis
             this.#ctx.drawImage(videoStream, 0, 0, videoStream.videoWidth, videoStream.videoHeight, 0, 0, gridScaleSize, gridScaleSize);
             pixels = this.#ctx.getImageData(0, 0, gridScaleSize, gridScaleSize).data;
         } catch (e) {
-            console.error('[VideoAnalyser] Failed to get Image Data', { cause: e }); // eslint-disable-line no-console
-            this.stopLoop();
+            // A transient failure (e.g. frame not decodable yet, or the current engine exposing no
+            // video element) must not permanently disable the analyser. It stays enabled so it can
+            // recover as soon as a usable frame becomes available again.
+            if (!this.#frameErrorReported) {
+                this.#frameErrorReported = true;
+                console.warn('[VideoAnalyser] Failed to get Image Data', { cause: e }); // eslint-disable-line no-console
+            }
             return false;
         }
+
+        this.#frameErrorReported = false;
 
         // loop through image data and average color values
         const avgData = new ImageData(gridSize, gridSize);
@@ -303,6 +381,18 @@ export default class AnalyserVideo {
     }
 
     /**
+     * Draws the debug output if debug mode is enabled.
+     */
+    #drawDebugOutput() {
+
+        if (!this.#config.debug || !this.#pixelData) return;
+
+        this.#debugInputCtx.drawImage(this.#canvas, 0, 0, this.#debugInput.width, this.#debugInput.height);
+        createImageBitmap(this.#pixelData).then(img => { this.#debugOutputCtx.drawImage(img, 0, 0, this.#debugInput.width, this.#debugInput.height); });
+
+    }
+
+    /**
      * Refreshes the analysis loop after a short delay.
      */
     #refreshBounce() {
@@ -314,39 +404,26 @@ export default class AnalyserVideo {
 
     /**
      * Refreshes the pixel data immediately, resetting the interpolation.
-     * @returns {ImageData} Calculated Image Data.
+     * @returns {ImageData|boolean} Calculated Image Data, or `false` if no data could be retrieved.
      * @listens module:src/core/Media#media/seeked
      * @listens module:src/core/Media#media/canplay
      */
     refresh() {
 
-        this.#getPixelData(1);
+        if (!this.#enabled) return false;
 
-        if (this.#config.debug) {
-            this.#debugInputCtx.drawImage(this.#canvas, 0, 0, this.#debugInput.width, this.#debugInput.height);
-            createImageBitmap(this.#pixelData).then(img => { this.#debugOutputCtx.drawImage(img, 0, 0, this.#debugInput.width, this.#debugInput.height); });
-        }
+        if (this.#getPixelData(1) === false) return false;
+
+        this.#drawDebugOutput();
 
         return this.#pixelData;
+
     }
 
     /**
-     * Enables the analyser and restarts the analysis loop if playback is ongoing.
+     * Creates the offscreen canvas used for frame analysis (once).
      */
-    enable() {
-
-        if (this.#enabled) return;
-        this.#enabled = true;
-
-        this.#player.unsubscribe(this.#subscriptions);
-        // NOTE: This methods are explicitly bound with .bind(this) to guarantee the correct this context in subclasses,
-        // allowing overrides and super.method() calls to work reliably.
-        this.#subscriptions = [
-            this.#player.subscribe('data/ready', this.#onDataReady),
-            this.#player.subscribe('media/play', this.startLoop.bind(this)),
-            this.#player.subscribe('media/pause', this.stopLoop.bind(this)),
-            this.#player.subscribe('media/canplay', this.#refreshBounce.bind(this))
-        ];
+    #initCanvas() {
 
         if (this.#canvas) return;
 
@@ -365,15 +442,33 @@ export default class AnalyserVideo {
     }
 
     /**
-     * Disables the analyser.
+     * Enables the analyser and restarts the analysis loop if playback is ongoing.
+     */
+    enable() {
+
+        if (this.#enabled) return;
+        this.#enabled = true;
+
+        this.#initCanvas();
+
+        // Resume automatically if we were disabled mid-playback (e.g. returning from a cast session).
+        if (this.#player.getState('media.paused') === false) this.startLoop();
+
+    }
+
+    /**
+     * Disables the analyser and stops all frame grabbing.
      * @listens module:src/core/Player#player/engine/set
      */
     disable() {
 
-        this.#enabled = false;
+        if (!this.#enabled) {
+            this.stopLoop();
+            return;
+        }
 
+        this.#enabled = false;
         this.stopLoop();
-        this.#player.unsubscribe(this.#subscriptions);
 
     }
 
@@ -386,8 +481,9 @@ export default class AnalyserVideo {
         clearTimeout(this.#refreshDelayId);
         this.disable();
         this.#analyseLoop.destroy();
+        this.#player.unsubscribe(this.#subscriptions);
         this.#player.unsubscribe(this.#subsEngine);
-        this.#player = this.#canvas = this.#apiKey = this.#analyseLoop = null;
+        this.#player = this.#canvas = this.#ctx = this.#apiKey = this.#analyseLoop = null;
 
     }
 
