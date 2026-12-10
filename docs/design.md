@@ -205,12 +205,20 @@ Firefox 用另一套测试（`test/e2e/run-firefox.mjs`）：`web-ext` 把仓库
 
 所以测量值先做音量补偿：
 
-`videoLufs = measuredLufs - 20 log10(video.volume)`
+`videoLufs = measuredLufs - 20 log10(measureVolume)`
 
-再用 `target - videoLufs` 算增益。这样：
+其中 `measureVolume` 是**测量块对应的音量**，而不是当前 `video.volume`。再用 `target - videoLufs` 算增益。这样：
 
 - 用户调小 B 站音量 → 输出仍然按用户意愿变小；
 - 扩展只负责把"视频本身的制作电平"拉齐。
+
+0.3.2 起，`volumechange` 的处理改为"冻结—重测—解冻"：
+
+1. 调节瞬间冻结旧音量下已补偿好的参考响度（`frozenLufs`）与当前增益，面板读数和增益方向都不动；
+2. 等音量条稳定 250 ms（连续调节会持续推迟）后，用新音量开启一个全新测量世代（worklet reset + epoch 自增），旧音量下的块全部失效；
+3. 新测量攒够 12 个块（约 1.6 秒，已有可靠 short-term）后解冻，读数与自适应交还给新测量。
+
+这避免了旧实现里"用新音量补偿旧块"导致的参考响度在调节瞬间凭空跳 6 dB 的问题。
 
 ---
 
@@ -227,11 +235,23 @@ Firefox 用另一套测试（`test/e2e/run-firefox.mjs`）：`web-ext` 把仓库
 
 - `v:` 按视频精确命中。
 - `u:` 按 UP 主命中，用于第一次打开该 UP 主的新视频时先给一个近似值。
-- 最多 800 条，超过按时间淘汰；180 天过期。
+- 最多 800 条，超过按时间淘汰；180 天过期（启动载入与运行期都会淘汰）。
 - 只在 integrated 稳定（≥ 6 秒）且峰值非静音时写入，避免把静音/加载中误存。
-- `pagehide` 时再补写一次，防止用户看完就关页面。
+- **写入节流（0.3.2）**：测量结果先更新内存缓存并打脏标，落盘由定时器合并，最小间隔 10 秒；快速连续切换或长时间观看都不会每次整块重写 `storage`。`pagehide` 仅在存在脏数据时补写一次，存储失败会保留脏标等下一轮重试。
+- 直播上下文（`cacheKeyList` 对 live 返回空）既不读也不写，避免上一场直播的电平污染下一场。
 
 缓存只存在本机，不上传。
+
+### 7.1 历史初值如何被新测量接管（0.3.2）
+
+历史值只允许当"初值"，绝不长期代表新视频：
+
+1. 命中缓存时先挂起（`state.pendingCache`），**不立即动增益**——此时旧视频可能还在发声；
+2. 等新视频自己的音频图与测量器就绪（`attach` 完成，或同元素换流的 `loadstart`）后才套用；
+3. 本次测量攒够 60 个块（约 6 秒，integrated 稳定）后，无论增益是否需要变化都清除 `usingCache` 标记，读数归属当前视频；
+4. 若长时间（100 个块，约 10 秒）没有有效 integrated（静音/加载失败），也强制释放历史标记，面板不会无限期停在旧读数上。
+
+这条释放逻辑独立于"峰值门限"：数字静音时增益适配会提前返回，但历史标记的清退不能被它挡住。
 
 ---
 
@@ -245,7 +265,8 @@ Firefox 用另一套测试（`test/e2e/run-firefox.mjs`）：`web-ext` 把仓库
 | 视频被静音 | 不施加增益，面板提示"视频已静音" |
 | 找不到主视频（播放器重排） | 不拆音频图，避免把正在播放的视频弄静音 |
 | 番剧 / DRM | 不匹配 `/bangumi/play/`，避免接入后静音 |
-| 视频切换 / SPA 导航 | 每 500 ms 检查 URL 与 `currentSrc`，重置测量并读取新缓存 |
+| 视频切换 / SPA 导航 | 新会话 + 新测量世代，旧消息丢弃、读数清零；见第 13 节 |
+| 同元素换流（切 P） | `loadstart` 事件触发 `beginStreamSession`，500 ms 轮询按 `handledSrc` 兜底 |
 
 ---
 
@@ -313,11 +334,38 @@ B 站直播的播放器经常在 `live.bilibili.com/blanc/<room>` 的同源 ifra
 - 否则设置 `autoMinimized=true`，通过 `effectiveCollapsed()` 让面板显示成小图标；
 - 不修改 `panelCollapsed`，也不写入设置，因此这是临时状态，不会覆盖“用户手动收起”的偏好。
 
-用户手动展开或收起时，`autoMinimizeDone=true`，本次视频不再自动收起。切换视频或 URL 时 `resetAutoMinimize()` 清空 `autoMinimized` 和 `autoMinimizeDone`，面板重新展开并等待下一轮。
+用户手动展开或收起时，`autoMinimizeDone=true`，本次视频不再自动收起。切换视频、URL 或同元素换流（`beginStreamSession`）时 `resetAutoMinimize()` 清空 `autoMinimized` 和 `autoMinimizeDone`，面板重新展开并等待下一轮，自动收起计时绝不沿用上一个视频。
 
 ---
 
-## 12. 后续路线
+## 12. 切换隔离：会话与测量世代（0.3.2）
+
+连续切换视频/直播时，读数必须只归属当前媒体流。实现用两层标识把"旧流的残留"挡在外面。
+
+### 12.1 会话 `sessionId`
+
+- URL/上下文变化（`onNewContext`）、换到不同 `<video>` 元素、同一元素换流（`loadstart`）都会让 `sessionId` 自增。
+- 异步 `attach(video)` 在入口记录所属会话，每个 `await`（加载 worklet、建节点）之后核对；过期会话不再写任何增益或读数，它建出的音频图由下一次 `attach` 拆除。
+- 这样快速连续换视频时，多个 in-flight 的接管互不覆盖，测量与增益调整不会互相打断。
+
+### 12.2 测量世代 `meterEpoch`
+
+- 主线程每次 reset worklet 都自增 `meterEpoch`，并通过 `postMessage({type:'reset', epoch})` 传给 worklet；worklet 每条 `loudness` 回报原样带回 `epoch`。
+- `handleMeter` 丢弃 `epoch !== state.meterEpoch` 的消息。切换瞬间旧测量器已在音频线程里排队的回报因此失效，面板读数立刻清零而不是继续显示上一个视频的 LUFS。
+- worklet 的 `reset(epoch)` 同时清空 K-weighting 双二阶滤波器状态，避免旧流振铃污染新流开头的块。
+- 兼容模式（`AnalyserNode`）没有独立节点实例，由主线程在发送时盖上当前 epoch，天然一致。
+
+### 12.3 事件优先、轮询兜底
+
+换流识别以媒体元素的 `loadstart` 事件为准（及时、不依赖轮询周期），500 ms 的 `tick` 用 `handledSrc` 标记做兜底，防止监听器绑定晚于流开始。两条路径都汇入同一个 `beginStreamSession`，不会重复触发。
+
+### 12.4 直播
+
+直播上下文的 `cacheKeyList` 恒为空，因此：不读上一场直播的电平、不写房间缓存。切房间开新会话、新世代，读数清零重测；流不结束就持续校准，不设 integrated 接管后的"锁定"。
+
+---
+
+## 13. 后续路线
 
 1. **真峰值限幅 Worklet**：look-ahead 5 ms，ceiling `-1 dBTP`，替代 `DynamicsCompressor`。
 2. **按 UP 主先验**：用历史中位数作为初始值，缩短首次校正时间。

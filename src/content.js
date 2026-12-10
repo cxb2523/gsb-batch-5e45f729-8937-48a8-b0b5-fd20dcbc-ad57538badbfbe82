@@ -55,6 +55,15 @@
   const MIN_GAIN_DB = -24;
   const CACHE_MAX_ENTRIES = 800;
   const CACHE_MAX_AGE_MS = 180 * 24 * 60 * 60 * 1000;
+  // 缓存写存储的最小间隔：长时间观看时合并更新，避免整块反复重写。
+  const CACHE_FLUSH_INTERVAL_MS = 10000;
+  // 音量调节后等多久再重建测量（等音量条稳定）。
+  const VOLUME_SETTLE_MS = 250;
+  // 新测量累计多少个块（约 1.6 秒）后解除读数/自适应冻结：
+  // 此时已经有可靠的 short-term/recent 值，且全部来自新音量下的块。
+  const REBUILD_READY_BLOCKS = 12;
+  // 历史初值在长时间（约 10 秒）仍无有效 integrated 时强制释放，避免面板卡在历史读数。
+  const CACHE_HOLD_MAX_BLOCKS = 100;
 
   const state = {
     ctx: null,
@@ -81,6 +90,23 @@
     cache: {},
     lastCacheBlocks: 0,
     lastCacheWriteAt: 0,
+    cacheDirty: false,
+    cacheFlushTimer: null,
+    // 每切换一次视频/直播间自增；异步 attach 用它识别自己是否已经过期。
+    sessionId: 0,
+    // 测量世代：每次 reset worklet 自增；worklet 回报带同样的 epoch，
+    // 旧会话滞留的消息会被 handleMeter 丢弃，读数绝不沿用上一个视频。
+    meterEpoch: 0,
+    // 新上下文的缓存先挂起，等新视频的音频图真正接管后再套用，
+    // 避免把新视频的增益错加到还在发声的旧视频上。
+    pendingCache: null,
+    // 当前测量会话已经处理过的媒体源；loadstart / tick 用它判断是否换了流。
+    handledSrc: '',
+    // 音量调节期间冻结读数与增益：保留旧音量下的参考响度，
+    // 等新音量下的测量重新建立后再解冻。
+    meterRebuilding: false,
+    frozenLufs: null,
+    measureVolume: 1,
     status: 'idle',
     statusDetail: '',
     unsupportedReason: '',
@@ -727,6 +753,13 @@
     });
 
     state.els.reset.addEventListener('click', () => {
+      if (state.volumeTimer) {
+        clearTimeout(state.volumeTimer);
+        state.volumeTimer = null;
+      }
+      state.volumeChanging = false;
+      state.meterRebuilding = false;
+      state.frozenLufs = null;
       resetMeter(true);
       clearTimeout(ensurePanel.resetTimer);
       ensurePanel.resetTimer = setTimeout(() => {
@@ -737,6 +770,7 @@
       applyGain(0, false);
       state.usingCache = '';
       state.cachedLufs = null;
+      state.pendingCache = null;
       state.lastCacheBlocks = 0;
       updateUI(true);
     });
@@ -799,14 +833,35 @@
 
   /**
    * MediaElementAudioSourceNode 的输出会带上 <video>.volume。
-   * 测量值除以用户音量，才能得到视频本身的响度；这样用户调小 B 站音量时，
-   * 我们不会反过来把它补回去。
+   * 测量值除以"测量期间生效的音量"，才能得到视频本身的响度；这样用户调小
+   * B 站音量时，我们不会反过来把它补回去。
+   *
+   * 注意必须用测量块对应的音量（state.measureVolume），而不是当前
+   * video.volume：用户刚拖动音量条后的短暂窗口里，worklet 里的块还是
+   * 旧音量下测的，用新音量去补偿会让参考响度凭空跳 6 dB。
    */
-  function volumeCompensatedLufs(lufs) {
+  function volumeCompensatedLufs(lufs, volume = state.measureVolume) {
     if (!Number.isFinite(lufs)) return lufs;
-    const volume = state.video ? state.video.volume : 1;
     if (!Number.isFinite(volume) || volume <= 0) return lufs;
     return lufs - 20 * Math.log10(volume);
+  }
+
+  /**
+   * 面板当前应显示的参考响度。
+   * 音量调节后的重测窗口内显示冻结值（旧音量下已经补偿好的结果），
+   * 保证"用户手动调小 B 站音量时，参考响度与增益方向保持不变"。
+   */
+  function displayedReferenceLufs(meter = state.meterData) {
+    if (state.meterRebuilding && Number.isFinite(state.frozenLufs)) {
+      return state.frozenLufs;
+    }
+    if (meter && Number.isFinite(meter.integrated)) {
+      return volumeCompensatedLufs(meter.integrated);
+    }
+    if (meter && Number.isFinite(meter.shortTerm)) {
+      return volumeCompensatedLufs(meter.shortTerm);
+    }
+    return null;
   }
 
   function formatDb(db) {
@@ -824,9 +879,7 @@
     const m = state.meterData;
     const video = state.video;
     const blocks = m && Number.isFinite(m.blocks) ? m.blocks : 0;
-    const measured = m && Number.isFinite(m.integrated)
-      ? volumeCompensatedLufs(m.integrated)
-      : (m && Number.isFinite(m.shortTerm) ? volumeCompensatedLufs(m.shortTerm) : null);
+    const measured = displayedReferenceLufs(m);
 
     const lufsText = measured == null ? '--' : measured.toFixed(1);
     const lufsKey = `${lufsText}`;
@@ -859,6 +912,9 @@
     } else if (state.unsupportedReason && !state.fallbackMode) {
       status = state.unsupportedReason;
       tone = 'error';
+    } else if (state.meterRebuilding) {
+      status = '音量已调整 · 重新测量中…';
+      tone = 'warn';
     } else if (blocks >= 25 && measured != null) {
       status = `已均衡 · 参考 ${measured.toFixed(1)} LUFS`;
       tone = 'active';
@@ -1380,15 +1436,22 @@
   }
 
   function pruneCache() {
-    const entries = Object.entries(state.cache).sort((a, b) => (b[1].ts || 0) - (a[1].ts || 0));
-    if (entries.length > CACHE_MAX_ENTRIES) {
-      state.cache = Object.fromEntries(entries.slice(0, CACHE_MAX_ENTRIES));
-    }
+    const now = Date.now();
+    // 运行期也按年龄淘汰：长时间使用后过期条目不继续占着本地缓存。
+    const alive = Object.entries(state.cache).filter(([, value]) => {
+      return value && Number.isFinite(value.ts) && now - value.ts < CACHE_MAX_AGE_MS;
+    });
+    alive.sort((a, b) => (b[1].ts || 0) - (a[1].ts || 0));
+    state.cache = Object.fromEntries(alive.slice(0, CACHE_MAX_ENTRIES));
   }
 
-  async function writeCache(lufs) {
+  /**
+   * 只更新内存缓存并打脏标，真正写 storage 由 scheduleCacheFlush 节流合并。
+   * 这样快速连续切换视频、或长时间连续观看时，不会每次都整块重写。
+   */
+  function writeCache(lufs) {
     const info = state.contextInfo;
-    if (!info || !Number.isFinite(lufs)) return;
+    if (!info || info.live || !Number.isFinite(lufs)) return;
     const now = Date.now();
     const value = {
       lufs: Math.round(lufs * 10) / 10,
@@ -1400,15 +1463,41 @@
     if (!keys.length) return;
     for (const key of keys) state.cache[key] = value;
     pruneCache();
+    state.cacheDirty = true;
     state.lastCacheWriteAt = now;
-    await storage.set('loudnessCache', state.cache);
+    scheduleCacheFlush();
+  }
+
+  function scheduleCacheFlush() {
+    if (state.cacheFlushTimer || !state.cacheDirty) return;
+    state.cacheFlushTimer = setTimeout(() => {
+      state.cacheFlushTimer = null;
+      flushCacheNow();
+    }, CACHE_FLUSH_INTERVAL_MS);
+  }
+
+  async function flushCacheNow() {
+    if (state.cacheFlushTimer) {
+      clearTimeout(state.cacheFlushTimer);
+      state.cacheFlushTimer = null;
+    }
+    if (!state.cacheDirty) return;
+    // 存的是当前内存快照的引用；storage 失败时保留脏标，下次再试。
+    state.cacheDirty = false;
+    try {
+      await storage.set('loudnessCache', state.cache);
+    } catch (error) {
+      console.warn(LOG_PREFIX, '响度缓存写入失败，稍后重试', error);
+      state.cacheDirty = true;
+    }
   }
 
   function flushCacheSoon(lufs) {
     if (!Number.isFinite(lufs)) return;
     const now = Date.now();
-    if (now - state.lastCacheWriteAt < 8000) return;
-    writeCache(lufs).catch(() => {});
+    // 同一条目至少间隔一个节流周期才更新内存值；最终落盘仍由定时器合并。
+    if (now - state.lastCacheWriteAt < CACHE_FLUSH_INTERVAL_MS) return;
+    writeCache(lufs);
   }
 
   // ---------------------------------------------------------------------------
@@ -1435,7 +1524,6 @@
     const bv = match ? match[1] : '';
     const roomId = getLiveRoomId();
     const live = Boolean(roomId);
-
     let mid = '';
     let upName = '';
     const upLink = document.querySelector(
@@ -1465,7 +1553,7 @@
     else if (bv) key = `v:${bv}`;
     else key = `p:${location.pathname}${location.search}`;
 
-    return {
+    const info = {
       key,
       bv,
       mid,
@@ -1474,6 +1562,13 @@
       live,
       roomId,
     };
+
+    // 测试钩子：端到端页面没有 B 站 DOM，用它注入 mid/bv 等字段，
+    // 验证"UP 主历史命中 → 初值 → 新测量接管"的完整链路。
+    if (IS_TEST && window.__BVB_CONTEXT_OVERRIDE__) {
+      Object.assign(info, window.__BVB_CONTEXT_OVERRIDE__);
+    }
+    return info;
   }
 
   function isVisible(el) {
@@ -1557,29 +1652,90 @@
       updateUI();
     });
     video.addEventListener('seeking', () => {
+      // 同一视频内拖动进度：清测量历史，但不更换会话（仍是这个视频的测量）。
       resetMeter(true);
       state.lastCacheBlocks = 0;
       updateUI(true);
     });
+    // loadstart 是"这个元素开始加载一条新媒体流"最可靠的信号，
+    // 比 500ms 轮询 currentSrc 更及时，也不会被 loadedmetadata 抢先覆盖状态。
+    // SPA 切 P / 切视频（同一 <video> 换 src）走这里。
+    video.addEventListener('loadstart', () => {
+      if (video.currentSrc && video.currentSrc !== state.handledSrc) {
+        beginStreamSession(video, video.currentSrc);
+      }
+    });
     video.addEventListener('volumechange', () => {
-      // 音量条会改变 source 的输出电平。历史块是在旧音量下测的，
-      // 直接拿新音量去补偿旧 integrated 会算出错误的增益。
-      // 所以音量变化后先停用自适应，等 250 ms 稳定后清空测量历史重测。
+      // 音量条会改变 source 的输出电平，而 worklet 里已有的块仍是旧音量下测的。
+      // 处理方式：
+      //   1. 立刻冻结旧音量下已补偿好的参考响度与当前增益，面板读数和增益方向都不动；
+      //   2. 等音量条稳定（250 ms 无新变化）后，以新音量开启一个全新测量世代；
+      //   3. 新测量攒够 REBUILD_READY_BLOCKS 个块后解冻。
+      // 这样用户调小 B 站音量时，参考响度不会凭空跳变，增益也不会被反向补回去。
+      const wasRebuilding = state.meterRebuilding;
+      if (!wasRebuilding) {
+        const meter = state.meterData;
+        const raw = meter
+          ? (Number.isFinite(meter.integrated) ? meter.integrated
+            : (Number.isFinite(meter.shortTerm) ? meter.shortTerm : null))
+          : null;
+        // 用"测量期间生效的音量"补偿，而不是变化后的当前音量。
+        state.frozenLufs = Number.isFinite(raw)
+          ? volumeCompensatedLufs(raw, state.measureVolume)
+          : null;
+      }
       state.volumeChanging = true;
+      state.meterRebuilding = true;
       if (state.volumeTimer) clearTimeout(state.volumeTimer);
       state.volumeTimer = setTimeout(() => {
-        state.volumeChanging = false;
         state.volumeTimer = null;
-        resetMeter(true);
-        state.lastCacheBlocks = 0;
+        state.volumeChanging = false;
+        // 新音量下重新测量：新世代让旧块的滞留消息全部失效。
+        state.measureVolume = Number.isFinite(video.volume) ? video.volume : 1;
+        resetMeter(true, { bumpEpoch: true });
         updateUI(true);
-      }, 250);
+      }, VOLUME_SETTLE_MS);
       updateUI(true);
     });
-    video.addEventListener('loadedmetadata', () => {
-      state.currentSrc = video.currentSrc;
-      updateUI(true);
-    });
+  }
+
+  /**
+   * 开始一个新的媒体流测量会话（同一 video 元素换 src）。
+   * 测量归属、世代、面板计时全部归零重来；历史缓存只作初值，且等音频图就绪后才套用。
+   */
+  function beginStreamSession(video, src) {
+    state.handledSrc = src;
+    state.sessionId += 1;
+    state.usingCache = '';
+    state.cachedLufs = null;
+    state.pendingCache = null;
+    state.lastCacheBlocks = 0;
+    state.meterRebuilding = false;
+    state.frozenLufs = null;
+    state.measureVolume = Number.isFinite(video.volume) ? video.volume : 1;
+    if (state.volumeTimer) {
+      clearTimeout(state.volumeTimer);
+      state.volumeTimer = null;
+    }
+    state.volumeChanging = false;
+    resetMeter(true, { bumpEpoch: true });
+    // 面板收起/展开与自动收起计时随新流重新开始。
+    resetAutoMinimize();
+    applyPanelState();
+
+    // 直播上下文 cacheKeyList 恒为空，查不到缓存，读数自然清零重测。
+    const cached = lookupCache();
+    if (cached && state.enabled && state.gain) {
+      state.pendingCache = cached;
+      state.cachedLufs = cached.lufs;
+      state.usingCache = cached.key.startsWith('u:') ? 'up' : 'video';
+      // 此刻音频图仍连着这个元素，但旧流已经结束、新流刚开始，
+      // 对同一张图立即套用历史初值不会再误加到"上一个视频"。
+      applyGain(gainFor(cached.lufs), true);
+    } else if (state.enabled && state.gain) {
+      applyGain(0, true);
+    }
+    updateUI(true);
   }
 
   // ---------------------------------------------------------------------------
@@ -1729,6 +1885,8 @@
     state.fallbackBuffer = null;
     state.fallbackBlocks = 0;
     state.fallbackLufs = null;
+    state.meterRebuilding = false;
+    state.frozenLufs = null;
   }
 
   function createLimiter() {
@@ -1786,6 +1944,7 @@
           blocks: state.fallbackBlocks,
           peak,
           fallback: true,
+          epoch: state.meterEpoch,
         });
       }
     }, 100);
@@ -1813,8 +1972,10 @@
 
       state.meter = node;
       state.meterPort = node.port;
-      state.silentNode = silent;
       state.unsupportedReason = '';
+      // 新建的 worklet 实例 epoch 从 0 开始；把它对齐到当前测量世代，
+      // 这样切换前滞留的旧节点消息（即使晚到）也会因 epoch 不符被丢弃。
+      try { node.port.postMessage({ type: 'reset', epoch: state.meterEpoch }); } catch {}
       return true;
     } catch (error) {
       console.warn(LOG_PREFIX, 'AudioWorklet 不可用，改用兼容模式', error);
@@ -1836,13 +1997,21 @@
     }
     if (state.source && state.gain && state.attachedVideo === video) return;
 
+    // 记录本次接管所属的会话；每个 await 之后都核对，快速连续换视频时，
+    // 过期会话的异步结果一律丢弃，测量与增益调整不会互相打断。
+    const session = state.sessionId;
     state.attaching = true;
     try {
       detachAudio();
+      if (session !== state.sessionId) return;
       state.video = video;
       state.unsupportedReason = '';
       state.fallbackMode = false;
       state.currentSrc = video.currentSrc;
+      state.handledSrc = video.currentSrc;
+      state.measureVolume = Number.isFinite(video.volume) ? video.volume : 1;
+      state.meterRebuilding = false;
+      state.frozenLufs = null;
 
       let source;
       try {
@@ -1866,6 +2035,9 @@
       state.attachedVideo = video;
 
       const meterOk = await setupMeter(source);
+      // await 期间可能已经切到下一个视频：这张图会被下一次 attach 拆除，
+      // 本次不再写任何增益或读数。
+      if (session !== state.sessionId) return;
       if (!meterOk) {
         // 至少让声音按原样播放
         state.unsupportedReason = '无法测量此视频的音频';
@@ -1875,19 +2047,19 @@
       }
 
       state.lastCacheBlocks = 0;
-      state.usingCache = '';
-      state.cachedLufs = null;
-      const cached = lookupCache();
+      // 历史值只作初值，而且必须等新视频自己的音频图和测量器就绪后才套用；
+      // 之后新测量攒够块数会立即接管（见 maybeAdapt 的 blocks 门控）。
+      const cached = state.pendingCache || lookupCache();
+      state.pendingCache = null;
       if (cached) {
         state.cachedLufs = cached.lufs;
         state.usingCache = cached.key.startsWith('u:') ? 'up' : 'video';
         if (state.enabled) applyGain(gainFor(cached.lufs), true);
-      } else if (state.enabled) {
-        applyGain(0, true);
       } else {
-        applyGain(0, true);
+        state.usingCache = '';
+        state.cachedLufs = null;
+        if (state.enabled) applyGain(0, true);
       }
-      resetMeter(true);
       state.status = 'measuring';
       updateUI(true);
     } finally {
@@ -1902,14 +2074,25 @@
   function handleMeter(message) {
     if (!message || message.type !== 'loudness') return;
     if (!Number.isFinite(message.blocks)) return;
+    // 世代隔离：切换视频 / 重测后，旧测量器滞留的消息直接丢弃，
+    // 读数只归属当前视频。兼容模式（AnalyserNode）没有独立实例，
+    // 由主线程在发送时盖上当前 epoch，天然一致。
+    if (Number.isFinite(message.epoch) && message.epoch !== state.meterEpoch) return;
     state.meterData = message;
+
+    if (state.meterRebuilding && message.blocks >= REBUILD_READY_BLOCKS) {
+      // 新音量下的测量已经重新建立，解除冻结，读数与自适应交还给新测量。
+      state.meterRebuilding = false;
+      state.frozenLufs = null;
+    }
 
     if (message.blocks >= 25 && Number.isFinite(message.integrated)) {
       state.lastStableLufs = message.integrated;
     }
 
     maybeAdapt(message);
-    if (message.blocks >= 60 && message.blocks - state.lastCacheBlocks >= 60) {
+    if (!state.meterRebuilding
+      && message.blocks >= 60 && message.blocks - state.lastCacheBlocks >= 60) {
       if (Number.isFinite(message.integrated) && message.peak > 1e-4) {
         state.lastCacheBlocks = message.blocks;
         flushCacheSoon(volumeCompensatedLufs(message.integrated));
@@ -1920,10 +2103,18 @@
 
   function maybeAdapt(message) {
     if (!state.enabled || !state.gain) return;
-    if (state.volumeChanging) return;
+    if (state.volumeChanging || state.meterRebuilding) return;
     const now = performance.now();
     if (now < state.forceNeutralUntil) return;
     if (now - state.lastAdaptAt < 400) return;
+
+    // 历史初值的释放必须独立于"有没有有效信号"：哪怕新视频长时间静音
+    // （peak 门限会让后面的增益逻辑提前返回），到点也要清掉历史标记，
+    // 否则面板会无限期停在上一个视频/UP 主的历史读数上。
+    if (state.usingCache) {
+      if (message.blocks < 60 && message.blocks < CACHE_HOLD_MAX_BLOCKS) return;
+      state.usingCache = '';
+    }
 
     let reference = null;
     if (message.blocks >= 60 && Number.isFinite(message.integrated)) {
@@ -1936,15 +2127,13 @@
     if (reference == null || !Number.isFinite(reference)) return;
     if (message.peak <= 1e-5) return;
 
+    // 用测量期间生效的音量补偿，避免用户调节音量后参考响度跳变。
     reference = volumeCompensatedLufs(reference);
     if (!Number.isFinite(reference)) return;
-
-    if (state.usingCache && message.blocks < 60) return;
 
     const desired = gainFor(reference);
     if (Math.abs(desired - state.appliedDb) < 1.0) return;
 
-    state.usingCache = '';
     state.lastAdaptAt = now;
     applyGain(desired, false);
   }
@@ -1987,7 +2176,17 @@
     }
   }
 
-  function resetMeter(sendToWorklet) {
+  /**
+   * 重置测量器。
+   * @param {boolean} sendToWorklet 是否向 worklet 发送 reset
+   * @param {object} [opts]
+   * @param {boolean} [opts.bumpEpoch] 是否开启新测量世代。发送 reset 时默认
+   *        开启：主线程与 worklet 同步自增，旧世代滞留消息全部被丢弃。
+   *        仅清主线程状态（sendToWorklet=false）时不涉及世代，无需 bump。
+   */
+  function resetMeter(sendToWorklet, opts = {}) {
+    const bumpEpoch = opts.bumpEpoch !== undefined ? opts.bumpEpoch : sendToWorklet;
+    if (bumpEpoch) state.meterEpoch += 1;
     state.meterData = null;
     state.lastStableLufs = null;
     state.lastCacheBlocks = 0;
@@ -1996,7 +2195,7 @@
       state.fallbackLufs = null;
     }
     if (sendToWorklet && state.meterPort) {
-      try { state.meterPort.postMessage({ type: 'reset' }); } catch {}
+      try { state.meterPort.postMessage({ type: 'reset', epoch: state.meterEpoch }); } catch {}
     }
   }
 
@@ -2007,21 +2206,31 @@
   async function onNewContext(info) {
     state.contextInfo = info;
     state.key = info.key;
+    // 新视频 / 新直播间：开启新会话与新测量世代，上一个视频的一切
+    // 异步结果（attach、worklet 回报、定时器）一律作废，旧值不污染新视频。
+    state.sessionId += 1;
     state.usingCache = '';
     state.cachedLufs = null;
+    state.pendingCache = null;
+    state.handledSrc = '';
     state.lastCacheBlocks = 0;
-    resetMeter(true);
+    state.meterRebuilding = false;
+    state.frozenLufs = null;
+    if (state.volumeTimer) {
+      clearTimeout(state.volumeTimer);
+      state.volumeTimer = null;
+    }
+    state.volumeChanging = false;
+    resetMeter(true, { bumpEpoch: true });
+    // 面板收起/展开计时随新视频重新开始，不沿用上一个视频的自动收起结果。
     resetAutoMinimize();
     applyPanelState();
 
+    // 直播流 lookupCache 恒为 null：既不写也不读上一场直播的电平。
+    // 缓存只作为初值挂起，等新视频自己的音频图接管后才套用，
+    // 绝不在旧视频还在发声时把新视频的增益错加到它上面。
     const cached = lookupCache(info);
-    if (cached) {
-      state.cachedLufs = cached.lufs;
-      state.usingCache = cached.key.startsWith('u:') ? 'up' : 'video';
-      if (state.enabled && state.gain) applyGain(gainFor(cached.lufs), true);
-    } else if (state.gain && state.enabled) {
-      applyGain(0, true);
-    }
+    if (cached) state.pendingCache = cached;
     updateUI(true);
   }
 
@@ -2054,25 +2263,30 @@
 
     bindVideo(video);
     if (video !== state.video) {
+      // 换了 video 元素（跨视频 / 播放器重排）：新元素的测量归属从零开始。
+      // loadstart 会在它加载自己的流时再开一个流会话，这里先把会话与计时复位。
       state.video = video;
       state.currentSrc = video.currentSrc;
+      state.handledSrc = '';
+      state.sessionId += 1;
+      state.pendingCache = null;
+      state.usingCache = '';
+      state.cachedLufs = null;
+      state.lastCacheBlocks = 0;
+      state.meterRebuilding = false;
+      state.frozenLufs = null;
+      state.measureVolume = Number.isFinite(video.volume) ? video.volume : 1;
+      resetMeter(true, { bumpEpoch: true });
+      // 面板收起/展开与自动收起计时随新视频重新开始，不沿用上一个视频。
       resetAutoMinimize();
       applyPanelState();
     }
     if (state.ctx && state.ctx.state === 'running' && state.attachedVideo !== video) {
       await attach(video);
-    } else if (video.currentSrc && state.currentSrc && video.currentSrc !== state.currentSrc) {
-      state.currentSrc = video.currentSrc;
-      resetMeter(true);
-      resetAutoMinimize();
-      applyPanelState();
-      state.lastCacheBlocks = 0;
-      const cached = lookupCache();
-      if (cached && state.enabled) {
-        state.cachedLufs = cached.lufs;
-        state.usingCache = cached.key.startsWith('u:') ? 'up' : 'video';
-        applyGain(gainFor(cached.lufs), true);
-      }
+    } else if (video.currentSrc && video.currentSrc !== state.handledSrc) {
+      // 兜底：loadstart 因故没触发（例如监听器绑定晚于流开始）时，
+      // 轮询仍能识别换流并开启新会话，逻辑与事件路径完全一致。
+      beginStreamSession(video, video.currentSrc);
     }
     updateUI();
   }
@@ -2121,9 +2335,8 @@
         state.saveTimer = null;
       }
       saveSettings().catch(() => {});
-      if (state.meterData && Number.isFinite(state.meterData.integrated)) {
-        writeCache(volumeCompensatedLufs(state.meterData.integrated)).catch(() => {});
-      }
+      // 离开页面前把节流合并后的缓存脏数据补写一次；没有变更就不写。
+      if (state.cacheDirty) flushCacheNow().catch(() => {});
     });
   }
 
@@ -2149,6 +2362,20 @@
       enabled: state.enabled,
       meterData: state.meterData,
       usingCache: state.usingCache,
+      cachedLufs: state.cachedLufs,
+      pendingCache: state.pendingCache ? { lufs: state.pendingCache.lufs, key: state.pendingCache.key } : null,
+      sessionId: state.sessionId,
+      meterEpoch: state.meterEpoch,
+      meterRebuilding: state.meterRebuilding,
+      frozenLufs: state.frozenLufs,
+      measureVolume: state.measureVolume,
+      stateKey: state.key,
+      stateCurrentSrc: state.currentSrc,
+      attachedVideo: state.attachedVideo ? state.attachedVideo.currentSrc : null,
+      attaching: state.attaching,
+      contextKey: state.contextInfo ? state.contextInfo.key : null,
+      cacheDirty: state.cacheDirty,
+      cacheSize: Object.keys(state.cache).length,
       statusText: state.els ? state.els.status.textContent : '',
       footText: state.els ? state.els.foot.textContent : '',
       workletMode: state.workletMode,
@@ -2176,6 +2403,13 @@
     window.__bvbForceAttach = () => {
       if (state.video) return attach(state.video);
       return null;
+    };
+    // 测试钩子：从 localStorage 重新载入缓存（扩展在启动时已缓存到内存，
+    // 测试中途写入 localStorage 后用它刷新），用于验证缓存初值与接管链路。
+    window.__bvbReloadCacheForTest = async () => {
+      const cache = await storage.get('loudnessCache', {});
+      if (cache && typeof cache === 'object') state.cache = cache;
+      return Object.keys(state.cache).length;
     };
   }
 

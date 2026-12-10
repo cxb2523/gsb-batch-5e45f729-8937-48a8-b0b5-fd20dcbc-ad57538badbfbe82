@@ -1,6 +1,6 @@
 {
   "name": "bilibili-volume-balancer",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "private": true,
   "description": "B站网页视频/直播响度均衡扩展（Chrome / Edge / Firefox）",
   "author": "axggdzz",
@@ -29,6 +29,7 @@
   "scripts": {
     "test": "node --test --experimental-test-isolation=none test/loudness.test.mjs",
     "test:e2e": "node test/e2e/run.mjs",
+    "test:e2e:switch": "node test/e2e/run-switch.mjs",
     "test:e2e:iframe": "node test/e2e/run.mjs iframe-harness.html",
     "test:e2e:firefox": "node test/e2e/run-firefox.mjs",
     "pack": "node tools/pack.mjs",

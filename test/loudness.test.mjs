@@ -143,3 +143,35 @@ test('reset clears the measurement history', () => {
   const message = lastMessage(harness.messages);
   assert.ok(Math.abs(message.integrated - -40) < 0.3, `integrated=${message.integrated}`);
 });
+
+test('reset bumps the epoch and reports carry it', () => {
+  const processor = harness.create();
+  feedSine(processor, 1, 0.1);
+  const before = lastMessage(harness.messages);
+  assert.equal(before.epoch, 1, 'construct-time reset leaves epoch at 1');
+
+  processor.reset(5);
+  feedSine(processor, 1, 0.1);
+  const after = lastMessage(harness.messages);
+  assert.equal(after.epoch, 5, 'explicit epoch is echoed in every report');
+
+  // 不传 epoch 时自增，保证旧调用方也能推进世代。
+  processor.reset();
+  feedSine(processor, 1, 0.1);
+  assert.equal(lastMessage(harness.messages).epoch, 6);
+});
+
+test('reset also clears K-weighting filter state', () => {
+  // 先喂一个很响的信号把滤波器状态推起来，reset 后再喂静音 + 轻信号；
+  // 若滤波器状态残留，开头几个块的能量会明显偏高。
+  const processor = harness.create();
+  feedSine(processor, 1, 0.9);
+  processor.reset(2);
+  feedSilence(processor, 0.5);
+  feedSine(processor, 1.5, 0.01);
+  const message = lastMessage(harness.messages);
+  assert.equal(message.epoch, 2);
+  // 阈值留足短信号建立时间；若旧滤波器状态残留，开头块会被 0.9 幅值的
+  // 振铃抬高数 LU，不可能落在 -40 附近 1.2 LU 内。
+  assert.ok(Math.abs(message.integrated - -40) < 1.2, `integrated=${message.integrated}`);
+});

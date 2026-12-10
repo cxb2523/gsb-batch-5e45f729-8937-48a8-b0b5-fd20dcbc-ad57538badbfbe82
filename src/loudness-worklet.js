@@ -126,13 +126,20 @@ class LoudnessProcessor extends AudioWorkletProcessor {
     this.coefficients = makeKWeightingCoefficients(sampleRate);
     this.port.onmessage = (event) => {
       if (event.data && event.data.type === 'reset') {
-        this.reset();
+        // 主线程用 epoch 标识测量会话；report 会原样带回，
+        // 切换视频后滞留的旧会话消息在主线程直接丢弃。
+        this.reset(event.data.epoch);
       }
     };
+    this.epoch = 0;
     this.reset();
   }
 
-  reset() {
+  reset(epoch) {
+    // 不传 epoch 时自增（兼容旧调用方）；传入时与主线程的会话对齐。
+    this.epoch = Number.isFinite(epoch) ? epoch : this.epoch + 1;
+    // 滤波器状态也要清空：否则上一个视频残留在 biquad 里的振铃
+    // 会污染新视频最开始的若干个块。
     this.filters = [];
     this.ring = new Float64Array(this.blockSize);
     this.ringIndex = 0;
@@ -184,6 +191,7 @@ class LoudnessProcessor extends AudioWorkletProcessor {
       blocks: energies.length,
       peak: this.peak,
       sampleRate: this.sampleRate,
+      epoch: this.epoch,
     });
   }
 
