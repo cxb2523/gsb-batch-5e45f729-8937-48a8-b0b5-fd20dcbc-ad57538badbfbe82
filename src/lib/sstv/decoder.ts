@@ -44,6 +44,9 @@ export class SSTVDecoder {
   private bufferWritePos: number = 0;
   private bufferSize: number;
 
+  // Reusable scratch buffer for demodulated output (avoids per-audio-block allocation)
+  private demodScratch: Float32Array = new Float32Array(0);
+
   // Sync detection
   private syncDetector: SyncDetector;
   private lineDecoder: Robot36LineDecoder | Robot72LineDecoder | PD120LineDecoder | PD160LineDecoder | PD180LineDecoder | ScottieS1LineDecoder | ScottieS2LineDecoder;
@@ -67,12 +70,7 @@ export class SSTVDecoder {
     this.imageData = new Uint8ClampedArray(this.mode.width * this.mode.height * 4);
 
     // Initialize with black
-    for (let i = 0; i < this.imageData.length; i += 4) {
-      this.imageData[i] = 0;       // R
-      this.imageData[i + 1] = 0;   // G
-      this.imageData[i + 2] = 0;   // B
-      this.imageData[i + 3] = 255; // A
-    }
+    this.clearImage();
 
     // Buffer size: 7 seconds (max line ~752ms for PD180 + safety margin)
     this.bufferSize = Math.floor(sampleRate * 7);
@@ -123,8 +121,13 @@ export class SSTVDecoder {
 
     this.sampleCounter += samples.length;
 
-    // Process samples through sync detector FIRST to get demodulated values
-    const demodulated = new Float32Array(samples.length);
+    // Process samples through sync detector FIRST to get demodulated values.
+    // Reuse a scratch buffer so repeated audio blocks do not allocate (and GC)
+    // a new Float32Array ~20+ times per second during long decode sessions.
+    if (this.demodScratch.length !== samples.length) {
+      this.demodScratch = new Float32Array(samples.length);
+    }
+    const demodulated = this.demodScratch;
     const result = this.syncDetector.process(samples, demodulated);
 
     // Store both raw audio AND demodulated samples in circular buffers
@@ -282,7 +285,22 @@ export class SSTVDecoder {
   }
 
   /**
+   * Clear the image buffer to opaque black.
+   */
+  private clearImage(): void {
+    // Fill with black pixels (R=G=B=0, A=255) in a single pass
+    this.imageData.fill(0);
+    for (let i = 3; i < this.imageData.length; i += 4) {
+      this.imageData[i] = 255;
+    }
+  }
+
+  /**
    * Reset decoder
+   *
+   * Fully resets EVERY piece of per-session state so that a session started
+   * afterwards cannot observe progress, pixels, buffered samples or sync
+   * state left over from the previous session (mode switch / reset / restart).
    */
   reset(): void {
     this.currentLine = 0;
@@ -293,21 +311,24 @@ export class SSTVDecoder {
     this.sampleCounter = 0;
     this.lastLogTime = 0;
     this.absoluteSamplePosition = 0;
+    this.signalStrength = 0;
 
-    // Reset sync detector state
+    // Reset sync detector and mode-specific line decoder state
+    // (e.g. Robot36's stored interlaced even-line pixels, filter histories)
     this.syncDetector.reset();
     this.lineDecoder.reset();
 
-    // Clear audio buffer
+    // Clear BOTH circular audio buffers. Stale demodulated samples left here
+    // would otherwise be stitched into the first line decoded after restart,
+    // producing cross-session color/line artifacts.
     this.audioBuffer.fill(0);
-
-    // Clear image data to black
-    for (let i = 0; i < this.imageData.length; i += 4) {
-      this.imageData[i] = 0;       // R
-      this.imageData[i + 1] = 0;   // G
-      this.imageData[i + 2] = 0;   // B
-      this.imageData[i + 3] = 255; // A
+    this.demodulatedBuffer.fill(0);
+    if (this.demodScratch.length > 0) {
+      this.demodScratch.fill(0);
     }
+
+    // Clear decoded image to black
+    this.clearImage();
   }
 
   /**

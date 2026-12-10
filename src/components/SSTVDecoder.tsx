@@ -17,22 +17,37 @@ export default function SSTVDecoder({ selectedMode, onModeChange }: SSTVDecoderP
   const waveformCanvasRef = useRef<HTMLCanvasElement>(null);
   const animationFrameRef = useRef<number | null>(null);
   const waveformHistoryRef = useRef<Float32Array[]>([]);
+  // Reusable analyser scratch arrays (allocated once, grown on demand)
+  const spectrumDataRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
+  const waveformDataRef = useRef<Float32Array<ArrayBuffer> | null>(null);
+  // Mirror of state.isRecording for the persistent render loop
+  const isRecordingRef = useRef(false);
 
   const {
     state,
     startRecording,
     stopRecording,
     resetDecoder,
+    switchMode,
     getImageData,
     getDimensions,
     getAnalyser,
   } = useAudioProcessor(selectedMode);
 
+  useEffect(() => {
+    isRecordingRef.current = state.isRecording;
+  }, [state.isRecording]);
+
+  // Switching mode at any time starts a completely fresh decode session.
+  // While recording the audio graph stays alive (instant recovery); while
+  // idle the previous session's image/stats are discarded immediately.
   const handleModeChange = (newMode: SSTVMode) => {
-    // Stop recording if active
-    if (state.isRecording) {
-      stopRecording();
+    if (newMode === selectedMode) {
+      return;
     }
+    switchMode(newMode);
+    // Clear visual history belonging to the previous session
+    waveformHistoryRef.current = [];
     onModeChange(newMode);
   };
 
@@ -45,7 +60,10 @@ export default function SSTVDecoder({ selectedMode, onModeChange }: SSTVDecoderP
     if (!ctx) return;
 
     const bufferLength = analyser.frequencyBinCount;
-    const dataArray = new Uint8Array(bufferLength);
+    if (!spectrumDataRef.current || spectrumDataRef.current.length !== bufferLength) {
+      spectrumDataRef.current = new Uint8Array(bufferLength);
+    }
+    const dataArray = spectrumDataRef.current;
     analyser.getByteFrequencyData(dataArray);
 
     const sampleRate = analyser.context.sampleRate;
@@ -172,9 +190,12 @@ export default function SSTVDecoder({ selectedMode, onModeChange }: SSTVDecoderP
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    // Get time domain data
+    // Get time domain data (reuse scratch buffer to avoid per-frame allocation)
     const bufferLength = analyser.fftSize;
-    const dataArray = new Float32Array(bufferLength);
+    if (!waveformDataRef.current || waveformDataRef.current.length !== bufferLength) {
+      waveformDataRef.current = new Float32Array(bufferLength);
+    }
+    const dataArray = waveformDataRef.current;
     analyser.getFloatTimeDomainData(dataArray);
 
     // Store waveform data in history (keep last 300 frames for ~10 seconds at 30fps)
@@ -288,7 +309,10 @@ export default function SSTVDecoder({ selectedMode, onModeChange }: SSTVDecoderP
     ctx.fillText('now', canvas.width - 20, plotHeight + 18);
   }, [getAnalyser]);
 
-  // Update canvas with decoded image
+  // Update canvas with decoded image.
+  // A single persistent requestAnimationFrame loop (mounted once) reads the
+  // current decoder via refs, so mode switches / resets never tear down and
+  // rebuild the rendering pipeline (no jank, no leaked frames).
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -296,63 +320,76 @@ export default function SSTVDecoder({ selectedMode, onModeChange }: SSTVDecoderP
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const dimensions = getDimensions();
-
-    // Create an offscreen canvas that matches SSTV dimensions
-    const offscreenCanvas = document.createElement('canvas');
-    offscreenCanvas.width = dimensions.width;
-    offscreenCanvas.height = dimensions.height;
-    const offscreenCtx = offscreenCanvas.getContext('2d');
-
-    if (!offscreenCtx) return;
-
     // Disable image smoothing for crisp pixels
     ctx.imageSmoothingEnabled = false;
-    offscreenCtx.imageSmoothingEnabled = false;
 
-    // Clear both canvases initially
-    ctx.fillStyle = 'black';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    offscreenCtx.fillStyle = 'black';
-    offscreenCtx.fillRect(0, 0, offscreenCanvas.width, offscreenCanvas.height);
+    let offscreenCanvas: HTMLCanvasElement | null = null;
+    let offscreenCtx: CanvasRenderingContext2D | null = null;
+    let offscreenWidth = 0;
+    let offscreenHeight = 0;
+    // Identity of the decoder buffer currently shown. A new identity means a
+    // new decode session (start / reset / mode switch), which requires a
+    // black canvas and a fresh offscreen buffer before drawing anything.
+    let renderedBuffer: Uint8ClampedArray | null = null;
 
-    let lastRenderedLine = -1;
+    const ensureOffscreen = (width: number, height: number) => {
+      if (!offscreenCanvas || offscreenWidth !== width || offscreenHeight !== height) {
+        offscreenCanvas = document.createElement('canvas');
+        offscreenCanvas.width = width;
+        offscreenCanvas.height = height;
+        offscreenCtx = offscreenCanvas.getContext('2d');
+        offscreenWidth = width;
+        offscreenHeight = height;
+        if (offscreenCtx) {
+          offscreenCtx.imageSmoothingEnabled = false;
+        }
+      }
+    };
 
     const updateCanvas = () => {
+      const dimensions = getDimensions();
       const imageData = getImageData();
-      const currentLine = state.stats?.currentLine ?? 0;
 
-      // Always update to see the progressive image (even when paused)
-      if (imageData && offscreenCtx) {
-        // Debug: Check if we have any non-black pixels
-        if (state.isRecording && currentLine > lastRenderedLine && currentLine % 10 === 0) {
-          let nonBlackPixels = 0;
-          for (let i = 0; i < imageData.length; i += 4) {
-            if (imageData[i] > 0 || imageData[i+1] > 0 || imageData[i+2] > 0) {
-              nonBlackPixels++;
-            }
-          }
-          console.log(`Line ${currentLine}: ${nonBlackPixels} non-black pixels in imageData`);
+      if (!imageData) {
+        // No active session (e.g. mode switched while idle): make sure the
+        // previous session's pixels do not remain on screen.
+        if (renderedBuffer !== null) {
+          renderedBuffer = null;
+          ctx.fillStyle = 'black';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }
+      } else {
+        const bufferIsNew = imageData !== renderedBuffer;
+
+        // New session: wipe the canvas so no pixel from the previous session
+        // can remain visible (including across dimension changes).
+        if (bufferIsNew) {
+          renderedBuffer = imageData;
+          ctx.fillStyle = 'black';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
         }
 
-        // Create ImageData from a copy of the decoder's buffer
-        const imgData = new ImageData(
-          new Uint8ClampedArray(imageData),
-          dimensions.width,
-          dimensions.height
-        );
+        ensureOffscreen(dimensions.width, dimensions.height);
 
-        // Put the complete image data on the offscreen canvas
-        offscreenCtx.putImageData(imgData, 0, 0);
-
-        // Draw to main canvas without clearing (preserve all previous lines)
-        ctx.drawImage(offscreenCanvas, 0, 0, canvas.width, canvas.height);
-
-        lastRenderedLine = currentLine;
+        if (offscreenCtx && offscreenCanvas) {
+          // Defensive: buffer length must match the reported dimensions
+          const expectedLength = dimensions.width * dimensions.height * 4;
+          if (imageData.length === expectedLength) {
+            // Wrap the decoder's own buffer directly — zero per-frame copy.
+            // The decoder always allocates a plain ArrayBuffer-backed array.
+            const imgData = new ImageData(
+              imageData as Uint8ClampedArray<ArrayBuffer>,
+              dimensions.width,
+              dimensions.height
+            );
+            offscreenCtx.putImageData(imgData, 0, 0);
+            ctx.drawImage(offscreenCanvas, 0, 0, canvas.width, canvas.height);
+          }
+        }
       }
 
-      // Draw spectrum, spectrogram, and waveform only when recording
-      if (state.isRecording) {
+      // Draw spectrum, spectrogram, and waveform only while a session is live
+      if (isRecordingRef.current) {
         const spectrumCanvas = spectrumCanvasRef.current;
         const spectrogramCanvas = spectrogramCanvasRef.current;
         const waveformCanvas = waveformCanvasRef.current;
@@ -360,13 +397,11 @@ export default function SSTVDecoder({ selectedMode, onModeChange }: SSTVDecoderP
         if (spectrumCanvas) {
           const frequencyData = drawSpectrum(spectrumCanvas);
 
-          // Update spectrogram with the frequency data
           if (spectrogramCanvas && frequencyData) {
             drawSpectrogram(spectrogramCanvas, frequencyData);
           }
         }
 
-        // Update waveform timeline
         if (waveformCanvas) {
           drawWaveform(waveformCanvas);
         }
@@ -378,11 +413,15 @@ export default function SSTVDecoder({ selectedMode, onModeChange }: SSTVDecoderP
     animationFrameRef.current = requestAnimationFrame(updateCanvas);
 
     return () => {
-      if (animationFrameRef.current) {
+      if (animationFrameRef.current !== null) {
         cancelAnimationFrame(animationFrameRef.current);
+        animationFrameRef.current = null;
       }
     };
-  }, [state.isRecording, state.stats?.currentLine, getImageData, getDimensions, drawSpectrum, drawSpectrogram, drawWaveform, getAnalyser]);
+    // Mount once: every value used inside the loop is accessed via stable
+    // callbacks/refs, so no re-subscription happens on stats updates.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const handleStart = async () => {
     await startRecording();
@@ -394,7 +433,7 @@ export default function SSTVDecoder({ selectedMode, onModeChange }: SSTVDecoderP
 
   const handleReset = () => {
     resetDecoder();
-    // Clear waveform history
+    // Clear visualization history belonging to the previous session
     waveformHistoryRef.current = [];
   };
 
@@ -409,7 +448,7 @@ export default function SSTVDecoder({ selectedMode, onModeChange }: SSTVDecoderP
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, -5);
-      link.download = `sstv-decode-robot36-${timestamp}.png`;
+      link.download = `sstv-decode-${selectedMode.toLowerCase()}-${timestamp}.png`;
       link.href = url;
       link.click();
 
@@ -432,11 +471,12 @@ export default function SSTVDecoder({ selectedMode, onModeChange }: SSTVDecoderP
 
   return (
     <div className="space-y-4 sm:space-y-6">
-      {/* Settings Panel - floating cog icon */}
+      {/* Settings Panel - floating cog icon.
+          Mode switching stays available during decoding: it starts a fresh
+          session without tearing down the microphone/audio graph. */}
       <SettingsPanel
         currentMode={selectedMode}
         onModeChange={handleModeChange}
-        disabled={state.isRecording}
       />
 
       {/* Controls */}
