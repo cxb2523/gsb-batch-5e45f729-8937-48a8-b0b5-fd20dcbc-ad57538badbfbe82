@@ -1,9 +1,16 @@
 import React from 'react';
 
 import Hammer from 'react-hammerjs';
-import { clamp, round, throttle, debounce } from 'lodash';
+import { clamp, round, throttle } from 'lodash';
 
 require('./knob.sass')
+
+// pick the value the knob should display: persisted knob value when it exists
+// (0 is a valid value and must be kept), otherwise the live parameter value.
+let displayValue = (props) => {
+  if (props.val === undefined || props.val === null) return props.initVal
+  return props.val
+}
 
 export default class Knob extends React.Component {
 
@@ -13,8 +20,7 @@ export default class Knob extends React.Component {
     let decimals = (this.props.step + "").split(".")[1]
     let precision = decimals ? decimals.length : 0
 
-    // console.log(props.initVal, )
-    let val = props.initVal ? props.initVal : props.val
+    let val = displayValue(props)
 
     this.state = {
       startingVal: 0,
@@ -22,23 +28,28 @@ export default class Knob extends React.Component {
       currentPercentage: 0,
       precision: precision
     }
-
-    // console.log(this.props.name, this.state.val, props.initVal, props.val)
   }
 
   componentDidMount () {
     this.updateCurrentPercentage()
   }
 
-
-  componentWillUpdate (nextProps, nextState) {
-    // console.log('componentWillUpdate', nextProps, nextState)
-    nextState.variable = nextProps.variable
+  // The mixer reuses knob instances across mute/unmute and save cycles. Keep the
+  // knob in sync with the value coming from the data layer so the displayed
+  // value always matches the actual sounding parameter. Local drags call
+  // onValueChange which eventually flows back through props with the same value,
+  // so this does not fight the user's gesture.
+  componentWillReceiveProps (nextProps) {
+    let next = displayValue(nextProps)
+    if (next !== undefined && next !== null && Number(next) !== Number(this.state.val)) {
+      this.setState({val: Number(next)}, () => this.updateCurrentPercentage())
+      if (this.refs.input) this.refs.input.value = round(Number(next), this.state.precision)
+    }
   }
 
-  // shouldComponentUpdate(nextProps, nextState){
-  //   // return false;
-  // }
+  componentWillUpdate (nextProps, nextState) {
+    nextState.variable = nextProps.variable
+  }
 
   //
   // UX : touch management
@@ -64,7 +75,9 @@ export default class Knob extends React.Component {
   }
 
   modifyValueByInput = e => {
-    this.state.val = parseFloat(e.target.value)
+    let parsed = parseFloat(e.target.value)
+    if (isNaN(parsed)) return
+    this.state.val = parsed
 
     this.changeValue()
   }
@@ -87,11 +100,6 @@ export default class Knob extends React.Component {
     this.updateCurrentPercentage()
     this.props.onValueChange(this.state.val)
   }
-
-  // throttleChangeValue = throttle(() => {
-  //   this.updateCurrentPercentage()
-  //   this.props.onValueChange(this.state.val)
-  // }, 50)
 
 	render() {
 		return (
@@ -117,6 +125,6 @@ export default class Knob extends React.Component {
           </div>
         </Hammer>
       </div>
-    )
-  }
+		)
+	}
 }

@@ -1,4 +1,4 @@
-import {filter, reduce, intersection, indexOf, find, isEqual, each} from 'lodash';
+import {reduce, find, isEqual, each, intersection} from 'lodash';
 
 export let soundsWatcher = (props) => {
   // 1 DETECT SOUNDS ADDED
@@ -6,11 +6,8 @@ export let soundsWatcher = (props) => {
     if (!sound) return false
 
     let oldSound = find(props.array2, {'_id': sound._id})
-    if (!oldSound) {
-      if (props.added) {
-        // console.log(`${sound.name} added`)
-        return props.added(sound)
-      }
+    if (!oldSound && props.added) {
+      return props.added(sound)
     }
   })
 
@@ -20,14 +17,15 @@ export let soundsWatcher = (props) => {
 
     let newSound = find(props.array1, {'_id': sound._id})
     if (!newSound) {
-      if (props.deleted) {
-        // console.log(`${sound.name} deleted`)
-        return props.deleted(sound)
-      }
+      // always return here: without a current version of the sound there is
+      // nothing meaningful to diff, and calling updated(undefined) downstream
+      // used to crash the player mid-cycle.
+      if (props.deleted) return props.deleted(sound)
+      return false
     }
 
     // 3 DETECT SOUNDS UPDATED
-    let res = reduce(sound, (result, value, key) => isEqual(value, newSound[key]) ? result : result.concat(key), [])
+    let res = reduce(newSound, (result, value, key) => isEqual(value, sound[key]) ? result : result.concat(key), [])
 
     if (res.length === 0) return
 
@@ -36,11 +34,8 @@ export let soundsWatcher = (props) => {
         console.log(`${newSound.name} updated, prop ${res[0]} changed`)
         return props.updated(newSound, res[0])
       }
-    } else {
-      if (props.nothing) {
-        // console.log(`${newSound.name} NOT updated, prop ${res[0]} changed`)
-        return props.nothing(newSound, res[0])
-      }
+    } else if (props.nothing) {
+      return props.nothing(newSound, res[0])
     }
   })
 }

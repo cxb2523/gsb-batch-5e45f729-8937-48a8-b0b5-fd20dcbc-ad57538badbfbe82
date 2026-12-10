@@ -1,14 +1,19 @@
-import Tone from 'tone';
 import React from 'react';
 
-import { each, isNumber, find} from 'lodash';
+import { isNumber } from 'lodash';
 import styled from 'styled-components';
 
 import { Meteor } from 'meteor/meteor'
-import esprima from 'esprima'
 
 import Knob from './knob/Knob';
 import { updateParamsInCode } from '../code/updateParamsInCode';
+
+// current value of a parameter variable: persisted knob value wins (a value of
+// 0 is valid), otherwise fall back to the live tone parameter.
+let currentVarValue = variable => {
+  if (isNumber(variable[1].persistedValue)) return variable[1].persistedValue
+  return variable[1][variable[0]]
+}
 
 export default class MixTable extends React.Component {
   constructor(props){
@@ -16,23 +21,21 @@ export default class MixTable extends React.Component {
   }
 
   changeValue = (tone, i, value) => {
+    let variable = tone.options.vars[i]
+    if (!variable || !variable[1]) return
 
-    let nameProp = tone.options.vars[i][0]
-    if (isNumber(tone.options.vars[i][1].persistedValue)) tone.options.vars[i][1].persistedValue = value
-    else tone.options.vars[i][1][nameProp] = value
+    let nameProp = variable[0]
+    if (isNumber(variable[1].persistedValue)) variable[1].persistedValue = value
+    else variable[1][nameProp] = value
 
-    if (!tone.options.vars[i][1].amithesame) tone.options.vars[i][1].amithesame = 0
-    tone.options.vars[i][1].amithesame = tone.options.vars[i][1].amithesame + 1
+    if (!variable[1].amithesame) variable[1].amithesame = 0
+    variable[1].amithesame = variable[1].amithesame + 1
 
     Meteor.call('tones.update', tone)
   }
 
-  componentWillUpdate (nextProps, nextState) {
-    // console.log('MIXTABLE componentWillUpdate', nextProps, nextState)
-    // nextState.variable = nextProps.variable
-  }
-
   saveParamsTone = tone => {
+    if (!tone || !tone._id || !tone.soundId) return false
     updateParamsInCode(tone.soundId, tone._id)
   }
 
@@ -45,9 +48,9 @@ export default class MixTable extends React.Component {
             <div>
                {(tone.options && tone.options.vars) && tone.options.vars.map((v,i) =>
                   <Knob
-                    key={`${tone.id}-${i}`}
+                    key={`${tone._id}-${i}`}
                     name={v[0]}
-                    val={v[1].persistedValue ? v[1].persistedValue : v[1][v[0]]}
+                    val={currentVarValue(v)}
                     min={v[2]}
                     max={v[3]}
                     step={v[4]}
@@ -61,8 +64,8 @@ export default class MixTable extends React.Component {
         )}
         <Clear></Clear>
       </Table>
-    )
-  }
+		)
+	}
 }
 
 //

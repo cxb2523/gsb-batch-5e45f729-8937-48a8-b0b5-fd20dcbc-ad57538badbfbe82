@@ -4,7 +4,7 @@ import { Sounds } from '/imports/api/sounds.js';
 import { Songs } from '/imports/api/songs.js';
 
 import React from 'react';
-import { find, times, random } from 'lodash';
+import { find } from 'lodash';
 
 import AddSound from '../sound/AddSound.jsx';
 import Sound from '../sound/Sound.jsx';
@@ -35,7 +35,18 @@ export class MainScreen extends React.Component {
   componentWillUpdate(nextProps, nextState) {
     // get the selected song and its related sounds
     let selectedSong = find(nextProps.songs, {selected: true})
-    let songSounds = times(selectedSong.sounds.length, id => Sounds.findOne(selectedSong.sounds[id]))
+
+    if (!selectedSong) {
+      nextState.songSounds = []
+      nextState.selectedSong = false
+      return false
+    }
+
+    // a referenced sound may have just been deleted: filter the missing ids so
+    // the player and the list never operate on undefined sounds.
+    let songSounds = selectedSong.sounds
+      .map(id => Sounds.findOne(id))
+      .filter(sound => !!sound)
 
     nextState.songSounds = songSounds
     nextState.selectedSong = selectedSong

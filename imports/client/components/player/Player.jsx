@@ -11,7 +11,7 @@ import styled from 'styled-components';
 
 import { updateSound, removeSound } from './sounds';
 import { soundsWatcher } from './soundsWatcher';
-import { observeTones } from './tones';
+import { observeTones, stopObservingTones } from './tones';
 
 export default class Player extends React.Component {
 
@@ -58,6 +58,9 @@ export default class Player extends React.Component {
   }
 
   componentWillUnmount () {
+    // release the reactive listener so re-entering the screen does not stack
+    // observers (each stacked observer would re-apply knob changes).
+    stopObservingTones()
     Tone.Transport.stop()
   }
 

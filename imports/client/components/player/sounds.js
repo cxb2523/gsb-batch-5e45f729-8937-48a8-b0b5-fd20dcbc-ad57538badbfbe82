@@ -1,23 +1,55 @@
+import { Meteor } from 'meteor/meteor'
 import { evalCode } from '../code/evalCode';
-import { stopTone, startTone, persistTone, initTonesModifiers } from './tones';
+import { stopTone, startTone, persistTone, initTonesModifiers, disposeElements } from './tones';
 
-import {filter, isFunction, reduce, intersection, indexOf, find, isEqual, each, get} from 'lodash';
+import {filter, find, get} from 'lodash';
 
-tones = []
+let tones = []
 window.tones = tones
 
-// when sound is created or updated, call that function to generate its tome
-export let updateSound = (sound, props) => {
+// monotonic per-sound generation counter. Every (re)creation of a sound claims
+// a new generation; if an older update finishes after a newer one (e.g. a quick
+// mute -> unmute -> delete), its result is discarded so removed/muted sounds
+// can never be resurrected by a stale callback.
+let generations = {}
+let nextGeneration = soundId => {
+  generations[soundId] = (generations[soundId] || 0) + 1
+  return generations[soundId]
+}
+
+// when sound is created or updated, call that function to generate its tone
+export let updateSound = (sound) => {
 
   console.log('updateSound')
+
+  // tear down any previous instance first so we never hold two sounding copies
+  // of the same sound (this also keeps window.tones from growing over cycles).
+  // keepToneRecord=true: the mixer record is replaced atomically below instead
+  // of being deleted on its own.
   removeSound(sound, true)
   console.log('updateSound removeSound')
 
-  if (sound.muted) return {status:'ok'}
+  // claim the current generation AFTER the teardown so the check below is not
+  // invalidated by our own removeSound call.
+  let generation = nextGeneration(sound._id)
+
+  if (sound.muted) {
+    // a muted sound must disappear from the mixer too: drop its parameter
+    // record (the local tone was already torn down above).
+    Meteor.call('tones.removeFromSoundId', sound._id)
+    return {status:'ok'}
+  }
 
   let result = evalCode(sound.code)
 
   if (result.status === 'err') return result
+
+  // a mute/delete may have happened while the code was being evaluated:
+  // discard this stale instance instead of pushing a sound that should be off.
+  if (generation !== generations[sound._id]) {
+    disposeElements(get(result, 'body.e') || [])
+    return {status:'ok'}
+  }
 
   result = result.body
   result = {soundId: sound._id, name: sound.name, tone: result.c, elementsToDispose: result.e, options: result.o}
@@ -27,7 +59,7 @@ export let updateSound = (sound, props) => {
 
   window.tones.push(result)
 
-  initTonesModifiers(result.options.vars)
+  if (get(result, 'options.vars')) initTonesModifiers(result.options.vars)
 
   persistTone(result)
 
@@ -35,21 +67,25 @@ export let updateSound = (sound, props) => {
 }
 
 // when tone get removed
-export let removeSound = (sound) => {
+export let removeSound = (sound, keepToneRecord) => {
   let old = find(window.tones, {'soundId': sound._id})
 
-  old && stopTone(old.tone)
+  // invalidate any in-flight update for this sound so a late callback cannot
+  // re-push it after removal. During a sound (re)creation the caller owns the
+  // generation, so leave it untouched in that case.
+  if (!keepToneRecord) nextGeneration(sound._id)
 
-  if (get(old, 'elementsToDispose')) Tone.Transport.scheduleOnce(t => {
-    each(old.elementsToDispose, e => {
-      // if we have elementsToDispose, try to dispose them (tonejs)
-      if (isFunction(e.dispose)) try { e.dispose() } catch (e) { console.log('error when dispose() :'+ e.message) }
-
-      // then put them all equal to null to force the garbage collection process
-      e = null
-    })
-  }, 1)
+  if (old) {
+    stopTone(old.tone)
+    disposeElements(get(old, 'elementsToDispose') || [])
+  }
 
   window.tones = filter(window.tones, t => t.soundId !== sound._id)
-  Meteor.call('tones.removeFromSoundId', sound._id)
+
+  // keepToneRecord is only set while recreating an existing sound (updateSound),
+  // which re-inserts the record right after. On a real removal the mixer
+  // parameter record must be cleaned up too.
+  if (!keepToneRecord) {
+    Meteor.call('tones.removeFromSoundId', sound._id)
+  }
 }

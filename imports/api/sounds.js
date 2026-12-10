@@ -4,6 +4,7 @@ import { check } from 'meteor/check';
 import {random, each, filter} from 'lodash';
 
 import {Songs} from './songs';
+import {Tones} from './tones';
 
 export const Sounds = new Mongo.Collection('sounds');
 
@@ -29,6 +30,10 @@ Meteor.methods({
     check(soundId, String);
 
     Sounds.remove(soundId);
+
+    // remove the mixer parameter records of that sound so a deleted sound can
+    // never leave orphan parameters behind, even if the client is gone.
+    Tones.remove({soundId: soundId});
 
     // Clean orphan sounds id in songs
     Meteor.call('songs.cleanSoundsSongs')

@@ -6,7 +6,7 @@ import { Tones } from '/imports/api/tones.js';
 import { Sounds } from '/imports/api/sounds.js';
 import { Songs } from '/imports/api/songs.js';
 
-import { find, times, each } from 'lodash';
+import { find } from 'lodash';
 
 import React from 'react';
 import styled from 'styled-components';
@@ -27,8 +27,17 @@ class MixerScreen2 extends React.Component {
     // get the selected song and its related sounds
     let selectedSong = find(nextProps.songs, {selected: true})
 
-    if (!selectedSong) return false
-    let songSounds = times(selectedSong.sounds.length, id => Sounds.findOne(selectedSong.sounds[id]))
+    if (!selectedSong) {
+      nextState.songSounds = []
+      nextState.selectedSong = false
+      return false
+    }
+
+    // drop references to sounds that no longer exist so the mixer never renders
+    // (or calls methods on) an undefined sound.
+    let songSounds = selectedSong.sounds
+      .map(id => Sounds.findOne(id))
+      .filter(sound => !!sound)
 
     nextState.songSounds = songSounds
     nextState.selectedSong = selectedSong

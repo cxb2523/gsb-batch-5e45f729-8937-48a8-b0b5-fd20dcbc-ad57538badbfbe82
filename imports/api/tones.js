@@ -11,7 +11,7 @@ Meteor.publish('tones', () => Tones.find())
 
 Meteor.methods({
   'tones.insert'(tone) {
-    Tones.insert(tone);
+    Tones.insert({...tone, createdAt: new Date()});
   },
 
   'tones.removeFromSoundId'(soundId) {
