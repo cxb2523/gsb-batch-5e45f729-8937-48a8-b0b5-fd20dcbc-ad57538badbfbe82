@@ -1,0 +1,9 @@
+# 游戏资源及解包产物不入库
+unpacked/
+_samples/
+.claude/
+.DS_Store
+manifest/
+downloads/
+.idea
+.wrangler/

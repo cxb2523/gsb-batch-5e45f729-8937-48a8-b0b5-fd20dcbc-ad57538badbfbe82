@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>赛尔号动画播放器</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="theme-color" content="#0f1422">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<aside>
+  <div id="grip" title="拖动调整宽度，双击还原"></div>
+  <div class="brand">
+    <svg viewBox="0 0 34 34"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#6ea0ff"/><stop offset="1" stop-color="#2f4bd8"/></linearGradient></defs><circle cx="17" cy="17" r="10" fill="url(#lg)"/><ellipse cx="17" cy="17" rx="16" ry="5.2" fill="none" stroke="#8fb4ff" stroke-width="1.6" transform="rotate(-22 17 17)"/><circle cx="13.5" cy="13.5" r="2.6" fill="#fff" opacity=".35"/></svg>
+    <div><b>赛尔号动画播放器</b><small>Unity 资源包播放</small></div>
+    <div class="menu down"><button id="import" title="导入本地的资源包"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span>导入</span></button><div hidden>
+      <label><b>选择文件</b><small>一个或多个资源包</small><input type="file" id="files" multiple></label>
+      <label><b>选择文件夹</b><small>导入里面所有的资源包</small><input type="file" id="dir" webkitdirectory></label>
+      <button id="watch"></button>
+      <button id="install" hidden><b>安装为应用</b><small>放到桌面或主屏幕，全屏打开，断网也能看已导入的精灵</small></button>
+      <hr><p>也可以直接把文件或文件夹拖进页面</p>
+    </div></div>
+  </div>
+  <div class="qbox"><input id="q" type="search" placeholder="搜索精灵名称或 ID" autocomplete="off" enterkeyhint="search"><i></i></div>
+  <div class="filt"><select id="ftype" title="按属性筛选（双属性的精灵含其中之一即可）"><option value="">全部属性</option></select><select id="fcat" title="按分类筛选：年费和包月可以按年份看；专属关卡是有自己获取关卡的精灵，每周主打的基本都在里面；也可以按雌雄看"><option value="">全部分类</option></select><label class="chip" title="只显示已经导入的动画"><input type="checkbox" id="fmine">已导入</label><label class="chip" title="只显示收藏的精灵"><input type="checkbox" id="ffav">★ 收藏</label></div>
+  <div id="list"></div>
+  <div class="tip"><button id="clear" hidden>清空已保存的资源</button><kbd>空格</kbd> 播放 / 暂停 · <kbd>←</kbd> <kbd>→</kbd> 逐帧 · <kbd>↑</kbd> <kbd>↓</kbd> 切换<br>滚轮缩放 · 拖动平移 · 双击还原</div>
+</aside>
+<main>
+  <div class="top"><div id="title">未选择动画</div><div id="seqs"></div><div class="mode"><button data-m="view" class="on">预览</button><button data-m="battle">对战</button><button data-m="gallery">图鉴</button></div><button id="chartbtn" title="属性克制表">克制</button><button id="buildbtn" title="能力值：给当前精灵配性格和学习力，算出 100 级的能力值，对战也按它算">能力</button><div class="menu down"><button id="funbtn" title="用已导入的精灵玩点别的">玩法</button><div hidden><button data-k="quiz"><b>猜精灵</b><small>看剪影，四选一</small></button><button data-k="ult"><b>大招连播</b><small>左侧筛出来的已导入精灵，挨个放第五技能</small></button><button data-k="evo"><b>进化 / 皮肤连播</b><small>当前精灵的进化线和皮肤，一闪一个</small></button><button data-k="pair"><b>动作并排对比</b><small>两只精灵同一个动作，逐帧对齐着看</small></button><hr><button data-k="ar"><b>合影相机</b><small>摄像头画面里摆一只精灵，拍照或录视频</small></button><button data-k="desk"><b>桌面宠物</b><small>把当前精灵放进一个置顶的小窗口</small></button></div></div><button id="bgm" title="背景音乐（也可以拖入 mp3 等音频文件替换）"><svg viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5V5.5L7.5 9.5H4z"/><path class="wave" d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a7.8 7.8 0 0 1 0 11"/><path class="off" d="M16 9.5l5 5M21 9.5l-5 5"/></svg>音乐</button></div>
+  <div id="stage">
+    <canvas id="gl"></canvas><canvas id="c2d"></canvas>
+    <div id="info"></div>
+    <div id="guide" hidden><i></i><i></i><u></u><b></b></div>
+    <div id="petinfo"></div>
+    <div id="moves" hidden><header>技能<small></small><button title="关闭">×</button></header><div></div></div>
+    <div id="views"><button data-v="anim" class="on">动画</button><button data-v="poster">海报</button><button data-v="card">资料卡</button><button data-v="compare">对比</button></div>
+    <canvas id="poster"></canvas>
+    <div id="zoom"><button id="zout" title="缩小（-）">−</button><span id="zoomv" class="mono" title="还原（0 或双击画面）">100%</span><button id="zin" title="放大（+）">+</button></div>
+    <div id="result" hidden><div><h2></h2><p></p><div id="rsides"></div><footer><button id="again">再来一局</button><button id="resultx">留在战场</button></footer></div></div>
+    <div id="hud">
+      <div class="hp"><img class="ava" alt=""><div><b></b><i><s></s><small></small></i></div><u></u></div>
+      <div id="turn"><span></span><i></i><span></span><b></b></div>
+      <div class="hp r"><img class="ava" alt=""><div><b></b><i><s></s><small></small></i></div><u></u></div>
+    </div>
+    <div id="hint"><div>
+      <h2>还没有动画，两步开始</h2>
+      <section class="dlstep"><i></i><div><b>挑一只精灵，下载它的资源包</b>在<span class="d">左侧列表</span><span class="m">「精灵库」</span>里挑，或搜索名称 / ID，点右边的「下载」
+        <p><button id="gosearch"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>搜索精灵</button>试试<button class="eg">雷伊</button><button class="eg">盖亚</button><button class="eg">布布</button></p>
+      </div></section>
+      <section><i></i><div><b><span class="d">把资源包拖到这里</span><span class="m">导入下载好的资源包</span></b><span class="d">支持单个文件、多个文件或整个文件夹，也可以点左上角的「导入」选择</span><span class="m">点下载后页面底部会出现「选择文件」，选中刚下载的那个即可；也可以在「精灵库」右上角点「导入」</span>
+        <span class="orwatch">嫌每次拖太麻烦？<button id="gowatch">绑定一个文件夹</button> 放进去的资源包会自动出现</span>
+      </div></section>
+    </div></div>
+  </div>
+  <div class="transport">
+    <button class="ib" id="prev" title="上一帧（←）"><svg viewBox="0 0 24 24"><path d="M14.5 6l-6 6 6 6"/></svg></button>
+    <button id="play" title="播放 / 暂停（空格）"></button>
+    <button class="ib" id="next" title="下一帧（→）"><svg viewBox="0 0 24 24"><path d="M9.5 6l6 6-6 6"/></svg></button>
+    <div id="track"><input type="range" id="frame" min="0" value="0"><div id="marks"></div></div>
+    <span id="count" class="mono">0 / 0</span>
+    <button id="speed" class="mono" title="播放速度，点击切换">1×</button>
+    <span class="sep"></span>
+    <div class="menu"><button class="tog" id="huebtn" title="换色：转一转色相，做个异色版（预览、海报、资料卡和导出都跟着变）"><svg viewBox="0 0 24 24"><path d="M12 3.5c-3 3.6-5.5 6.4-5.5 9.6a5.5 5.5 0 0 0 11 0c0-3.2-2.500-6-5.5-9.600z"/><path d="M9.5 14.500a2.600 2.600 0 0 0 2.500 2.500"/></svg></button><div hidden id="huebox"><p>色相</p><input type="range" id="hue" min="0" max="360" value="0"><button id="hue0">还原</button></div></div>
+    <label class="tog" title="水平翻转"><input type="checkbox" id="mirror"><svg viewBox="0 0 24 24"><path d="M12 3v18M8 7l-5 5 5 5V7zM16 7l5 5-5 5V7z"/></svg></label>
+    <div class="menu"><button class="tog" id="bgbtn" title="背景：棋盘、绿幕、白色或自选颜色。选了纯色，导出的视频和动图也带这个底色"><svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="2.5"/><path d="M12 3.5v17M3.5 12h17"/><path d="M3.5 3.5H12V12H3.5zM12 12h8.5v8.5H12z" fill="currentColor" opacity=".3" stroke="none"/></svg></button><div hidden id="bgbox"><button data-bg="">默认</button><button data-bg="checker">棋盘</button><button data-bg="#00b140">绿幕</button><button data-bg="#ffffff">白色</button><label>自选颜色 <input type="color" id="bgcolor" value="#3355aa"></label></div></div>
+    <label class="tog" title="参考线：整段动作的范围（虚线）、这一帧的范围（实线）、原点和尺寸"><input type="checkbox" id="guideon"><svg viewBox="0 0 24 24"><rect x="4.5" y="6.5" width="15" height="11" rx="1" stroke-dasharray="2.500 2.500"/><path d="M12 3v18M3 12h18"/></svg></label>
+    <button class="tog" id="zen" title="全屏沉浸：只留舞台和播放条（F，再按一次或 Esc 退出）"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
+    <div class="menu"><button id="export" title="导出当前动作"><svg viewBox="0 0 24 24"><path d="M12 15V4m0 0L8 8m4-4 4 4M5 15v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/></svg>导出</button><div hidden><button data-k="webm">WebM 视频</button><button data-k="gif" data-s="240">GIF 动图（240，做表情包）</button><button data-k="gif" data-s="480">GIF 动图（480）</button><button data-k="webp" data-s="480">透明 WebP 动图（480）</button><button data-k="png">PNG 序列（zip）</button><button data-k="data">精灵数据文件</button><hr><button data-k="link">复制这个动画的链接</button></div></div>
+  </div>
+  <div class="pbar"><span></span><button id="pswap" class="ghost" hidden title="左右互换">交换左右</button><button id="psave"><svg viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 19h14"/></svg>保存图片</button></div>
+  <div class="battlebar">
+    <div class="bhead">
+      <h4><i></i>我方<b></b></h4>
+      <div class="ctl">
+        <label class="chip" title="双方轮流随机出招"><input type="checkbox" id="auto">自动对战</label>
+        <label class="chip" title="关掉回合制：点哪个技能就放哪个，不分先后手"><input type="checkbox" id="free">自由出招</label>
+        <label class="chip" title="属性技能和击败时的提示音"><input type="checkbox" id="sfx" checked>音效</label>
+        <label class="chip" title="只看演出：伤害数字照常飘，但不扣体力，打不死"><input type="checkbox" id="nodmg">不扣血</label>
+        <button id="rematch" title="双方体力和 PP 回满，从第 1 回合开始">重新开始</button>
+      </div>
+      <h4 class="r"><b></b>对方<i></i></h4>
+    </div>
+    <div class="side"><div class="skills"></div></div>
+    <div class="side r"><div class="skills r"></div></div>
+  </div>
+  <div id="gallery" hidden>
+    <header><b>图鉴</b><span id="gcount"></span>
+      <select id="gsort" title="排序"><option value="new">编号 · 新的在前</option><option value="id">编号 · 旧的在前</option><option value="total">种族值总和</option><option value="hp">体力</option><option value="atk">攻击</option><option value="def">防御</option><option value="spa">特攻</option><option value="spd">特防</option><option value="spe">速度</option></select>
+    </header>
+    <div id="ggrid"></div><div id="gempty" hidden></div>
+  </div>
+</main>
+<nav id="tabs">
+  <button data-t="list"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg>精灵库</button>
+  <button data-t="play"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M10 8.5v7l6-3.5z"/></svg>播放</button>
+</nav>
+<div id="toast" hidden></div>
+<div id="chart" class="dlg" hidden><div>
+  <header><b>属性克制表</b><small>点表头的属性，算它挨打是几倍</small><button id="chartx" title="关闭">×</button></header>
+  <div class="calc">防守方的属性<select id="cdef1"></select><select id="cdef2"></select><div id="calcout"></div></div>
+  <div id="chartlegend"><i class="x2">克制 ×2</i><i class="xh">微弱 ×½</i><i class="x0">无效 ×0</i><span>空格是 1 倍</span><span id="chartread"></span></div>
+  <div id="chartwrap"><div id="chartgrid"></div></div>
+</div></div>
+<div id="tip" hidden></div>
+<div id="show" hidden><header><b id="showtitle"></b><small>Esc 退出</small><button id="showx" title="退出（Esc）">×</button></header><canvas id="reel" width="1280" height="720"></canvas><div id="showui"></div></div>
+<div id="build" class="dlg" hidden><div>
+  <header><b id="bname">能力值</b><small>100 级 · 学习力每项最多 255，合计 510</small><button id="buildx" title="关闭">×</button></header>
+  <div class="calc">性格<select id="bnature"></select>个体<input id="biv" type="number" min="0" max="31"></div>
+  <div id="brows"></div>
+  <div class="calc">剩余学习力 <b id="bleft"></b><span id="bnote"></span><button id="breset" title="删掉这只精灵的配置">恢复默认</button></div>
+</div></div>
+<script src="unity.js"></script>
+<script src="data.js"></script>
+<script src="hashes.js"></script><!-- 精灵 ID → 资源包 hash 的对照表，由 GitHub Actions 定时从官方清单生成 -->
+<script src="js/render.js"></script>
+<script src="js/library.js"></script>
+<script src="js/poster.js"></script>
+<script src="js/list.js"></script>
+<script src="js/preview.js"></script>
+<script src="js/battle.js"></script>
+<script src="js/play.js"></script>
+<script src="js/audio.js"></script>
+<script src="js/main.js"></script>
+<script src="data-moves.js" async onload="useMoves()"></script><!-- 技能数据占了八成多，放在最后、不挡页面 -->
+</body>
+</html>

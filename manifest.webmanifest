@@ -1,0 +1,16 @@
+{
+  "name": "赛尔号动画播放器",
+  "short_name": "赛尔号播放器",
+  "description": "在浏览器里解析并播放赛尔号（Unity 版）的精灵动画，非官方同人工具",
+  "lang": "zh-CN",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0c0f17",
+  "theme_color": "#0c0f17",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

@@ -1,0 +1,58 @@
+# 每周官方更新后从官方地址取最新的资源清单和配置表，版本变了就重新生成 hashes.js / data.js / data-moves.js 并提交。
+# 官方资源没有开跨域，页面里读不到清单，所以由这里代取，页面同源加载 hashes.js。
+name: Update manifest
+on:
+  schedule:
+    # cron 用 UTC。官方每周更新的清单在周四晚上传（本期是北京时间周四 20:07），所以定在周四 20:09；
+    # 上传时刻每周会有出入，GitHub 的定时任务也常延后几分钟到几十分钟，另加一次每天 04:09 的兜底
+    - cron: '9 12 * * 4'
+    - cron: '9 20 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: manifest
+env:
+  CURL: curl -fsS --retry 5 --retry-all-errors --retry-delay 5
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update pet manifest (hashes.js)
+        run: |
+          set -euo pipefail
+          BASE=https://newseer.61.com/Assets/WebGL/PetAnimPackage
+          # 版本文件带一个每次不同的参数：官方 CDN 会把它缓存很多天，不带参数常常读到上一期的版本号，新精灵就一直加不上
+          VERSION=$($CURL --max-time 60 "$BASE/PackageManifest_PetAnimPackage.version?t=$(date +%s)")
+          [[ $VERSION =~ ^[0-9]{14}$ ]] || { echo "unexpected version: ${VERSION:0:40}"; exit 1; }
+          if grep -qF "\"version\":\"$VERSION\"" hashes.js 2>/dev/null; then echo "already at $VERSION"; exit 0; fi
+          $CURL --max-time 300 -o "$RUNNER_TEMP/manifest.bytes" "$BASE/PackageManifest_PetAnimPackage_$VERSION.bytes"
+          node tools/manifest.js "$RUNNER_TEMP/manifest.bytes" hashes.js
+          echo "MSG=${MSG:+$MSG, }pet manifest $VERSION" >> "$GITHUB_ENV"
+      # 配置表（精灵、技能、分类等）取 Windows 渠道的：WebGL 渠道的配置包常常落后几周。
+      # 这一步失败不影响上面的清单照常提交；解析结果明显不全时 tools/config.js 会报错退出，不会写出残缺的 data.js
+      - name: Update game data (data.js, data-moves.js)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          BASE=https://newseer.61.com/Assets/StandaloneWindows64/ConfigPackage
+          VERSION=$($CURL --max-time 60 "$BASE/PackageManifest_ConfigPackage.version?t=$(date +%s)")
+          [[ $VERSION =~ ^[0-9]{14}$ ]] || { echo "unexpected version: ${VERSION:0:40}"; exit 1; }
+          if head -c 200 data.js | grep -qF "版本 $VERSION"; then echo "already at $VERSION"; exit 0; fi
+          $CURL --max-time 300 -o "$RUNNER_TEMP/config.bytes" "$BASE/PackageManifest_ConfigPackage_$VERSION.bytes"
+          node tools/manifest.js "$RUNNER_TEMP/config.bytes" "$RUNNER_TEMP/config.tsv"
+          HASH=$(awk -F'\t' '$1 == "pgame_configs_bytes" { print $2 }' "$RUNNER_TEMP/config.tsv")
+          [[ $HASH =~ ^[0-9a-f]{32}$ ]] || { echo "config bundle not found in manifest"; exit 1; }
+          $CURL --max-time 600 -o "$RUNNER_TEMP/pgame_configs_bytes" "$BASE/$HASH"
+          node tools/config.js "$RUNNER_TEMP/pgame_configs_bytes" "$RUNNER_TEMP/config" "$VERSION"
+          cp "$RUNNER_TEMP/config/data.js" "$RUNNER_TEMP/config/data-moves.js" "$RUNNER_TEMP/config/text.js" .
+          echo "MSG=${MSG:+$MSG, }game data $VERSION" >> "$GITHUB_ENV"
+      - name: Commit
+        run: |
+          set -euo pipefail
+          git add hashes.js data.js data-moves.js text.js
+          if git diff --cached --quiet; then echo "nothing changed"; exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Update ${MSG:-data}"
+          git push

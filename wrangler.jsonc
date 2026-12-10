@@ -1,0 +1,7 @@
+{
+  "name": "seer-player",
+  "compatibility_date": "2026-11-27",
+  "observability": { "enabled": true },
+  "assets": { "directory": "." },
+  "previews": {}
+}

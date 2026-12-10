@@ -1,0 +1,22 @@
+# 每个 PR 和 main 上的每次提交都把页面真的跑一遍（tools/smoke.js）：导入精灵，过一遍预览、导出、筛选、对战和各个玩法
+name: Smoke test
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # 两只精灵的资源包缓存下来，官方地址连不上时也能跑
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/seer-smoke
+          key: smoke-pets-${{ hashFiles('hashes.js') }}
+          restore-keys: smoke-pets-
+      - run: node tools/smoke.js
