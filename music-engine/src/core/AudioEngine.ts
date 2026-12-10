@@ -185,15 +185,23 @@ export class AudioEngine {
    */
   async resume(timeoutMs = 1500): Promise<boolean> {
     if (this.ctxState() === 'running') return true;
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
         this.ctx.resume().catch((err) => {
           console.warn('[AudioEngine] resume rejected (needs user gesture?)', err);
         }),
-        new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+        new Promise<void>((resolve) => {
+          timeoutId = setTimeout(resolve, timeoutMs);
+        }),
       ]);
     } catch (err) {
       console.warn('[AudioEngine] resume failed', err);
+    } finally {
+      // The race's watchdog timer must not outlive the resume attempt: over
+      // many pause/resume rounds orphaned timers would accumulate (and keep
+      // fake-timer suites busy).
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
     }
     return this.ctxState() === 'running';
   }

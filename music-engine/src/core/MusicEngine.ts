@@ -57,6 +57,10 @@ export class MusicEngine {
   private transitionTarget: { styleId?: string; seed?: string } | null = null;
   private transitionTimer: ReturnType<typeof setTimeout> | null = null;
   private stopTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Delayed AudioContext.suspend() issued by pause(); tracked so a resume/
+   *  restart/dispose can cancel it and a stale callback can never suspend a
+   *  context that is playing again. */
+  private pauseSuspendTimer: ReturnType<typeof setTimeout> | null = null;
   private watchdog: ReturnType<typeof setInterval> | null = null;
   private watchdogMisses = 0;
   private warnedInstruments = new Set<string>();
@@ -162,10 +166,12 @@ export class MusicEngine {
     // A stop() may still be winding down; cancel it so ▶ always responds.
     // (Previously a press within the 200 ms wind-down was swallowed and the
     // player stayed idle until the button was pressed a second time.)
+    const stopWindDownPending = this.stopTimer !== null;
     if (this.stopTimer) {
       clearTimeout(this.stopTimer);
       this.stopTimer = null;
     }
+    this.clearPauseSuspendTimer();
     this.ensureAudio();
     if (!this.stylePlugin) this.ensureStyleSelected();
     if (!this.stylePlugin) throw new EngineError('No style registered', 'noStyle');
@@ -184,6 +190,12 @@ export class MusicEngine {
         'audioUnlockFailed',
       );
     }
+    // Cancelling stop()'s wind-down also cancels its deferred reset (queue
+    // clear, transport reset, generatedUntil=0, instance teardown). Perform that
+    // reset now, otherwise the restart inherits a stale generation high-water
+    // mark and the new style's events sit seconds ahead of the clock — the
+    // "UI shows playing but no new notes" starvation.
+    if (stopWindDownPending) this.resetStoppedTimeline();
     this.applyPendingTarget();
 
     if (!this.instance) this.instantiateStyle();
@@ -191,30 +203,65 @@ export class MusicEngine {
     if (!this.transport.isActive) this.transport.start(0, now + 0.02);
     // Undo a fade-out left behind by stop() (no-op on a fresh start).
     this.audio!.setFade(1, now + 0.02, 0.15);
-    this.scheduler!.start();
+    // Publish playing before the scheduler's immediate tick so that tick's
+    // generation pass is not skipped by the status guard.
     this.state.set('playing');
+    this.scheduler!.start();
     this.startWatchdog();
+  }
+
+  /**
+   * Synchronous counterpart of the stop() wind-down callback's cleanup, used
+   * when start() cancels a pending wind-down. Every piece of playback state is
+   * reset together, so a restart is a coherent t=0 run with the current
+   * style/seed instead of a half-reset timeline.
+   */
+  private resetStoppedTimeline(): void {
+    const a = this.audio;
+    if (a) {
+      const t = a.ctx.currentTime;
+      this.instruments.stopAll(t + 0.01, 0.04);
+    }
+    this.scheduler?.stop();
+    this.scheduler?.queue.clear();
+    this.transport.reset();
+    this.generatedUntil = 0;
+    this.teardownInstance();
+    if (a) a.setFade(1, a.ctx.currentTime, 0.02);
   }
 
   pause(): void {
     if (this.state.status !== 'playing') return;
-    this.cancelTransition(false);
+    this.cancelTransition();
     this.scheduler?.stop();
     this.stopWatchdog();
+    this.clearPauseSuspendTimer();
     const audio = this.audio;
     if (audio) {
       const now = audio.ctx.currentTime;
       audio.setFade(0, now + 0.01, 0.06);
-      setTimeout(() => {
+      const suspendTimer = setTimeout(() => {
+        if (this.pauseSuspendTimer === suspendTimer) this.pauseSuspendTimer = null;
         // If the user hit resume in the meantime, keep running.
         if (this.state.status === 'paused' && this.audio) void this.audio.suspend();
       }, 140);
+      this.pauseSuspendTimer = suspendTimer;
     }
     this.state.set('paused');
   }
 
+  private clearPauseSuspendTimer(): void {
+    if (this.pauseSuspendTimer !== null) {
+      clearTimeout(this.pauseSuspendTimer);
+      this.pauseSuspendTimer = null;
+    }
+  }
+
   async resume(): Promise<void> {
     if (this.state.status !== 'paused') return;
+    // Cancel the delayed suspend from pause(): resuming must not be followed
+    // by a stale context suspension (which would freeze the clock mid-track).
+    this.clearPauseSuspendTimer();
     this.ensureAudio();
     unlockIosAudioOutput(this.audio!.ctx);
     const running = await this.audio!.resume();
@@ -228,8 +275,10 @@ export class MusicEngine {
     const now = this.audio!.ctx.currentTime;
     this.applyPendingTarget();
     this.audio!.setFade(1, now + 0.02, 0.15);
-    this.scheduler?.start();
+    // State first: Scheduler.start() runs an immediate tick whose generate()
+    // pass requires status 'playing'.
     this.state.set('playing');
+    this.scheduler?.start();
     this.startWatchdog();
   }
 
@@ -237,7 +286,11 @@ export class MusicEngine {
     this.cancelTransition(true);
     this.scheduler?.stop();
     this.stopWatchdog();
-    if (this.stopTimer) clearTimeout(this.stopTimer);
+    this.clearPauseSuspendTimer();
+    if (this.stopTimer) {
+      clearTimeout(this.stopTimer);
+      this.stopTimer = null;
+    }
     const audio = this.audio;
     if (!audio) {
       this.teardownInstance();
@@ -282,9 +335,13 @@ export class MusicEngine {
       this.beginTransition({ seed: s });
       return;
     }
+    // Applied immediately while paused/idle. This is the newest value for this
+    // field, so it supersedes the same field in any target left by an earlier
+    // interrupted transition; the other field (e.g. a pending style switch
+    // when only the seed was edited) still lands on resume.
+    this.supersedePendingField('seed');
     this.seed = s;
-    this.teardownInstance(); // fresh deterministic replay from t=0
-    if (this.state.status === 'paused') this.generatedUntil = this.pausedPosition();
+    this.rebuildGenerationAtCurrentPosition(); // fresh deterministic replay from the commit point
     this.eventBus.emit('seed', { seed: s });
   }
 
@@ -299,11 +356,26 @@ export class MusicEngine {
       this.beginTransition({ styleId });
       return;
     }
+    // See setSeed(): the direct selection is the latest value for style and
+    // must win over a stale queued style; a queued seed is left intact.
+    this.supersedePendingField('styleId');
     this.stylePlugin = plugin;
     this.params.init(plugin.id, plugin.parameters);
-    this.teardownInstance();
-    if (this.state.status === 'paused') this.generatedUntil = this.pausedPosition();
+    this.rebuildGenerationAtCurrentPosition();
     this.eventBus.emit('style', { styleId: plugin.id });
+  }
+
+  /**
+   * Remove one field from the coalesced pending intent after a direct edit
+   * committed that field immediately while paused/idle. The remaining fields
+   * are still applied by start()/resume(); when nothing remains the pending
+   * intent is cleared.
+   */
+  private supersedePendingField(field: 'styleId' | 'seed'): void {
+    if (!this.pendingTarget) return;
+    const next: { styleId?: string; seed?: string } = { ...this.pendingTarget };
+    delete next[field];
+    this.pendingTarget = next.styleId !== undefined || next.seed !== undefined ? next : null;
   }
 
   setParameter(name: string, value: number | string | boolean): void {
@@ -487,6 +559,9 @@ export class MusicEngine {
     this.stop();
     if (this.transitionTimer) clearTimeout(this.transitionTimer);
     if (this.stopTimer) clearTimeout(this.stopTimer);
+    this.clearPauseSuspendTimer();
+    this.transitionTimer = null;
+    this.stopTimer = null;
     this.teardownInstance();
     this.instruments.disposeAll();
     this.fx.disposeAll();
@@ -727,46 +802,85 @@ export class MusicEngine {
     const waitMs = Math.max(0, (audioBoundary - now) * 1000 - 25);
     this.transitionTimer = setTimeout(() => {
       this.transitionTimer = null;
-      const a = this.audio;
-      if (!a) {
-        this.transitioning = false;
-        this.transitionTarget = null;
-        return;
-      }
-      const n2 = a.ctx.currentTime;
-      // Anything requested while this transition was in flight lands here too,
-      // so a rapid style/seed change is never silently discarded.
-      const effective: { styleId?: string; seed?: string } = {
-        ...target,
-        ...(this.pendingTarget ?? {}),
-      };
-      this.pendingTarget = null;
-      this.transitionTarget = null;
-      this.instruments.stopAll(n2 + 0.02, 0.05);
-      this.scheduler?.queue.clear();
-      this.teardownInstance();
-      if (effective.styleId) {
-        this.stylePlugin = this.validateStyle(effective.styleId);
-        this.params.init(this.stylePlugin.id, this.stylePlugin.parameters);
-        this.eventBus.emit('style', { styleId: this.stylePlugin.id });
-      }
-      if (effective.seed !== undefined) {
-        this.seed = effective.seed;
-        this.eventBus.emit('seed', { seed: this.seed });
-      }
-      this.generatedUntil = this.transport.isActive ? this.transport.positionAt(n2) : 0;
-      this.instantiateStyle();
-      a.setFade(1, n2 + 0.06, 1.1);
-      this.transitioning = false;
-      this.eventBus.emit('transition', { phase: 'end' });
-      this.scheduler?.start();
-      this.state.set('playing');
+      this.commitTransition(boundary, target);
     }, waitMs);
   }
 
   /** Remember a request made mid-transition (latest value per field wins). */
   private queueTarget(target: { styleId?: string; seed?: string }): void {
     this.pendingTarget = { ...(this.pendingTarget ?? {}), ...target };
+  }
+
+  /**
+   * Commit a transition at its musical boundary.
+   *
+   * The boundary *transport time* is the single anchor for the new stream:
+   * `generatedUntil` is set to it rather than to the clock time at which the
+   * timer happened to fire. Timers can fire early or late under tab throttling
+   * or a burst of clicks; anchoring to the boundary guarantees the new style's
+   * opening phrase is generated from the switch point (no missing prefix, no
+   * jump), while the scheduler's late-event guard drops anything that can no
+   * longer be heard on time.
+   */
+  private commitTransition(
+    boundary: number,
+    ownTarget: { styleId?: string; seed?: string },
+  ): void {
+    const a = this.audio;
+    if (!a) {
+      this.transitioning = false;
+      this.transitionTarget = null;
+      this.pendingTarget = { ...ownTarget, ...(this.pendingTarget ?? {}) };
+      this.eventBus.emit('transition', { phase: 'end' });
+      return;
+    }
+    // Pause/stop cancel the timer in the normal paths. This guard covers the
+    // races where the watchdog (or a system audio interruption) moved the state
+    // to paused first: never force the UI back to "playing" with a suspended
+    // clock — hand the intent to resume() instead.
+    if (this.state.status !== 'playing') {
+      this.transitioning = false;
+      this.transitionTarget = null;
+      this.pendingTarget = { ...ownTarget, ...(this.pendingTarget ?? {}) };
+      this.eventBus.emit('transition', { phase: 'end' });
+      return;
+    }
+
+    const n2 = a.ctx.currentTime;
+    // Anything requested while this transition was in flight lands here too,
+    // so a rapid style/seed change is never silently discarded.
+    const effective: { styleId?: string; seed?: string } = {
+      ...ownTarget,
+      ...(this.pendingTarget ?? {}),
+    };
+    this.pendingTarget = null;
+    this.transitionTarget = null;
+
+    // Cut the old style's ringing voices and discard every not-yet-dispatched
+    // old event so no old-style residue can sound after the boundary.
+    this.instruments.stopAll(n2 + 0.02, 0.05);
+    this.scheduler?.queue.clear();
+    this.teardownInstance();
+    if (effective.styleId) {
+      this.stylePlugin = this.validateStyle(effective.styleId);
+      this.params.init(this.stylePlugin.id, this.stylePlugin.parameters);
+      this.eventBus.emit('style', { styleId: this.stylePlugin.id });
+    }
+    if (effective.seed !== undefined) {
+      this.seed = effective.seed;
+      this.eventBus.emit('seed', { seed: this.seed });
+    }
+    // The new stream starts exactly at the committed boundary.
+    this.generatedUntil = boundary;
+    this.instantiateStyle();
+    a.setFade(1, n2 + 0.06, 1.1);
+    this.transitioning = false;
+    this.eventBus.emit('transition', { phase: 'end' });
+    this.state.set('playing');
+    this.scheduler?.start();
+    // Generate the first boundary window immediately (the interval then
+    // dispatches it on its next pass).
+    this.scheduler?.tick();
   }
 
   /**
@@ -778,6 +892,18 @@ export class MusicEngine {
     const target = this.pendingTarget;
     if (!target) return;
     this.pendingTarget = null;
+    this.commitTargetAtCurrentPosition(target);
+  }
+
+  /**
+   * Apply a coalesced style/seed intent and rebuild the generation timeline at
+   * the current transport position. The instance is torn down, every pending
+   * event is dropped and the generation high-water mark is re-anchored, so the
+   * freshly selected style/seed generates a continuous stream from the commit
+   * point — never replaying the old segment and never jumping ahead to a stale
+   * high-water mark (which would leave the UI "playing" with silent queue).
+   */
+  private commitTargetAtCurrentPosition(target: { styleId?: string; seed?: string }): void {
     if (target.styleId) {
       this.stylePlugin = this.validateStyle(target.styleId);
       this.params.init(this.stylePlugin.id, this.stylePlugin.parameters);
@@ -787,25 +913,44 @@ export class MusicEngine {
       this.seed = target.seed;
       this.eventBus.emit('seed', { seed: this.seed });
     }
-    this.teardownInstance();
-    if (this.state.status === 'paused') this.generatedUntil = this.pausedPosition();
+    this.rebuildGenerationAtCurrentPosition();
   }
 
-  private cancelTransition(immediate: boolean): void {
+  /**
+   * Tear down the active style instance and discard queued events, then set the
+   * generation high-water mark to the transport's current position (or 0 when
+   * the transport is stopped). The next generate() call starts exactly there.
+   */
+  private rebuildGenerationAtCurrentPosition(): void {
+    this.teardownInstance();
+    this.generatedUntil = this.transport.isActive ? this.pausedPosition() : 0;
+  }
+
+  /**
+   * Cancel the transition currently in flight. Its own target and every request
+   * coalesced into pendingTarget are merged into pendingTarget (latest field
+   * value wins), so an interrupted switch/seed is never lost and is applied by
+   * resume()/start() — unless a newer direct selection supersedes it first.
+   * Emits transition 'end' so UI affordances disabled at 'begin' (e.g. the
+   * play button) are re-enabled even on the pause-interrupt path.
+   */
+  private cancelTransition(immediate = false): void {
     if (!this.transitioning) return;
-    if (this.transitionTimer) clearTimeout(this.transitionTimer);
-    this.transitionTimer = null;
-    this.transitioning = false;
-    // Don't lose what the interrupted transition was heading towards.
-    if (this.transitionTarget) {
-      this.pendingTarget = { ...this.transitionTarget, ...(this.pendingTarget ?? {}) };
-      this.transitionTarget = null;
+    if (this.transitionTimer) {
+      clearTimeout(this.transitionTimer);
+      this.transitionTimer = null;
     }
+    this.transitioning = false;
+    this.pendingTarget = {
+      ...(this.transitionTarget ?? {}),
+      ...(this.pendingTarget ?? {}),
+    };
+    this.transitionTarget = null;
     if (immediate && this.audio) {
       const now = this.audio.ctx.currentTime;
       this.instruments.stopAll(now + 0.01, 0.05);
       this.teardownInstance();
-      this.eventBus.emit('transition', { phase: 'end' });
     }
+    this.eventBus.emit('transition', { phase: 'end' });
   }
 }
