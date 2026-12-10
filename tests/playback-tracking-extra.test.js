@@ -309,6 +309,81 @@ test('an item replaced before its resume seek ran is not seeked', async () => {
   assert.deepEqual(harness.seeks, []);
 });
 
+// Timers that remember which are still live, so a run of rapid switches can
+// prove the resume-seek timers it leaves behind are cancelled rather than
+// piling up until each would fire a second later.
+function trackerWithLiveTimerCount(overrides = {}) {
+  const live = new Set();
+  let nextId = 1;
+  const status = { position: 0, duration: 3600, paused: false };
+  const ticks = [];
+  const requests = [];
+  const context = vm.createContext({
+    module: { exports: {} },
+    setInterval(callback) {
+      ticks.push(callback);
+      return ticks.length;
+    },
+    clearInterval() {},
+    setTimeout(callback, delay) {
+      const id = nextId++;
+      live.add(id);
+      return id;
+    },
+    clearTimeout(id) {
+      live.delete(id);
+    },
+  });
+  runScript('src/lib/playback-tracking.js', context);
+  const tracker = context.module.exports.createPlaybackTrackingManager({
+    t: englishT,
+    core: { status, seekTo() {}, osd() {} },
+    http: {
+      async post(url, options) {
+        requests.push({ url, data: options.data });
+        return { statusCode: 204 };
+      },
+    },
+    preferences: { get: (key) => key === 'sync_playback_progress' },
+    buildJellyfinHeaders: () => ({}),
+    fetchPlaybackInfo: async () => ({ PlaySessionId: 'session' }),
+    fetchItemMetadata: async () => ({
+      UserData: { PlaybackPositionTicks: 600 * TICKS_PER_SECOND },
+    }),
+    secondsToTicks: (seconds) => Math.round(seconds * TICKS_PER_SECOND),
+    ticksToSeconds: (value) => value / TICKS_PER_SECOND,
+    log() {},
+    ...overrides,
+  });
+  return { tracker, status, requests, liveTimerCount: () => live.size };
+}
+
+test('rapid episode switches cancel the resume-seek timers they leave behind', async () => {
+  const { tracker, liveTimerCount } = trackerWithLiveTimerCount();
+
+  for (let i = 0; i < 30; i++) {
+    // The previous file ends (autoplay/replacement), then the next one loads
+    // before its one-second resume seek could run.
+    tracker.markTrackedFileEnded();
+    await tracker.startPlaybackTracking(SERVER, `episode-${i}`, 'key');
+    assert.ok(liveTimerCount() <= 1, `at most one resume-seek timer after switch ${i}`);
+  }
+  tracker.stopPlaybackTracking();
+
+  assert.equal(liveTimerCount(), 0, 'no resume-seek timer survives the final stop');
+});
+
+test('stopping while a resume seek is pending cancels its timer', async () => {
+  const { tracker, liveTimerCount } = trackerWithLiveTimerCount();
+
+  await tracker.startPlaybackTracking(SERVER, 'itemA', 'key');
+  await flush();
+  assert.equal(liveTimerCount(), 1);
+
+  tracker.stopPlaybackTracking();
+  assert.equal(liveTimerCount(), 0);
+});
+
 test('a failing resume seek does not throw out of the timer', async () => {
   const harness = createTracker({
     fetchItemMetadata: resumeAt(600),

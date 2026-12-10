@@ -31,6 +31,11 @@ function createPlaybackTrackingManager({
   let trackedFileEnded = false;
   let playbackTickCount = 0;
   let playbackTickTimer = null;
+  // The one-second timer that lands the resume seek. It must be cancelled when
+  // the file is replaced or tracking stops: rapid switches would otherwise
+  // leave a timer per discarded file pending until it fires, so the number of
+  // live timers would grow with every switch instead of staying flat.
+  let resumeSeekTimer = null;
   // The last stop report sent. Reopening the same item reads its resume point
   // only after this has landed, or the server still has the older position.
   // The wait is capped: a slow report must not hold the resume seek back
@@ -87,6 +92,13 @@ function createPlaybackTrackingManager({
 
   function settledGate(value) {
     return { promise: Promise.resolve(value), resolve() {}, settled: true };
+  }
+
+  function cancelResumeSeekTimer() {
+    if (resumeSeekTimer) {
+      clearTimeout(resumeSeekTimer);
+      resumeSeekTimer = null;
+    }
   }
 
   function openGate() {
@@ -175,7 +187,9 @@ function createPlaybackTrackingManager({
       }
 
       seekScheduled = true;
-      setTimeout(() => {
+      cancelResumeSeekTimer();
+      resumeSeekTimer = setTimeout(() => {
+        resumeSeekTimer = null;
         let seekTarget = null;
         try {
           // After the file ended, the player already shows the next one.
@@ -698,6 +712,7 @@ function createPlaybackTrackingManager({
     sessionRequestCounter++;
     cancelSeekBackWatch();
     cancelSeekReport();
+    cancelResumeSeekTimer();
     if (!currentPlaybackSession) return;
 
     trackedFileEnded = true;
@@ -776,6 +791,7 @@ function createPlaybackTrackingManager({
     sessionRequestCounter++;
     cancelSeekBackWatch();
     cancelSeekReport();
+    cancelResumeSeekTimer();
     // Nothing will seek this file any more; waiters must not hang. A start
     // that opens no gate of its own (sync turned off) must not hand out this
     // file's resume target to the next file.
