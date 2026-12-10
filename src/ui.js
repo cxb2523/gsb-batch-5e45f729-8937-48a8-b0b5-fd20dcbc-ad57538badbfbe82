@@ -99,6 +99,27 @@ export class UI {
     el.style.opacity = '';
   }
 
+  /** 换局/重赛/回标题时撤销尚未触发或尚未收尾的公告，防止旧公告冒进新一局 */
+  cancelAnnounce() {
+    clearTimeout(this.announceTimer);
+    this.announceTimer = null;
+    const el = $('announce-text');
+    el.classList.remove('slam');
+    el.style.opacity = 0;
+  }
+
+  /** 新一局：HUD 血条/能量条视图与差值缓存复位，避免从上一局残量缓动过来 */
+  resetView() {
+    this.hpView = { p1: { cur: 1, ghost: 1 }, p2: { cur: 1, ghost: 1 } };
+    this.meterView = { p1: 0, p2: 0 };
+    this._last = { p1fill: -1, p1ghost: -1, p1meter: -1, p2fill: -1, p2ghost: -1, p2meter: -1, timer: '', glow1: null, glow2: null, pips1: 0, pips2: 0 };
+    for (const id of ['combo-p1', 'combo-p2']) {
+      const el = $(id);
+      el.classList.remove('show');
+      el.textContent = '';
+    }
+  }
+
   // ---------- 结算 ----------
   showResult(winnerName, winnerLabel, s1, s2) {
     $('result-winner').textContent = `${winnerLabel} ${winnerName} 获胜！`;

@@ -14,6 +14,14 @@ export class FightCamera {
   addShake(v) { this.shake = Math.min(0.9, this.shake + v); }
   addZoomPunch(v) { this.zoomPunch = Math.min(0.5, this.zoomPunch + v); }
 
+  /** 换局/重赛/回标题时复位相机状态，杜绝上一局的震动/变焦/取景残留叠加 */
+  reset() {
+    this.shake = 0;
+    this.zoomPunch = 0;
+    this.look.set(0, 1.6, 0);
+    if (this.cam.fov !== 42) { this.cam.fov = 42; this.cam.updateProjectionMatrix(); }
+  }
+
   update(dt, f1, f2, opts = {}) {
     const midX = (f1.x + f2.x) / 2;
     const sep = Math.abs(f1.x - f2.x);

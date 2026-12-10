@@ -9,8 +9,12 @@ export class FX {
     this.scene = scene;
     this.particles = [];
     this.rings = [];
+    this.phantoms = [];
     this.flashEl = null;
-    // 共享粒子几何体（仅材质随生命周期销毁）
+    // 实例纪元：每次 clear() 自增，使清理前排队的延迟回调（如闪白淡出）在新一局失效
+    this._epoch = 0;
+    this._flashTimer = null;
+    // 共享粒子几何体（生命周期与 FX 实例一致，不随单局销毁；材质随生命周期销毁）
     this._particleGeo = new THREE.SphereGeometry(0.08, 6, 6);
     this._ringGeo = new THREE.TorusGeometry(0.1, 0.05, 8, 40);
     // 屏幕闪白层
@@ -18,6 +22,15 @@ export class FX {
     el.style.cssText = 'position:fixed;inset:0;z-index:15;pointer-events:none;background:#fff;opacity:0;transition:opacity .06s';
     document.body.appendChild(el);
     this.flashEl = el;
+  }
+
+  /** 释放一个特效对象的 GPU 资源（共享几何体绝不销毁，由 FX 实例统一持有） */
+  _disposeObject3D(obj, { sharedGeo = null } = {}) {
+    obj.traverse((o) => {
+      if (o.geometry && o.geometry !== sharedGeo) o.geometry.dispose?.();
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      for (const m of mats) m?.dispose?.();
+    });
   }
 
   _spawn(pos, color, size, opts) {
@@ -33,9 +46,15 @@ export class FX {
   }
 
   flash(a = 0.5, color = '#fff') {
+    const epoch = this._epoch;
     this.flashEl.style.background = color;
     this.flashEl.style.opacity = a;
-    setTimeout(() => { this.flashEl.style.opacity = 0; }, 60);
+    clearTimeout(this._flashTimer);
+    this._flashTimer = setTimeout(() => {
+      // 若期间发生过换局/重赛/回标题，旧闪白不得作用到新一局
+      if (epoch !== this._epoch) return;
+      this.flashEl.style.opacity = 0;
+    }, 60);
   }
 
   /** 打击火花 */
@@ -142,18 +161,16 @@ export class FX {
 
   update(dt) {
     // 幻狼掠袭
-    if (this.phantoms) {
-      for (let i = this.phantoms.length - 1; i >= 0; i--) {
-        const p = this.phantoms[i];
-        p.t += dt;
-        p.g.position.x += p.dir * p.speed * dt;
-        p.g.position.y = Math.sin(p.t * 30) * 0.05;
-        p.g.traverse?.((o) => { if (o.material) o.material.opacity = 0.55 * (1 - p.t / p.life); });
-        if (p.t >= p.life) {
-          this.scene.remove(p.g);
-          p.g.traverse((o) => { o.geometry?.dispose?.(); o.material?.dispose?.(); });
-          this.phantoms.splice(i, 1);
-        }
+    for (let i = this.phantoms.length - 1; i >= 0; i--) {
+      const p = this.phantoms[i];
+      p.t += dt;
+      p.g.position.x += p.dir * p.speed * dt;
+      p.g.position.y = Math.sin(p.t * 30) * 0.05;
+      p.g.traverse?.((o) => { if (o.material) o.material.opacity = 0.55 * (1 - p.t / p.life); });
+      if (p.t >= p.life) {
+        this.scene.remove(p.g);
+        this._disposeObject3D(p.g);
+        this.phantoms.splice(i, 1);
       }
     }
     for (let i = this.particles.length - 1; i >= 0; i--) {
@@ -165,8 +182,8 @@ export class FX {
       if (p.spin !== undefined) p.m.rotation.z += p.spin * dt;
       if (p.t >= p.life) {
         this.scene.remove(p.m);
-        if (p.spin !== undefined) p.m.geometry.dispose();   // 羽毛为专属几何
-        else p.m.material.dispose();   // 圆粒子共享几何，仅销毁材质
+        if (p.spin !== undefined) this._disposeObject3D(p.m);   // 羽毛为专属几何+专属材质
+        else this._disposeObject3D(p.m, { sharedGeo: this._particleGeo });   // 圆粒子共享几何，仅销毁材质
         this.particles.splice(i, 1);
       }
     }
@@ -179,16 +196,45 @@ export class FX {
       r.m.material.opacity = Math.pow(1 - k, 1.4) * 0.9;
       if (r.t >= r.life) {
         this.scene.remove(r.m);
-        r.m.material.dispose();   // 几何体为共享资源
+        this._disposeObject3D(r.m, { sharedGeo: this._ringGeo });   // 几何体为共享资源
         this.rings.splice(i, 1);
       }
     }
   }
 
+  /**
+   * 换局/重赛/回标题/演示重建时调用：
+   * 真正释放全部在途特效的 GPU 资源，并使清理前排队的延迟回调（闪白淡出等）失效，
+   * 杜绝旧特效叠加到下一局、显存随局数只涨不降。
+   */
   clear() {
-    for (const p of this.particles) { this.scene.remove(p.m); }
-    for (const r of this.rings) { this.scene.remove(r.m); }
-    for (const p of this.phantoms || []) { this.scene.remove(p.g); }
-    this.particles = []; this.rings = []; this.phantoms = [];
+    this._epoch++;
+    clearTimeout(this._flashTimer);
+    if (this.flashEl) this.flashEl.style.opacity = 0;
+    for (const p of this.particles) {
+      this.scene.remove(p.m);
+      if (p.spin !== undefined) this._disposeObject3D(p.m);
+      else this._disposeObject3D(p.m, { sharedGeo: this._particleGeo });
+    }
+    for (const r of this.rings) {
+      this.scene.remove(r.m);
+      this._disposeObject3D(r.m, { sharedGeo: this._ringGeo });
+    }
+    for (const p of this.phantoms) {
+      this.scene.remove(p.g);
+      this._disposeObject3D(p.g);
+    }
+    this.particles = [];
+    this.rings = [];
+    this.phantoms = [];
+  }
+
+  /** FX 实例随页面生命周期销毁时，释放共享几何体与 DOM 闪白层 */
+  dispose() {
+    this.clear();
+    this._particleGeo.dispose();
+    this._ringGeo.dispose();
+    this.flashEl?.remove();
+    this.flashEl = null;
   }
 }

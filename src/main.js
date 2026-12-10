@@ -19,7 +19,7 @@ import { FighterModel } from './model.js';
 const $ = (id) => document.getElementById(id);
 const BOOT_ID = Date.now().toString(36);   // 页面实例标识（截图命名用）
 
-class Game {
+export class Game {
   constructor() {
     this.phase = 'title';          // title / select / fight / result
     this.mode = 'local';
@@ -81,6 +81,9 @@ class Game {
     this._clock = performance.now();
     this._acc = 0;
     this._announceQ = [];
+    // 对局纪元：每次 teardown（换局/重赛/回标题/演示重建）自增，
+    // 上一局排队的延迟回调（公告/着色器编译等）触发时发现纪元已变即作废
+    this._matchEpoch = 0;
     // 固定步长主循环：rAF 驱动 + 定时器兜底（页面被节流时也能推进，120Hz 屏不会加速）
     this.simTime = 0;
     const q = new URLSearchParams(location.search);
@@ -273,14 +276,59 @@ class Game {
     this.ui.showOnly(['screen-title']);
   }
 
+  /**
+   * 释放上一局占用的全部画面资源与运行时状态。
+   * 每次换局/重赛/回标题/演示自动重建都会调用，保证显存与对象数量回落到单局水平，
+   * 且上一局排队的延迟提示、定时公告、特效收尾不会在新一局或标题界面冒出来。
+   * 同步执行、无重活（仅遍历 dispose），不会卡住主循环。
+   */
   _teardownFighters() {
-    // 释放 GPU 资源（几何体/材质/专属贴图），防止多局对战后显存泄漏导致的渐进卡顿
+    // 1) 纪元自增：所有在 teardown 前排队的延迟回调即刻作废
+    this._matchEpoch++;
+
+    // 2) 角色模型：几何体/材质/专属贴图全部 dispose，并从场景移除
     for (const f of this.fighters) f.model.dispose();
     this.fighters = [];
     this.world = null;
+
+    // 3) 特效：在途粒子/冲击环/幻狼的 GPU 资源全部释放，闪白等排队回调作废
     this.fx.clear();
+
+    // 4) 相机震动/变焦/取景复位，避免沿用到下一局
+    this.fcam.reset();
+
+    // 5) DOM 公告与 HUD 视图复位，撤销尚未收尾的公告定时器
+    this.ui.cancelAnnounce();
+    this.ui.resetView();
+
+    // 6) 联机循环与待下发事件清空
     this.net?.stopLoops();
     this._pendingNetEvts = [];
+    this._netLatest = null;
+    this.remoteInput = {};
+    this._prevRemote = {};
+
+    // 7) 战斗态缓存复位，杜绝按键边沿/回合流程/连击统计等残留进入下一局
+    this._justSnap = { p1: emptyInput(), p2: emptyInput() };
+    this._koLoserIdx = null;
+    this._winnerIdx = null;
+    this._fightAnnounced = false;
+    this._maxCombo = 0;
+    this._poseState = null;
+    this._wolfSide = false;
+    this.showcase = null;
+    this.ai = null;
+    this.aiP1 = null;
+    this._apAI = null;
+    this._apInp = null;
+    this.subPhase = 'intro';
+    this.subT = 0;
+  }
+
+  /** 安排一个延迟任务，仅在所属对局未被重建时执行（换局后旧回调自动失效） */
+  _safeTimeout(fn, ms) {
+    const epoch = this._matchEpoch;
+    setTimeout(() => { if (epoch === this._matchEpoch) fn(); }, ms);
   }
 
   // ================= 选人 =================
@@ -460,6 +508,8 @@ class Game {
   // ================= 比赛 =================
   startMatch(pick1, pick2) {
     this._teardownFighters();
+    // 演示压测：每一局重建后重新计时 9 秒，避免旧局累计时间让新局开局即触发重建
+    this._lastCycleT = this.simTime;
     // 舞台轮换（可用 &stage=night|forest|sunset 固定）
     const order = ['sunset', 'night', 'forest'];
     const stageId = this._stageParam || order[(this._stageSeq++) % order.length];
@@ -507,8 +557,11 @@ class Game {
 
     this.phase = 'fight';
     this._beginRound();
-    // 预编译着色器：避免双方首次出招/命中特效时的编译尖峰
+    // 预编译着色器：避免双方首次出招/命中特效时的编译尖峰。
+    // 用纪元守卫：若回调执行前已再次重建/回标题，则放弃这次编译，不触碰新场景
+    const epoch = this._matchEpoch;
     requestAnimationFrame(() => {
+      if (epoch !== this._matchEpoch) return;
       try { this.renderer.compile(this.scene, this.camera); } catch (e) { /* ignore */ }
     });
   }
@@ -907,7 +960,8 @@ class Game {
     }
     if (winnerIdx >= 0) {
       const label = this.fighters[winnerIdx].isP1 ? 'P1' : (this.mode === 'ai' ? 'AI' : 'P2');
-      setTimeout(() => {
+      // 纪元守卫：若 200ms 内已重赛/换局，上一局的获胜公告不得冒进新一局
+      this._safeTimeout(() => {
         this.ui.announce(`${label} ${this.fighters[winnerIdx].char.name} 胜`, { dur: 1.4, size: 'clamp(36px,6vw,72px)' });
       }, 200);
       this.netEvt({ k: 'winner', label: this.fighters[winnerIdx].isP1 ? 'P1' : 'P2', name: this.fighters[winnerIdx].char.name });
