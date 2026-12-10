@@ -19,8 +19,9 @@ import wx
 import wx.grid
 
 from background_music_player import BackgroundMusicPlayer
+from concurrency import PlaybackWorker, TaskSuperseded
 from constants import Config, Colors, Columns, FileTypes, Strings
-from projector import ProjectorWindow
+from projector import ProjectorWindow, MODE_IMAGES, MODE_VIDEO, MODE_COUNTDOWN
 from settings import SettingsDialog
 from logger import Logger
 from file_replacer import FileReplacer
@@ -118,6 +119,15 @@ class MainWindow(wx.Frame):
 
         self.player_time_update_timer = wx.Timer(self)
         self.Bind(wx.EVT_TIMER, self.player_time_update, self.player_time_update_timer)
+
+        # All blocking main-player work (playback, fade-out stops) is
+        # serialized on this single thread.  Generations make stale operations
+        # abort instead of fighting newer ones.
+        self.player_worker = PlaybackWorker('main-player-worker')
+        self.player_generation = 0  # Generation of the latest play/stop request
+        # Independent epoch for projection (image/video ZAD) requests, so a
+        # visual switch never invalidates the soundtrack player's generation.
+        self._display_generation = 0
 
         self.bg_player = BackgroundMusicPlayer(self)
         self.bg_player_timer = wx.Timer(self)
@@ -521,8 +531,14 @@ class MainWindow(wx.Frame):
         self.destroy_proj_win()
         self.on_text_win_close()
         self.on_timecode_win_close()
+        self.player_time_update_timer.Stop()
+        self.bg_player_timer.Stop()
+        self.player_worker.shutdown()
+        self.bg_player.shutdown()
         self.player.stop()
+        self.bg_player.player.stop()
         self.vlc_instance.release()
+        self.bg_player.vlc_instance.release()
         if e:
             e.Skip()
         else:
@@ -554,14 +570,67 @@ class MainWindow(wx.Frame):
                     self.on_close()
 
     def on_proj_win_close(self, e):
-        self.proj_win.countdown_panel.timer.Stop()
-        self.proj_win.Destroy()
+        proj_win = self.proj_win
+        if proj_win is None:
+            return
+        # Cancel the countdown first so its 100ms timer posts nothing after
+        # the widgets are gone.
+        proj_win.countdown_panel.cancel()
+        # Detach VLC's video output from the dying HWND so a playback can keep
+        # running audio-only and can be re-attached after the window is rebuilt.
+        if sys.platform == "win32":
+            try:
+                self.player.set_hwnd(0)
+            except Exception:
+                pass
+        elif sys.platform.startswith('linux'):
+            try:
+                self.player.set_xwindow(0)
+            except Exception:
+                pass
+        elif sys.platform == "darwin":
+            try:
+                self.player.set_nsobject(0)
+            except Exception:
+                pass
+        proj_win.Destroy()
         self.proj_win = None
 
     def on_bg_player_win_close(self, e):
-        self.bg_player.window.Destroy()
-        self.bg_player.window = None
+        if self.bg_player.window:
+            self.bg_player.window.Destroy()
+            self.bg_player.window = None
         self.play_bg_item.Enable(False)
+
+    def _proj_win_alive(self):
+        """True only while the projector window exists and is not being destroyed."""
+        return self.proj_win is not None and getattr(self.proj_win, 'alive', False)
+
+    def attach_video_panel(self, generation=None):
+        """Bind VLC video output to the projector's video panel.
+
+        Bounded retry: it gives up (instead of spinning forever like the old
+        ``while not ...: pass``) and never touches a window that has been
+        destroyed or superseded by a newer operation.
+        """
+        token = self.player_worker.token
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if generation is not None:
+                token.check(generation)
+            if not self._proj_win_alive():
+                return False
+            handle = self.proj_win.video_panel.GetHandle()
+            if handle:
+                if sys.platform.startswith('linux'):  # for Linux using the X Server
+                    self.player.set_xwindow(handle)
+                elif sys.platform == "win32":  # for Windows
+                    self.player.set_hwnd(handle)
+                elif sys.platform == "darwin":  # for MacOS
+                    self.player.set_nsobject(handle)
+                return True
+            token.interruptible_sleep(0.01, generation) if generation is not None else time.sleep(0.01)
+        return False
 
     def ensure_proj_win(self, e=None):
         no_window = not self.proj_win
@@ -571,7 +640,7 @@ class MainWindow(wx.Frame):
             self.vid_btn.Bind(wx.EVT_TOGGLEBUTTON, self.switch_to_vid)
             self.zad_btn.Bind(wx.EVT_TOGGLEBUTTON, self.show_zad)
             self.blk_btn.Bind(wx.EVT_TOGGLEBUTTON, lambda e: self.clear_zad(e, True))
-            self.switch_to_zad()
+            self._restore_projection_state()
             self.image_status("Projector Window Created")
         self.vid_btn.Enable(True)
         self.zad_btn.Enable(True)
@@ -581,9 +650,28 @@ class MainWindow(wx.Frame):
         wx.CallAfter(self.Raise)
         return no_window
 
+    def _restore_projection_state(self):
+        """Re-apply the current logical display state onto a freshly built window."""
+        if not self._proj_win_alive():
+            return
+        # If a video is playing, the new panel must host VLC's video output.
+        if self.player.get_state() in range(1, 4):
+            self.proj_win.switch_to_video()
+            self.attach_video_panel()
+            wx.CallAfter(lambda: self.proj_win.Layout() if self._proj_win_alive() else None)
+            self.vid_btn.SetValue(True)
+            self.zad_btn.SetValue(False)
+            self.blk_btn.SetValue(False)
+        else:
+            # Images / black screen.  The new bitmap is blank by default, which
+            # matches the black-screen fallback of clear_zad().
+            self.switch_to_zad()
+
     def destroy_proj_win(self, e=None):
         if not self.proj_win:
             return
+        # Go through the close handler so the countdown is cancelled and VLC is
+        # detached from the dying window.
         self.proj_win.Close(True)
         self.vid_btn.SetValue(False)
         self.vid_btn.Enable(False)
@@ -597,17 +685,17 @@ class MainWindow(wx.Frame):
 
     def switch_to_blackout(self, e=None):
         """ use self.clear_zad(e, True)  """
-        if not self.proj_win:
+        if not self._proj_win_alive():
             return
         self.vid_btn.SetValue(False)
         self.zad_btn.SetValue(False)
         self.blk_btn.SetValue(True)
         self.proj_win.switch_to_images()
         self.proj_win.no_show()
-        
+
     def switch_to_vid(self, e=None):
-        """ Call set_vlc_video_panel() until it returns True after this"""
-        if not self.proj_win:
+        """Show the video panel.  Video output binding happens in play_sync()."""
+        if not self._proj_win_alive():
             return
         self.vid_btn.SetValue(True)
         self.zad_btn.SetValue(False)
@@ -615,6 +703,8 @@ class MainWindow(wx.Frame):
         self.proj_win.switch_to_video()
 
     def set_vlc_video_panel(self):
+        if not self._proj_win_alive():
+            return False
         handle = self.proj_win.video_panel.GetHandle()
         if not handle:
             return False
@@ -627,7 +717,7 @@ class MainWindow(wx.Frame):
         return True
 
     def switch_to_zad(self, e=None):
-        if not self.proj_win:
+        if not self._proj_win_alive():
             return
         self.vid_btn.SetValue(False)
         self.zad_btn.SetValue(True)
@@ -640,36 +730,64 @@ class MainWindow(wx.Frame):
             self.play_async()
             return
 
+        num = self.get_num(self.grid.GetGridCursorRow())
+        # Each projection request gets its own epoch: if the operator fires
+        # another entry before this one is applied, stale queued UI work is
+        # dropped instead of painting the wrong (old) image.
+        self._display_generation += 1
+        display_generation = self._display_generation
+
         def delayed_run():
-            num = self.get_num(self.grid.GetGridCursorRow())
+            if (not self._proj_win_alive()
+                    or getattr(self, '_display_generation', None) != display_generation):
+                return
+            current_num = self.get_num(self.grid.GetGridCursorRow())
             try:
-                file_path = [f[1] for f in self.data[num]['files'].items() if f[0] in FileTypes.img_extensions][0]
-                if any([file_path.endswith(e) for e in FileTypes.video_extensions]):
-                    self.switch_to_vid()
-                    self.player.set_media(self.vlc_instance.media_new(file_path))
-                    while not self.set_vlc_video_panel():
-                        pass
-                    self.player.audio_set_mute(False)
-                    self.player.audio_set_volume(self.vol_control.GetValue())
-                    if self.player.play() != 0:  # [Play] button is pushed here!
-                        wx.CallAfter(lambda: self.image_status(u"Video ZAD FAILED №%s" % num))
-                        return
+                file_path = [f[1] for f in self.data[current_num]['files'].items()
+                             if f[0] in FileTypes.img_extensions][0]
+                if any([file_path.endswith(ext) for ext in FileTypes.video_extensions]):
+                    self._play_video_zad(current_num, file_path, display_generation)
                 else:
                     self.switch_to_zad()
                     self.proj_win.load_zad(file_path, True)
-                self.image_status(u"Showing №%s" % num)
+                self.image_status(u"Showing №%s" % current_num)
                 self.status("ZAD Fired!")
-                wx.CallAfter(lambda: self.proj_win.Layout())
+                wx.CallAfter(lambda: self.proj_win.Layout() if self._proj_win_alive() else None)
             except IndexError:
-                self.clear_zad(status=u"No ZAD for №%s" % num)
+                self.clear_zad(status=u"No ZAD for №%s" % current_num)
 
         if self.ensure_proj_win():
             wx.CallAfter(delayed_run)
         else:
             delayed_run()
 
+    def _play_video_zad(self, num, file_path, display_generation):
+        self.switch_to_vid()
+        self.player.set_media(self.vlc_instance.media_new(file_path))
+
+        def task(generation):
+            # The display epoch and the worker epoch must still agree, the
+            # window must still exist -- otherwise this video is already stale.
+            if (not self._proj_win_alive()
+                    or getattr(self, '_display_generation', None) != display_generation):
+                return
+            if not self.attach_video_panel(generation):
+                wx.CallAfter(lambda: self.image_status(u"Video ZAD FAILED №%s" % num)
+                             if self._proj_win_alive() else None)
+                return
+            self.player.audio_set_mute(False)
+            self.player.audio_set_volume(self.vol_control.GetValue())
+            if self.player.play() != 0:  # [Play] button is pushed here!
+                wx.CallAfter(lambda: self.image_status(u"Video ZAD FAILED №%s" % num)
+                             if self._proj_win_alive() else None)
+
+        # Bump: this video becomes the latest soundtrack operation, so any
+        # previous play/fade is superseded.  The display epoch is independent
+        # and keeps guarding against a stale ZAD request.
+        self.player_generation = self.player_worker.submit(task, bump=True)
+
     def clear_zad(self, e=None, no_show=False, status=u"ZAD Cleared"):
-        if not self.proj_win:
+        if not self._proj_win_alive():
             return
         if self.config[Config.BG_ZAD_PATH] and not no_show:
             self.switch_to_zad()
@@ -1017,6 +1135,12 @@ class MainWindow(wx.Frame):
             self.switch_to_vid()
         elif self.auto_zad.IsChecked():
             self.show_zad()
+        else:
+            # A sound-only entry still owns the projection: leave countdown /
+            # video mode so a previously shown countdown cannot keep running
+            # behind an audio track.  switch_to_images() also cancels it.
+            self.ensure_proj_win()
+            self.switch_to_zad()
 
         self.num_in_player = num
         self.current_playing_row = self.grid.GetGridCursorRow()
@@ -1024,16 +1148,25 @@ class MainWindow(wx.Frame):
          for col in range(self.grid.GetNumberCols())]
         wx.CallAfter(self.grid.ForceRefresh)
 
-        def delayed_run():
-            threading.Thread(target=self.play_sync, args=(self.vol_control.GetValue(), sound_only)).start()
-            self.player_time_update_timer.Start(self.player_time_update_interval_ms)
+        target_vol = self.vol_control.GetValue()
 
-        wx.CallAfter(delayed_run)  # because set_vlc_video_panel() needs some time...
+        def task(generation):
+            self.play_sync(target_vol, sound_only, generation)
 
-    def play_sync(self, target_vol, sound_only):
+        # One worker, one new generation: any previous play/fade still queued
+        # or running is superseded and stops at its next checkpoint.
+        self.player_generation = self.player_worker.submit(task)
+        self.player_time_update_timer.Start(self.player_time_update_interval_ms)
+
+    def play_sync(self, target_vol, sound_only, generation):
+        token = self.player_worker.token
         if not sound_only:
-            while not self.set_vlc_video_panel():
-                self.logger.log("Trying to get video panel handler...")
+            if not self.attach_video_panel(generation):
+                # Window gone or operation superseded: do not start a headless
+                # video that nobody asked for.
+                if token.generation == generation:
+                    wx.CallAfter(lambda: self.set_player_status(_('Video output unavailable !!!')))
+                return
 
         if self.player.play() != 0:  # [Play] button is pushed here!
             wx.CallAfter(lambda: self.set_player_status(_('Playback FAILED !!!')))
@@ -1041,29 +1174,47 @@ class MainWindow(wx.Frame):
 
         state = self.player.get_state()
         start = time.time()
+        deadline = start + 10.0
         while state != vlc.State.Playing:
+            token.check(generation)  # Abort promptly if a newer request arrived
+            if state in {vlc.State.Error, vlc.State.Ended, vlc.State.Stopped} or time.time() > deadline:
+                wx.CallAfter(lambda: self.set_player_status(_('Playback did not start !!!')))
+                return
             state = self.player.get_state()
             status = "%s [%.3fs]" % (self.player_state_parse(state), (time.time() - start))
-            wx.CallAfter(lambda: self.set_player_status(status))
+            wx.CallAfter(lambda s=status: self.set_player_status(s))
             self.logger.log(status)
-            time.sleep(0.007)
+            token.interruptible_sleep(0.007, generation)
         self.logger.log("Started playback in %.0fms" % ((time.time() - start) * 1000))
 
         if not sound_only:
-            wx.CallAfter(lambda: self.proj_win.Layout())
+            wx.CallAfter(lambda: self.proj_win.Layout() if self._proj_win_alive() else None)
 
         wx.CallAfter(lambda: self.fade_out_btn.Enable(True))
 
+        # Deterministic volume baseline: even if an interrupted fade-out left
+        # the player at some intermediate level, the new playback starts at the
+        # requested volume instead of inheriting a half-faded value.  The
+        # target is re-asserted until it reads back stably, because libvlc can
+        # drop a set issued while the media is still opening.
         start = time.time()
         status = '#'
+        volume_deadline = start + 3.0
         self.player.audio_set_mute(False)
-        self.player.audio_set_volume(target_vol)
-        while self.player.audio_get_volume() != target_vol:
+        stable_reads = 0
+        while time.time() < volume_deadline:
+            token.check(generation)
             self.player.audio_set_volume(target_vol)
-            status = "Trying to unmute... [%.3fs]" % (time.time() - start)
-            wx.CallAfter(lambda: self.set_player_status(status))
-            self.logger.log(status)
-            time.sleep(0.001)
+            token.interruptible_sleep(0.02, generation)
+            if self.player.audio_get_volume() == target_vol:
+                stable_reads += 1
+                if stable_reads >= 2:
+                    break
+            else:
+                stable_reads = 0
+                status = "Trying to unmute... [%.3fs]" % (time.time() - start)
+                wx.CallAfter(lambda s=status: self.set_player_status(s))
+                self.logger.log(status)
         if status[0] == 'T':
             self.logger.log("Unmuted in %.0fms" % ((time.time() - start) * 1000))
 
@@ -1081,33 +1232,47 @@ class MainWindow(wx.Frame):
         self.fade_out_btn.Enable(False)
 
         if self.current_playing_row is not None:
-            [self.grid.SetCellBackgroundColour(self.current_playing_row, col, Colors.ROW_SKIPPED)
+            row = self.current_playing_row
+            [self.grid.SetCellBackgroundColour(row, col, Colors.ROW_SKIPPED)
              for col in range(self.grid.GetNumberCols())]
             wx.CallAfter(self.grid.ForceRefresh)
 
-        if fade_out:
-            threading.Thread(target=self.fade_out_stop_sync,
-                             args=(self.fade_out_btn.GetLabel(),)).start()
-        else:
-            self.player.stop()
-            self.time_bar.SetRange(1)
-            self.time_bar.SetValue(0)
-            self.player_status = self.player_state_parse(self.player.get_state())
-            self.time_label.SetLabel('Stopped')
-            self.set_timecode('stop')
+        btn_label = self.fade_out_btn.GetLabel()
 
-    def fade_out_stop_sync(self, fade_out_btn_label):
+        def task(generation):
+            if fade_out:
+                self.fade_out_stop_sync(btn_label, generation)
+            else:
+                self.player.stop()
+
+                def ui_upd():
+                    self.time_bar.SetRange(1)
+                    self.time_bar.SetValue(0)
+                    self.player_status = self.player_state_parse(self.player.get_state())
+                    self.time_label.SetLabel('Stopped')
+                    self.set_timecode('stop')
+                wx.CallAfter(ui_upd)
+
+        # Bumps the generation: a fade still in progress is cancelled and this
+        # stop becomes the single latest operation.
+        self.player_generation = self.player_worker.submit(task)
+
+    def fade_out_stop_sync(self, fade_out_btn_label, generation):
+        token = self.player_worker.token
         for i in range(self.player.audio_get_volume(), 0, -1):
+            token.check(generation)
             self.set_vol(vol=i)
             vol_msg = 'Vol: %d' % self.player.audio_get_volume()
 
-            def ui_upd():
-                self.fade_out_btn.SetLabel(vol_msg)
-                self.player_status = 'Fading out... ' + vol_msg
+            def ui_upd(msg=vol_msg):
+                self.fade_out_btn.SetLabel(msg)
+                self.player_status = 'Fading out... ' + msg
 
             wx.CallAfter(ui_upd)
 
-            time.sleep(self.fade_out_delays_ms / float(1000))
+            token.interruptible_sleep(self.fade_out_delays_ms / float(1000), generation)
+
+        token.check(generation)
         self.player.stop()
 
         def ui_upd():
@@ -1144,6 +1309,12 @@ class MainWindow(wx.Frame):
         return self.player.get_state() in range(1, 4)  # Playing or going to play
 
     def player_time_update(self, e=None):
+        # Ignore ticks belonging to a superseded operation (e.g. a stop that
+        # was immediately followed by a new play): they must never flip the
+        # projection back to images or recolor the grid.
+        if self.player_generation != self.player_worker.generation:
+            return
+
         if self.is_playing:
             track_length, track_time = self.player.get_length(), self.player.get_time()
 
@@ -1172,7 +1343,9 @@ class MainWindow(wx.Frame):
             self.player_status = self.player_state_parse(self.player.get_state())
             self.switch_to_zad()
 
-            if self.grid.GetCellBackgroundColour(self.current_playing_row, 0) != Colors.ROW_SKIPPED:
+            if self.current_playing_row is not None and \
+                    0 <= self.current_playing_row < self.grid.GetNumberRows() and \
+                    self.grid.GetCellBackgroundColour(self.current_playing_row, 0) != Colors.ROW_SKIPPED:
                 [self.grid.SetCellBackgroundColour(self.current_playing_row, col, Colors.ROW_PLAYED_TO_END)
                  for col in range(self.grid.GetNumberCols())]
                 wx.CallAfter(self.grid.ForceRefresh)
@@ -1183,8 +1356,8 @@ class MainWindow(wx.Frame):
                     self.grid.SetGridCursor(self.current_playing_row, 0)
                     self.grid.SelectRow(self.current_playing_row)
 
-            self.grid.MakeCellVisible(self.current_playing_row, 0)
-            self.grid.SetFocus()
+                self.grid.MakeCellVisible(self.current_playing_row, 0)
+                self.grid.SetFocus()
             self.player_time_update_timer.Stop()
 
     # -------------------------------------------- Background Music Player --------------------------------------------
@@ -1238,7 +1411,6 @@ class MainWindow(wx.Frame):
         self.bg_player.player.audio_set_volume(value)
         if self.bg_player.window:
             self.bg_player.window.vol_slider.SetValue(value)
-
     def bg_player_timer_start(self, val):
         if val:
             self.bg_player_timer.Start(val)
@@ -1259,7 +1431,6 @@ class MainWindow(wx.Frame):
             else:
                 self.bg_player.window.time_label.SetBackgroundColour(
                     wx.SystemSettings.GetColour(wx.SYS_COLOUR_FRAMEBK))
-                pass
 
         player_state = self.bg_player.player.get_state()
         status = '%s Vol:%d Time:%s' % ('Seeking' if seeking_time else self.player_state_parse(player_state),
@@ -1274,6 +1445,7 @@ class MainWindow(wx.Frame):
             if player_state != vlc.State.Paused and self.bg_player.window:
                 self.bg_player.window.time_slider.SetValue(0)
             if player_state == vlc.State.Ended:
+                # Auto-advance: plays the next track through the single worker.
                 self.background_play()
 
     def on_bg_seek(self, e):

@@ -3,9 +3,19 @@ from datetime import *
 from constants import Config, Colors, wxWidgetsConstants
 
 
+# Display modes of the projector window.  At any moment exactly one of them
+# is active and the visible panel corresponds to it, so the projection always
+# matches the entry the operator has selected.
+MODE_IMAGES = 'images'
+MODE_VIDEO = 'video'
+MODE_COUNTDOWN = 'countdown'
+
+
 class ProjectorWindow(wx.Frame):
     def __init__(self, parent, screen=None):
         self.main_window = parent
+        self.alive = True          # Flips to False in Destroy(); guards all async callbacks
+        self.display_mode = MODE_IMAGES
 
         run_windowed = wx.Display.GetCount() <= screen or wx.Display.GetCount() < 2
         if screen is None or run_windowed:
@@ -61,8 +71,15 @@ class ProjectorWindow(wx.Frame):
                 wx.Panel.__init__(self, parent)
                 self.proj_window = parent
                 self.main_window = self.proj_window.main_window
-                self.timer = wx.Timer()
-                self.timer.Bind(wx.EVT_TIMER, self.update_time)
+                # The timer is OWNED by this panel, so wx stops it automatically
+                # when the panel (and its window) is destroyed, and it never
+                # outlives the widgets it updates.
+                self.timer = wx.Timer(self)
+                self.Bind(wx.EVT_TIMER, self.update_time, self.timer)
+                # Bumped on every start/cancel: ticks and queued callbacks that
+                # belong to an older countdown are ignored.
+                self.generation = 0
+                self.running = False
                 self.time_left = timedelta()
                 self.time_started = None
                 self.time_end = None
@@ -95,21 +112,24 @@ class ProjectorWindow(wx.Frame):
                 width, height = self.GetSize()
                 width *= 3/4  # Assuming 4:3
                 base_size = height if height < width else width
-                font_height = base_size / 3
+                font_height = int(base_size / 3)
 
                 font = self.countdown_text.GetFont()
                 font.SetPixelSize(wx.Size(0, font_height))
                 self.countdown_text.SetFont(font)
 
-                font.SetPixelSize(wx.Size(0, font_height / 3))
+                font.SetPixelSize(wx.Size(0, max(1, int(font_height / 3))))
                 self.info_text.SetFont(font)
                 self.time_text.SetFont(font)
                 if e:
                     e.Skip()
 
             def start_timer(self, minutes, text):
-                if not self.timer.IsRunning():
-                    self.timer.Start(100)
+                # A new countdown invalidates everything the previous one may
+                # still have queued, even if it was already finished.
+                self.generation += 1
+                self.running = True
+                self.timer.Start(100)
 
                 self.time_started = datetime.now() + timedelta(seconds=1)
                 self.time_end = self.time_started + timedelta(minutes=minutes)
@@ -119,11 +139,33 @@ class ProjectorWindow(wx.Frame):
                                         self.time_end.strftime("%H:%M"))
                 self.update_time()
 
+            def cancel(self):
+                """Stop the countdown without touching the panels.
+
+                Called whenever another entry (image/video/countdown) takes
+                over the projection, so a hidden countdown can never keep
+                ticking in the background.
+                """
+                self.generation += 1
+                self.running = False
+                if self.timer.IsRunning():
+                    self.timer.Stop()
+
             def update_time(self, e=None):
+                if not self.running or not self.proj_window.alive:
+                    return
+                generation = self.generation
                 self.time_left = self.time_end - datetime.now()
 
                 if self.time_left < timedelta(seconds=1):
+                    # Expire on the UI thread, but only if this countdown is
+                    # still the active operation AND still owns the projection.
                     def ui_upd():
+                        if (not self.proj_window.alive or not self.running
+                                or generation != self.generation
+                                or self.proj_window.display_mode != MODE_COUNTDOWN):
+                            return
+                        self.cancel()
                         self.proj_window.switch_to_images()
                         self.main_window.clear_zad(status=u"Poehali !!!")
                     wx.CallAfter(ui_upd)
@@ -132,6 +174,9 @@ class ProjectorWindow(wx.Frame):
                 string_time = str(self.time_left)
 
                 def ui_upd():
+                    if (not self.proj_window.alive or not self.running
+                            or generation != self.generation):
+                        return
                     self.countdown_text.SetLabel(string_time[:string_time.find('.')])
                     self.Layout()
                     self.main_window.image_status("Countdown: %s" % string_time)
@@ -152,6 +197,26 @@ class ProjectorWindow(wx.Frame):
 
         self.Bind(wx.EVT_CLOSE, self.main_window.on_proj_win_close)
 
+    def Destroy(self, *args, **kwargs):
+        # Mark dead first: every asynchronous callback checks this flag and
+        # therefore can never touch widgets of a window that is being torn down.
+        self.alive = False
+        try:
+            self.countdown_panel.cancel()
+        except Exception:
+            pass
+        return wx.Frame.Destroy(self, *args, **kwargs)
+
+    # --------------------------------------------- Central panel switching ---------------------------------------------
+
+    def _show_only(self, mode):
+        """Single place that maps a display mode to the visible panel."""
+        self.display_mode = mode
+        self.images_panel.Show(mode == MODE_IMAGES)
+        self.video_panel.Show(mode == MODE_VIDEO)
+        self.countdown_panel.Show(mode == MODE_COUNTDOWN)
+        self.Layout()
+
     def load_zad(self, file_path, fit=True):
         img = wx.Image(file_path, wx.BITMAP_TYPE_ANY)
         if fit:
@@ -164,29 +229,25 @@ class ProjectorWindow(wx.Frame):
         self.images_panel.Refresh()
 
     def switch_to_video(self, e=None):
-        if self.countdown_panel.IsShown():
-            self.countdown_panel.timer.Stop()
-            self.countdown_panel.Hide()
-        self.video_panel.Show()
-        self.images_panel.Hide()
+        self.countdown_panel.cancel()  # A running countdown must not survive the switch
+        self._show_only(MODE_VIDEO)
 
     def switch_to_images(self, e=None):
-        if self.countdown_panel.IsShown():
-            self.countdown_panel.timer.Stop()
-            self.countdown_panel.Hide()
-        self.video_panel.Hide()
-        self.images_panel.Show()
+        self.countdown_panel.cancel()
+        self._show_only(MODE_IMAGES)
 
     def launch_timer(self, time, text):
         self.video_panel.Hide()
         self.images_panel.Hide()
         self.countdown_panel.Show()
+        self.display_mode = MODE_COUNTDOWN
         self.Layout()
 
         if time[-1] == 'm':  # Assuming duration
             try:
                 minutes = float(time[:-1])
             except:
+                self.switch_to_images()  # Roll back so the projection stays consistent
                 return False
         elif ':' in time:  # Assuming time
             try:
@@ -195,7 +256,12 @@ class ProjectorWindow(wx.Frame):
                 time = now.replace(hour=time.hour, minute=time.minute + 1, second=0, microsecond=0)
                 minutes = (time - now).seconds // 60
             except:
+                self.switch_to_images()
                 return False
+        else:
+            # Neither an "Nm" duration nor an "HH:MM" clock time.
+            self.switch_to_images()  # Roll back so the projection stays consistent
+            return False
         self.countdown_panel.start_timer(minutes, text)
         return True
 
@@ -203,5 +269,3 @@ class ProjectorWindow(wx.Frame):
         self.images_panel.drawable_bitmap = \
             wx.Bitmap(wx.Image(*self.images_panel.drawable_bitmap.GetSize()))
         self.images_panel.Refresh()
-
-

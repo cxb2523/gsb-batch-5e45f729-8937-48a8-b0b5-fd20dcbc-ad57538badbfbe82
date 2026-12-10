@@ -8,6 +8,7 @@ import wx
 import wx.grid
 
 from constants import Colors, FileTypes, Config
+from concurrency import PlaybackWorker, TaskSuperseded
 
 
 class BackgroundMusicPlayer(object):
@@ -24,6 +25,41 @@ class BackgroundMusicPlayer(object):
         self.playlist = None
         self.current_track_i = -1
         self.fade_in_out = True
+
+        # All blocking work (track switches, fades, pauses) is serialized on
+        # this single thread.  F4/F3 pressed a hundred times in a row no longer
+        # creates a hundred threads, and a newer operation cancels the fade of
+        # the previous one via the worker's generation token.
+        self.worker = PlaybackWorker('BG-music-worker')
+
+    # ----------------------------------------------------- helpers -----------------------------------------------------
+
+    def _window_alive(self):
+        """True only if the optional BG window currently exists."""
+        return self.window is not None and bool(self.window)
+
+    def _post_ui(self, callback):
+        """Run ``callback`` on the UI thread, unless the window is gone."""
+        wx.CallAfter(self._guarded_ui, callback)
+
+    def _guarded_ui(self, callback):
+        try:
+            callback()
+        except (RuntimeError, AttributeError):
+            # The C++ window behind the wrapper was destroyed (closed window),
+            # or an optional UI element is simply absent.
+            pass
+
+    def _set_slider(self, value, label):
+        if self._window_alive():
+            self.window.vol_slider.SetValue(value)
+            self.window.vol_label.SetLabel(label)
+
+    def _set_status(self, text):
+        # The main window outlives this player, so the status bar is safe.
+        self.main_window.set_bg_player_status(text)
+
+    # ----------------------------------------------------- window ------------------------------------------------------
 
     def show_window(self):
         if not self.window:
@@ -63,121 +99,194 @@ class BackgroundMusicPlayer(object):
         if player_state in range(5):  # If playing
             self.window.pause_btn.SetValue(player_state == vlc.State.Paused)
 
+    # --------------------------------------------------- track control ---------------------------------------------------
+
     def switch_track_async(self, from_grid=True):
-        threading.Thread(target=self.switch_track_sync, args=(from_grid,)).start()
+        # Grid selection belongs to the UI thread: capture it HERE, before the
+        # task is enqueued, so a later selection change can't corrupt the index.
+        selected_row = None
+        if from_grid and self._window_alive():
+            selected_rows = self.window.grid.GetSelectedRows()
+            if selected_rows:
+                selected_row = selected_rows[0]
+
+        def task(generation):
+            self._switch_track_sync(generation, from_grid, selected_row)
+
+        self.worker.submit(task)
+        # The status timer is driven from the UI side and is idempotent.
         self.main_window.bg_player_timer_start(self.timer_update_ms)
 
-    def switch_track_sync(self, from_grid=True):
+    def _switch_track_sync(self, generation, from_grid, selected_row):
+        token = self.worker.token
         if not self.playlist:
             return
+
         if self.current_track_i >= 0:
             if self.player.get_state() in {vlc.State.Playing, vlc.State.Paused}:
                 self.playlist[self.current_track_i]['color'] = Colors.ROW_SKIPPED
                 if self.fade_in_out and self.player.get_state() == vlc.State.Playing:
-                    self.fade_out_sync(self.main_window.config[Config.BG_FADE_STOP_DELAYS])  # Blocks thread
+                    self.fade_out_sync(self.main_window.config[Config.BG_FADE_STOP_DELAYS], generation)
+                    token.check(generation)  # A newer request may have interrupted the fade
             else:
                 self.playlist[self.current_track_i]['color'] = Colors.ROW_PLAYED_TO_END
-        if self.window:
-            self.window.grid.SetCellBackgroundColour(self.current_track_i, 0,
-                                                     self.playlist[self.current_track_i]['color'])
-            self.window.grid.ForceRefresh()  # Updates colors
 
-        if self.window and from_grid:
-            self.current_track_i = self.window.grid.GetSelectedRows()[0]
+            if self._window_alive() and 0 <= self.current_track_i < self.window.grid.GetNumberRows():
+                row = self.current_track_i
+
+                def ui_upd():
+                    if self._window_alive():
+                        self.window.grid.SetCellBackgroundColour(row, 0, self.playlist[row]['color'])
+                        self.window.grid.ForceRefresh()
+                self._post_ui(ui_upd)
+
+        token.check(generation)
+
+        if from_grid and selected_row is not None:
+            self.current_track_i = selected_row
         else:
             self.current_track_i = (self.current_track_i + 1) % len(self.playlist)
 
-        self.main_window.bg_player.play_sync()
-        self.main_window.bg_pause_switch.Enable(True)
+        self._play_sync(generation)
+        self._post_ui(lambda: self.main_window.bg_pause_switch.Enable(True))
 
-    def _fade_sync(self, vol_range, delay):
-        window_exists = self.window
-        if window_exists:
-            wx.CallAfter(lambda: self.window.vol_slider.Enable(False))
+    # ------------------------------------------------------- fades -------------------------------------------------------
+
+    def _fade_sync(self, vol_range, delay, generation):
+        """Generation-aware fade.  Any newer operation aborts it immediately."""
+        token = self.worker.token
+        target_label = 'in' if vol_range[0] < vol_range[-1] else 'out'
+
+        if self._window_alive():
+            def disable_slider():
+                if self._window_alive():
+                    self.window.vol_slider.Enable(False)
+            self._post_ui(disable_slider)
 
         vol_msg = ''
         for i in vol_range:
+            token.check(generation)
             self.player.audio_set_volume(i)
             vol_msg = 'Vol: %d' % self.player.audio_get_volume()
-            wx.CallAfter(lambda: self.main_window.set_bg_player_status('Fading %s... %s' %
-                                                                       ('in' if vol_range[0] < vol_range[-1] else 'out',
-                                                                   vol_msg)))
-            if window_exists:
-                def ui_upd():
-                    self.window.vol_slider.SetValue(i)
-                    self.window.vol_label.SetLabel("FAD: %d" % i)
-                wx.CallAfter(ui_upd)
-            time.sleep(delay)
+            self._post_ui(lambda msg=vol_msg, direction=target_label:
+                          self._set_status('Fading %s... %s' % (direction, msg)))
+            if self._window_alive():
+                self._post_ui(lambda value=i: self._set_slider(value, "FAD: %d" % value))
+            token.interruptible_sleep(delay, generation)
 
-        wx.CallAfter(lambda: self.main_window.set_bg_player_status(vol_msg))
+        self._post_ui(lambda msg=vol_msg: self._set_status(msg))
 
-        if window_exists:
-            def ui_upd():
-                self.window.vol_slider.Enable(True)
-                self.window.vol_label.SetLabel("VOL: %d" % i)
-            wx.CallAfter(ui_upd)
+        if self._window_alive():
+            self._post_ui(lambda value=i: (self.window.vol_slider.Enable(True),
+                                           self._set_slider(value, "VOL: %d" % value)))
 
-    def fade_in_sync(self, delay):
-        self._fade_sync(range(0, self.volume + 1, 1), delay)
+    def fade_in_sync(self, delay, generation=None):
+        generation = self.worker.generation if generation is None else generation
+        self._fade_sync(range(0, self.volume + 1, 1), delay, generation)
 
-    def fade_out_sync(self, delay):
-        self._fade_sync(range(self.volume, -1, -1), delay)
+    def fade_out_sync(self, delay, generation=None):
+        generation = self.worker.generation if generation is None else generation
+        self._fade_sync(range(self.volume, -1, -1), delay, generation)
 
-    def play_sync(self):
+    # ------------------------------------------------------- playback -------------------------------------------------------
+
+    def _play_sync(self, generation):
+        token = self.worker.token
+        token.check(generation)
         self.player.set_media(self.vlc_instance.media_new(self.playlist[self.current_track_i]['path']))
         if self.player.play() != 0:  # [Play] button is pushed here!
-            wx.CallAfter(lambda: self.main_window.set_bg_player_status("Playback FAILED !!!"))
+            self._post_ui(lambda: self._set_status("Playback FAILED !!!"))
             return
 
         state = self.player.get_state()
         start = time.time()
+        deadline = start + 10.0
         while state != vlc.State.Playing:
+            token.check(generation)  # Stop waiting if the operator changed their mind
+            # A terminal/error state or a timeout means this media will never
+            # start: give up instead of blocking the single worker forever.
+            if state in {vlc.State.Error, vlc.State.Ended, vlc.State.Stopped} or time.time() > deadline:
+                self._post_ui(lambda: self._set_status("Playback did not start !!!"))
+                return
             state = self.player.get_state()
             status = "%s [%fs]" % (self.main_window.player_state_parse(state), (time.time() - start))
-            wx.CallAfter(lambda: self.main_window.set_bg_player_status(status))
-            time.sleep(0.005)
+            self._post_ui(lambda s=status: self._set_status(s))
+            token.interruptible_sleep(0.005, generation)
 
         self.playlist[self.current_track_i]['color'] = Colors.ROW_PLAYING_NOW
 
-        if self.window:
+        if self._window_alive():
+            row = self.current_track_i
+
             def ui_upd():
-                self.window.pause_btn.Enable(True)
-                self.window.lock_btn.Enable(True)
-                self.window.grid.SetCellBackgroundColour(self.current_track_i, 0, Colors.ROW_PLAYING_NOW)
-                self.window.grid.ForceRefresh()  # Updates colors
-                self.window.pause_btn.SetValue(False)
+                if self._window_alive():
+                    self.window.pause_btn.Enable(True)
+                    self.window.lock_btn.Enable(True)
+                    if 0 <= row < self.window.grid.GetNumberRows():
+                        self.window.grid.SetCellBackgroundColour(row, 0, Colors.ROW_PLAYING_NOW)
+                        self.window.grid.ForceRefresh()
+                    self.window.pause_btn.SetValue(False)
+            self._post_ui(ui_upd)
 
-            wx.CallAfter(ui_upd)
-
+        # Explicit, deterministic starting volume.  Even if an earlier fade was
+        # interrupted at some intermediate level, the new track starts from a
+        # known state (silent with a fade-in, or the configured volume).  libvlc
+        # can silently drop a volume set issued while the media is still
+        # opening, so the target is re-asserted until it reads back stably.
         volume = 0 if self.fade_in_out else self.volume
         start = time.time()
-        while self.player.audio_get_volume() != volume:
+        volume_deadline = start + 3.0
+        self.player.audio_set_mute(False)
+        stable_reads = 0
+        while time.time() < volume_deadline:
+            token.check(generation)
             self.player.audio_set_mute(False)
             self.player.audio_set_volume(volume)
-            status = "Trying to unmute... [%fs]" % (time.time() - start)
-            wx.CallAfter(lambda: self.main_window.set_bg_player_status(status))
-            time.sleep(0.005)
+            token.interruptible_sleep(0.02, generation)
+            if self.player.audio_get_volume() == volume:
+                stable_reads += 1
+                if stable_reads >= 2:
+                    break
+            else:
+                stable_reads = 0
+                status = "Trying to unmute... [%fs]" % (time.time() - start)
+                self._post_ui(lambda s=status: self._set_status(s))
 
         if self.fade_in_out:
-            self.fade_in_sync(self.main_window.config[Config.BG_FADE_STOP_DELAYS])
+            self.fade_in_sync(self.main_window.config[Config.BG_FADE_STOP_DELAYS], generation)
 
-        wx.CallAfter(lambda: self.main_window.set_bg_player_status("%s Vol:%d" %
-                                                                   (self.main_window.player_state_parse(self.player.get_state()),
-                                                               self.player.audio_get_volume())))
+        def final_status():
+            self._set_status("%s Vol:%d" %
+                             (self.main_window.player_state_parse(self.player.get_state()),
+                              self.player.audio_get_volume()))
+        self._post_ui(final_status)
 
     def pause_async(self, paused):
         if not self.playlist:
             return
-        threading.Thread(target=self.pause_sync, args=(paused,)).start()
+
+        def task(generation):
+            self._pause_sync(paused, generation)
+
+        self.worker.submit(task)
         if not paused:
             self.main_window.bg_player_timer_start(self.timer_update_ms)
 
-    def pause_sync(self, paused):
+    def _pause_sync(self, paused, generation):
+        token = self.worker.token
         if self.fade_in_out and paused:
-            self.fade_out_sync(self.main_window.config[Config.BG_FADE_PAUSE_DELAYS])
+            self.fade_out_sync(self.main_window.config[Config.BG_FADE_PAUSE_DELAYS], generation)
+            token.check(generation)
         self.player.set_pause(paused)
         if self.fade_in_out and not paused:
-            self.fade_in_sync(self.main_window.config[Config.BG_FADE_PAUSE_DELAYS])
+            # Explicit baseline before fading back in: an interrupted pause
+            # can never leave the player at an arbitrary half-volume.
+            self.player.audio_set_mute(False)
+            self.player.audio_set_volume(0)
+            self.fade_in_sync(self.main_window.config[Config.BG_FADE_PAUSE_DELAYS], generation)
+
+    def shutdown(self):
+        self.worker.shutdown()
 
 
 #    |  ^

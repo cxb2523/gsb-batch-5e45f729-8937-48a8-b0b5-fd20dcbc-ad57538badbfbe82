@@ -15,7 +15,7 @@ class Logger(object):
 
         def on_close(e):
             pre_close_func()
-            self.log_win.Destroy()
+            self.log_win.close()
             self.log_win = None
         self.log_win.Bind(wx.EVT_CLOSE, on_close)
 
@@ -34,10 +34,17 @@ class LogWindow(wx.Dialog):
         main_sizer.Add(self.text_ctrl, 1, wx.EXPAND)
 
         self.pending_messages = list()
-        self.timer = wx.Timer()
-        self.timer.Bind(wx.EVT_TIMER, self.append_pending_messages)
+        # Owned by the dialog: the timer is destroyed together with it and is
+        # stopped explicitly on close so no timer survives a destroyed window.
+        self.timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self.append_pending_messages, self.timer)
         self.timer.Start(500)
         self.SetSizer(main_sizer)
+
+    def close(self):
+        if self.timer.IsRunning():
+            self.timer.Stop()
+        self.Destroy()
 
     def append_pending_messages(self, e=None):
         if len(self.pending_messages) == 0:
