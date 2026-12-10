@@ -85,6 +85,14 @@ class MapRenderer(private val ctx: CarContext) : SurfaceCallback {
     private val RED = "#ff2d46"
     private val ORANGE = "#ff7a1a"
 
+    // generations: a callback from an older style load / emergency session / cinematic is stale and must no-op,
+    // so rapid switching never lets an old async result overwrite the current mode
+    private var styleGen = 0
+    private var emgGen = 0
+    private var cineGen = 0
+    private var drawing = false                 // the emergency draw-in owns the route layers and the camera
+    private var styleExec: java.util.concurrent.ExecutorService? = null
+
     // a regular BeamNG map: the level's own roads (style from the helper) instead of OpenFreeMap's real streets
     private var flat = false
     private var base = ""
@@ -99,18 +107,33 @@ class MapRenderer(private val ctx: CarContext) : SurfaceCallback {
 
     private fun loadStyle() {
         val m = map ?: return
-        if (!flat) { m.setStyle(Style.Builder().fromUri(if (light) LIGHT else DARK)) { st -> style = st; dress(st); follow(m, st) }; return }
-        val url = base
-        java.util.concurrent.Executors.newSingleThreadExecutor().execute {
-            val json = try {
-                val c = java.net.URL("$url/api/mapstyle?light=${if (light) 1 else 0}&base=" + java.net.URLEncoder.encode(url, "UTF-8")).openConnection() as java.net.HttpURLConnection
-                c.connectTimeout = 5000; c.readTimeout = 8000
-                org.json.JSONObject(c.inputStream.bufferedReader().readText()).optJSONObject("style")?.toString()
-            } catch (_: Exception) { null } ?: return@execute
-            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                map?.setStyle(Style.Builder().fromJson(json)) { st -> style = st; dress(st); follow(m, st) }
+        val gen = ++styleGen          // only the newest load may dress the map; a stale one finishing later is dropped
+        if (!flat) {
+            m.setStyle(Style.Builder().fromUri(if (light) LIGHT else DARK)) { st ->
+                if (gen != styleGen || map == null) return@setStyle
+                style = st; dress(st); follow(m, st)
             }
+            return
         }
+        val url = base
+        // one reused worker (a fresh executor per switch would leak a thread each time)
+        val exec = styleExec ?: java.util.concurrent.Executors.newSingleThreadExecutor().also { styleExec = it }
+        try {
+            exec.execute {
+                val json = try {
+                    val c = java.net.URL("$url/api/mapstyle?light=${if (light) 1 else 0}&base=" + java.net.URLEncoder.encode(url, "UTF-8")).openConnection() as java.net.HttpURLConnection
+                    c.connectTimeout = 5000; c.readTimeout = 8000
+                    org.json.JSONObject(c.inputStream.bufferedReader().readText()).optJSONObject("style")?.toString()
+                } catch (_: Exception) { null } ?: return@execute
+                main.post {
+                    if (gen != styleGen) return@post
+                    map?.setStyle(Style.Builder().fromJson(json)) { st ->
+                        if (gen != styleGen || map == null) return@setStyle
+                        style = st; dress(st); follow(m, st)
+                    }
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) { }
     }
 
     override fun onSurfaceAvailable(c: SurfaceContainer) {
@@ -155,17 +178,20 @@ class MapRenderer(private val ctx: CarContext) : SurfaceCallback {
     }
 
     override fun onSurfaceDestroyed(c: SurfaceContainer) {
+        styleGen++; emgGen++; cineGen++       // everything in flight belongs to the dead surface
+        styleExec?.shutdownNow(); styleExec = null
         mapView?.let { it.onPause(); it.onStop(); it.onDestroy() }
         presentation?.dismiss(); display?.release()
         anims.forEach { it.cancel() }; anims.clear(); main.removeCallbacksAndMessages(null)
+        drawing = false
         mapView = null; presentation = null; display = null; map = null; style = null
         sirenL = null; sirenR = null; banner = null
     }
 
-    override fun onStableAreaChanged(r: Rect) { stable = r; padding() }
+    override fun onStableAreaChanged(r: Rect) { stable = r; padding(); placeBanner() }
 
     // split screen (map + a media / app card) or the turn card: the part of the map nobody covers
-    override fun onVisibleAreaChanged(r: Rect) { visible = r; padding() }
+    override fun onVisibleAreaChanged(r: Rect) { visible = r; padding(); placeBanner() }
 
     /** Tints, 3D buildings, the route and the pins, all under the map's labels. */
     private fun dress(st: Style) {
@@ -214,6 +240,12 @@ class MapRenderer(private val ctx: CarContext) : SurfaceCallback {
             PropertyFactory.circlePitchAlignment(Property.CIRCLE_PITCH_ALIGNMENT_MAP)))
         setRoute(pendingRoute); setPins(pendingPins); setEntity(pendingEntity)
         routeColor()
+        // a style switch mid-cinematic: the draw-in still owns the route layers on the new style too
+        if (drawing) {
+            line("route")?.setProperties(PropertyFactory.visibility(Property.NONE))
+            line("route-glow")?.setProperties(PropertyFactory.visibility(Property.NONE))
+            line("route-draw")?.setProperties(PropertyFactory.visibility(Property.VISIBLE))
+        }
     }
 
     private fun line(id: String) = style?.getLayerAs<LineLayer>(id)
@@ -235,16 +267,24 @@ class MapRenderer(private val ctx: CarContext) : SurfaceCallback {
     fun setEmergency(e: Emergency?) {
         if (e == emg) return
         emg = e
+        val gen = ++emgGen          // a new session: every pending callback from the old one is stale
+        cineGen++                   // ... including a cinematic's swoop-back
+        drawing = false
         anims.forEach { it.cancel() }; anims.clear()
-        routeColor()
+        sirenL?.animate()?.cancel(); sirenR?.animate()?.cancel()
         val b = banner
+        b?.animate()?.cancel()
+        routeColor()
         if (e == null) {
             sirenL?.animate()?.alpha(0f)?.setInterpolator(M3Spring.EFFECTS)?.setDuration(M3Spring.EFFECTS.durationMs)?.start()
             sirenR?.animate()?.alpha(0f)?.setInterpolator(M3Spring.EFFECTS)?.setDuration(M3Spring.EFFECTS.durationMs)?.start()
             // the banner shrinks away (spatial) as it fades (effects)
             b?.animate()?.scaleX(.8f)?.scaleY(.8f)?.translationY(height * 0.08f)?.alpha(0f)
                 ?.setInterpolator(M3Spring.SPATIAL)?.setDuration(M3Spring.SPATIAL.durationMs)
-                ?.withEndAction { b.visibility = View.GONE; b.scaleX = 1f; b.scaleY = 1f }?.start()
+                ?.withEndAction {
+                    if (gen != emgGen) return@withEndAction    // a new emergency already showed it again
+                    b.visibility = View.GONE; b.scaleX = 1f; b.scaleY = 1f; b.translationY = 0f; b.alpha = 1f
+                }?.start()
             line("route-glow")?.setProperties(PropertyFactory.lineOpacity(0.22f), PropertyFactory.lineWidth(18f))
             line("route-draw")?.setProperties(PropertyFactory.visibility(Property.NONE))
             line("route")?.setProperties(PropertyFactory.visibility(Property.VISIBLE))
@@ -260,7 +300,7 @@ class MapRenderer(private val ctx: CarContext) : SurfaceCallback {
         }
         anims += siren
         main.postDelayed({
-            if (emg != e) return@postDelayed
+            if (gen != emgGen) return@postDelayed
             siren.cancel()
             sirenL?.animate()?.alpha(0f)?.setInterpolator(M3Spring.EFFECTS_SLOW)?.setDuration(1000)?.start()
             sirenR?.animate()?.alpha(0f)?.setInterpolator(M3Spring.EFFECTS_SLOW)?.setDuration(1000)?.start()
@@ -279,15 +319,21 @@ class MapRenderer(private val ctx: CarContext) : SurfaceCallback {
             b.alpha = 0f; b.translationY = height * 0.2f; b.scaleX = .7f; b.scaleY = .7f; b.visibility = View.VISIBLE
             b.animate().translationY(0f).scaleX(1f).scaleY(1f)
                 .setInterpolator(M3Spring.SPATIAL_FAST).setDuration(M3Spring.SPATIAL_FAST.durationMs * 3 / 2).start()
-            android.animation.ObjectAnimator.ofFloat(b, View.ALPHA, 0f, 1f).apply {
+            anims += android.animation.ObjectAnimator.ofFloat(b, View.ALPHA, 0f, 1f).apply {
                 interpolator = M3Spring.EFFECTS; duration = M3Spring.EFFECTS_SLOW.durationMs; start() }
             main.postDelayed({                                          // then a small chip, with a squish as it shrinks
-                if (emg != e) return@postDelayed
+                if (gen != emgGen) return@postDelayed
                 b.text = "EMERGENCY"; placeBanner(b)
                 b.scaleX = 1.14f; b.scaleY = .82f
                 b.animate().scaleX(1f).scaleY(1f).setInterpolator(M3Spring.SPATIAL_FAST).setDuration(M3Spring.SPATIAL_FAST.durationMs).start()
             }, 7000)
         }
+    }
+
+    /** Re-place a visible banner: split screen coming or going moves the uncovered area under it. */
+    private fun placeBanner() {
+        val b = banner ?: return
+        if (b.visibility == View.VISIBLE) placeBanner(b)
     }
 
     private fun placeBanner(b: TextView) {
@@ -304,6 +350,7 @@ class MapRenderer(private val ctx: CarContext) : SurfaceCallback {
     fun cinematic(points: List<DoubleArray>) {
         val m = map ?: return
         if (emg == null || points.size < 2) return
+        val gen = ++cineGen
         val lc = try { m.locationComponent } catch (_: Exception) { return }
         val bounds = LatLngBounds.Builder()
         points.forEach { bounds.include(LatLng(it[0], it[1])) }
@@ -316,22 +363,24 @@ class MapRenderer(private val ctx: CarContext) : SurfaceCallback {
                 a.left + pad, a.top + pad, (width - a.right) + pad, (height - a.bottom) + pad), 1600)
         } catch (_: Exception) { }
         // the route draws itself from the car to the destination
+        drawing = true
         line("route")?.setProperties(PropertyFactory.visibility(Property.NONE))
         line("route-glow")?.setProperties(PropertyFactory.visibility(Property.NONE))
-        val draw = line("route-draw")
-        draw?.setProperties(PropertyFactory.visibility(Property.VISIBLE))
+        line("route-draw")?.setProperties(PropertyFactory.visibility(Property.VISIBLE))
         val red = Color.parseColor(RED)
         anims += ValueAnimator.ofFloat(0f, 1f).apply {
             startDelay = 700; duration = 1800
             interpolator = M3Spring.SPATIAL_SLOW                       // overshoot is clamped: the line can't pass its end
             addUpdateListener { v ->
                 val f = (v.animatedValue as Float).coerceIn(0.0001f, 1f)
-                draw?.setProperties(PropertyFactory.lineGradient(Expression.step(Expression.lineProgress(),
+                // looked up fresh each frame: a style switch mid-draw replaces the layer
+                line("route-draw")?.setProperties(PropertyFactory.lineGradient(Expression.step(Expression.lineProgress(),
                     Expression.color(red), Expression.stop(f, Expression.color(Color.TRANSPARENT)))))
             }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(an: android.animation.Animator) {
-                    draw?.setProperties(PropertyFactory.visibility(Property.NONE))
+                    drawing = false                                     // cancel lands here too: the route always comes back
+                    line("route-draw")?.setProperties(PropertyFactory.visibility(Property.NONE))
                     line("route")?.setProperties(PropertyFactory.visibility(Property.VISIBLE))
                     line("route-glow")?.setProperties(PropertyFactory.visibility(Property.VISIBLE))
                 }
@@ -339,6 +388,7 @@ class MapRenderer(private val ctx: CarContext) : SurfaceCallback {
             start()
         }
         main.postDelayed({                                    // back down behind the car
+            if (gen != cineGen) return@postDelayed            // emergency ended or a newer cinematic took over
             try {
                 lc.cameraMode = CameraMode.TRACKING_GPS
                 lc.zoomWhileTracking(17.5, 1800)
@@ -358,10 +408,12 @@ class MapRenderer(private val ctx: CarContext) : SurfaceCallback {
         lc.activateLocationComponent(LocationComponentActivationOptions.builder(ctx, st)
             .locationComponentOptions(opts).useDefaultLocationEngine(false).build())
         lc.isLocationComponentEnabled = true
-        lc.cameraMode = CameraMode.TRACKING_GPS
         lc.renderMode = RenderMode.GPS
-        lc.zoomWhileTracking(17.0)
-        lc.tiltWhileTracking(60.0)
+        if (!drawing) {                        // a cinematic owns the camera; a style reload must not yank it back
+            lc.cameraMode = CameraMode.TRACKING_GPS
+            lc.zoomWhileTracking(17.0)
+            lc.tiltWhileTracking(60.0)
+        }
         padding()
     }
 
@@ -373,9 +425,9 @@ class MapRenderer(private val ctx: CarContext) : SurfaceCallback {
             stable.width() > 0 && stable.height() > 0 -> stable
             else -> Rect(0, 0, width, height)
         }
-        // split screen puts its media card on the right: keep clear of it. The turn card on the left only covers
-        // the top corner, so the car stays centred left to right in full screen.
-        val left = 0.0
+        // split screen puts its media card on one side: keep clear of it, whichever side it is. The turn card only
+        // covers a top corner, so in full screen the car stays centred left to right.
+        val left = area.left.toDouble().coerceAtLeast(0.0)
         val right = (width - area.right).toDouble().coerceAtLeast(0.0)
         val top = area.top + area.height() * 0.45
         val bottom = (height - area.bottom).toDouble().coerceAtLeast(0.0)
@@ -390,8 +442,8 @@ class MapRenderer(private val ctx: CarContext) : SurfaceCallback {
             val lc = m.locationComponent
             if (!lc.isLocationComponentActivated) return
             lc.forceLocationUpdate(loc)
-            if (!framed) {                       // zoom and tilt only take hold once there is a position to track
-                framed = true
+            if (!framed && !drawing) {           // zoom and tilt only take hold once there is a position to track
+                framed = true                    // (and a cinematic owns the camera until its swoop-back)
                 lc.cameraMode = CameraMode.TRACKING_GPS
                 lc.zoomWhileTracking(17.5, 800)
                 lc.tiltWhileTracking(60.0, 800)
