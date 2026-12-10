@@ -228,6 +228,13 @@ export function createSourceOverride(
           delayInMS
         );
 
+        // The readiness poll above can take seconds (and may retry while the
+        // asset is processing). A newer src() call may have happened in the
+        // meantime; never let this stale chain load its source over it.
+        if (myCallId !== srcCallVersion) {
+          return;
+        }
+
         // video.js raises its "no compatible source" error (code 4) with `notSupportedMessage`;
         // name the missing decoder instead when that is the cause.
         player.options({

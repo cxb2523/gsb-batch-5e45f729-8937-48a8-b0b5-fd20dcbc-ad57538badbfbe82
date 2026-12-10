@@ -20,13 +20,18 @@
             padding: 4px 8px;
             border-radius: 4px;
             white-space: nowrap;
+            max-width: min(280px, 80%);
+            overflow: hidden;
+            text-overflow: ellipsis;
             position: absolute;
             bottom: calc(100% + 1em);
-            transform: translateX(-50%) scaleY(0.5);
+            // The JS clamps `left` so the centered box never crosses the
+            // player's left/right edge; this transform centers it on that point.
+            transform: translateX(-50%);
             display: none;
             pointer-events: none;
             z-index: 4;
-            transition: transform 0.1s ease-in-out;
+            transition: opacity 0.1s ease-in-out;
         }
 
         .vjs-progress-control:hover {

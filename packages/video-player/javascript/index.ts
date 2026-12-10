@@ -8,7 +8,7 @@ import type { AugmentedSourceOptions } from './interfaces/AugementedSourceOption
 
 import { PlaylistManager } from './modules/playlist/playlist-manager';
 import { SeekThumbnailsManager } from './modules/seek-thumbnails/seek-thumbnails-manager';
-import { initChapterMarkers } from './modules/chapters/chapters';
+import { initChapterMarkers, disposeChapterController } from './modules/chapters/chapters';
 import './modules/recommendations-overlay/recommendations-overlay';
 import { ShoppableManager } from './modules/shoppable/shoppable-manager';
 import { validateIKPlayerOptions, CleanupRegistry } from './utils';
@@ -43,6 +43,8 @@ class ImageKitVideoPlayerPlugin extends Plugin {
   private originalCurrentSource_: SourceOptions | null = null;
   private playlistManager_?: PlaylistManager;
   private seekThumbnailsManager_?: SeekThumbnailsManager;
+  private seekThumbnailLoadSeq_ = 0;
+  private seekThumbnailAbort_: AbortController | null = null;
   private shoppableManager_?: ShoppableManager;
   private analyticsHandle_?: AnalyticsTrackerHandle;
   private cleanup_ = new CleanupRegistry();
@@ -81,45 +83,9 @@ class ImageKitVideoPlayerPlugin extends Plugin {
         }
       }
 
-      this.player.on('loadstart', async () => {
-        if (this.seekThumbnailsManager_) {
-          this.seekThumbnailsManager_.destroy(this.player);
-          this.seekThumbnailsManager_ = undefined;
-        }
-
-        if (this.shoppableManager_) {
-          this.shoppableManager_.destroy();
-          this.shoppableManager_ = undefined;
-        }
-
-        const initPromises: Promise<void>[] = [];
-
-        if (this.ikGlobalSettings_.seekThumbnails && this.currentSource_) {
-          initPromises.push(
-            SeekThumbnailsManager.initSeekThumbnails(
-              this.player,
-              this.currentSource_,
-              this.ikGlobalSettings_
-            ).then(mgr => {
-              if (mgr) {
-                this.seekThumbnailsManager_ = mgr;
-              }
-            })
-          );
-        }
-
-        initPromises.push(
-          initChapterMarkers(this.player, this.currentSource_, this.ikGlobalSettings_)
-        );
-
-        initPromises.push(this.initRecommendationsOverlay());
-
-        if (this.currentSource_?.shoppable) {
-          this.shoppableManager_ = new ShoppableManager(this.player, this.currentSource_);
-        }
-
-        await Promise.all(initPromises);
-      });
+      // Registered through the plugin cleanup so the listener is removed when
+      // the plugin/player is disposed instead of lingering on the player bus.
+      this.cleanup_.registerVideoJsListener(this.player, 'loadstart', this.handleLoadStart_);
 
       this.player.ready(() => {
         const playerEl = this.player.el();
@@ -197,6 +163,71 @@ class ImageKitVideoPlayerPlugin extends Plugin {
 
 
   /**
+   * Runs on every source load. Tears down the previous source's hover
+   * previews synchronously, then starts generation-guarded initialization of
+   * thumbnails and chapters. Rapid consecutive loadstart events are safe:
+   * only the latest thumbnail generation is allowed to publish a manager, and
+   * the chapter controller invalidates its own sessions internally.
+   */
+  private handleLoadStart_ = async (): Promise<void> => {
+    // --- Synchronous teardown of the previous source's thumbnail preview ---
+    if (this.seekThumbnailsManager_) {
+      this.seekThumbnailsManager_.destroy(this.player);
+      this.seekThumbnailsManager_ = undefined;
+    }
+    this.seekThumbnailAbort_?.abort();
+    const thumbnailAbort = new AbortController();
+    this.seekThumbnailAbort_ = thumbnailAbort;
+    const thumbnailSeq = ++this.seekThumbnailLoadSeq_;
+
+    if (this.shoppableManager_) {
+      this.shoppableManager_.destroy();
+      this.shoppableManager_ = undefined;
+    }
+
+    const initPromises: Promise<void>[] = [];
+
+    if (this.ikGlobalSettings_.seekThumbnails && this.currentSource_) {
+      initPromises.push(
+        SeekThumbnailsManager.initSeekThumbnails(
+          this.player,
+          this.currentSource_,
+          this.ikGlobalSettings_,
+          {
+            signal: thumbnailAbort.signal,
+            isStale: () =>
+              thumbnailSeq !== this.seekThumbnailLoadSeq_ || this.player.isDisposed(),
+          }
+        ).then(mgr => {
+          if (!mgr) return;
+          // A newer load (or player disposal) superseded this init: destroy
+          // the freshly built manager so it never attaches stale handlers/DOM.
+          if (thumbnailSeq !== this.seekThumbnailLoadSeq_ || this.player.isDisposed()) {
+            mgr.destroy(this.player);
+            return;
+          }
+          this.seekThumbnailsManager_ = mgr;
+        })
+      );
+    }
+
+    // The chapter controller performs its own synchronous reset as the first
+    // thing inside initChapterMarkers, so old markers/tooltips are gone before
+    // any of its async fetches resolve.
+    initPromises.push(
+      initChapterMarkers(this.player, this.currentSource_, this.ikGlobalSettings_)
+    );
+
+    initPromises.push(this.initRecommendationsOverlay());
+
+    if (this.currentSource_?.shoppable) {
+      this.shoppableManager_ = new ShoppableManager(this.player, this.currentSource_);
+    }
+
+    await Promise.all(initPromises);
+  };
+
+  /**
    * Initializes the recommendations overlay if recommendations are provided in the source.
    */
   private async initRecommendationsOverlay() {
@@ -252,8 +283,24 @@ class ImageKitVideoPlayerPlugin extends Plugin {
 
   /**
    * Clean up all event listeners and resources when the plugin is disposed.
+   * Stops in-flight thumbnail/chapter requests and removes every hover
+   * listener and preview DOM so a destroyed player has no residual responses.
    */
   dispose(): void {
+    // Invalidate any in-flight thumbnail initialization first.
+    this.seekThumbnailLoadSeq_ += 1;
+    this.seekThumbnailAbort_?.abort();
+    this.seekThumbnailAbort_ = null;
+
+    if (this.seekThumbnailsManager_) {
+      this.seekThumbnailsManager_.destroy(this.player);
+      this.seekThumbnailsManager_ = undefined;
+    }
+
+    // Tears down chapter markers, tooltips, label listeners, subtitle sync
+    // timers/listeners and aborts chapter fetches for this player.
+    disposeChapterController(this.player);
+
     this.cleanup_.dispose();
     super.dispose();
   }
