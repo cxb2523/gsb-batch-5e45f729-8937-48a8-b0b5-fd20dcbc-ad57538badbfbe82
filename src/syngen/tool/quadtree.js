@@ -56,6 +56,7 @@ syngen.tool.quadtree.prototype = {
    */
   clear: function () {
     this.items.length = 0
+    this.itemMap.clear()
     this.nodes.length = 0
     return this
   },
@@ -67,18 +68,29 @@ syngen.tool.quadtree.prototype = {
    */
   construct: function ({
     height = syngen.const.maxSafeFloat * 2,
+    itemMap = new Map(),
     maxItems = 12,
+    parent = null,
     width = syngen.const.maxSafeFloat * 2,
     x = -syngen.const.maxSafeFloat,
     y = -syngen.const.maxSafeFloat,
   } = {}) {
     this.height = height
     this.items = []
+    this.itemMap = itemMap
     this.maxItems = maxItems
     this.nodes = []
+    this.parent = parent
     this.width = width
     this.x = x
     this.y = y
+
+    this.center = {
+      x: this.x + (this.width / 2),
+      y: this.y + (this.height / 2),
+    }
+
+    this.radius = Math.max(this.height, this.width) / syngen.const.unit2
 
     return this
   },
@@ -231,13 +243,20 @@ syngen.tool.quadtree.prototype = {
     return 3
   },
   /**
-   * Inserts `item` into the tree.
+   * Inserts `item` into the tree at its current position.
+   * If `item` is already contained within the tree, then its previous record is removed first.
+   * Therefore re-inserting an item is the supported way to move it, and duplicate inserts never produce duplicate results.
    * @instance
    * @param {Object} item
    */
   insert: function (item = {}) {
     if (!('x' in item && 'y' in item)) {
       return this
+    }
+
+    // Remove any stale record so moves and duplicate inserts stay consistent
+    if (this.itemMap.has(item)) {
+      this.remove(item)
     }
 
     const index = this.getIndex(item)
@@ -248,6 +267,7 @@ syngen.tool.quadtree.prototype = {
     }
 
     this.items.push(item)
+    this.itemMap.set(item, this)
 
     // TODO: Max depth constant to prevent call stack size exceeded
     if (this.items.length > this.maxItems) {
@@ -273,20 +293,37 @@ syngen.tool.quadtree.prototype = {
   },
   /**
    * Removes `item` from the tree, if it exists.
+   * The item is located via an internal registry rather than its current coordinates,
+   * so items which moved since insertion are still removed correctly.
+   * Empty nodes left behind are collapsed to keep queries fast.
    * @instance
    * @param {Object} item
    */
   remove: function (item) {
-    if (this.nodes.length) {
-      const index = this.getIndex(item)
-      this.nodes[index].remove(item)
+    const node = this.itemMap.get(item)
+
+    if (!node) {
       return this
     }
 
-    const index = this.items.indexOf(item)
+    const index = node.items.indexOf(item)
 
     if (index != -1) {
-      this.items.splice(index, 1)
+      node.items.splice(index, 1)
+    }
+
+    this.itemMap.delete(item)
+
+    // Collapse ancestors whose children are all empty
+    let ancestor = node.parent
+
+    while (ancestor) {
+      if (ancestor.nodes.every((child) => !child.items.length && !child.nodes.length)) {
+        ancestor.nodes.length = 0
+        ancestor = ancestor.parent
+      } else {
+        break
+      }
     }
 
     return this
@@ -348,7 +385,9 @@ syngen.tool.quadtree.prototype = {
 
     this.nodes[0] = syngen.tool.quadtree.create({
       height,
+      itemMap: this.itemMap,
       maxItems: this.maxItems,
+      parent: this,
       width,
       x: this.x,
       y: this.y,
@@ -356,7 +395,9 @@ syngen.tool.quadtree.prototype = {
 
     this.nodes[1] = syngen.tool.quadtree.create({
       height,
+      itemMap: this.itemMap,
       maxItems: this.maxItems,
+      parent: this,
       width,
       x: this.x + width,
       y: this.y,
@@ -364,7 +405,9 @@ syngen.tool.quadtree.prototype = {
 
     this.nodes[2] = syngen.tool.quadtree.create({
       height,
+      itemMap: this.itemMap,
       maxItems: this.maxItems,
+      parent: this,
       width,
       x: this.x,
       y: this.y + height,
@@ -372,18 +415,22 @@ syngen.tool.quadtree.prototype = {
 
     this.nodes[3] = syngen.tool.quadtree.create({
       height,
+      itemMap: this.itemMap,
       maxItems: this.maxItems,
+      parent: this,
       width,
       x: this.x + width,
       y: this.y + height,
     })
 
-    for (const item of this.items) {
+    const items = this.items
+    this.items = []
+
+    for (const item of items) {
+      this.itemMap.delete(item)
       const index = this.getIndex(item)
       this.nodes[index].insert(item)
     }
-
-    this.items.length = 0
 
     return this
   },
