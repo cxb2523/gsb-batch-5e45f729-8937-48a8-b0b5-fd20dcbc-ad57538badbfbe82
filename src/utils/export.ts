@@ -80,19 +80,8 @@ export function noteEventsToMidiBytes(events: NoteEvent[], ppq = 480, bpm = 120)
   return new Uint8Array([...header, ...track]);
 }
 
-export function audioBufferToWavBytes(buffer: AudioBuffer): Uint8Array {
-  const channels = Math.min(2, buffer.numberOfChannels);
-  const sampleRate = buffer.sampleRate;
-  const length = buffer.length;
-  const bytesPerSample = 2;
-  const blockAlign = channels * bytesPerSample;
-  const dataSize = length * blockAlign;
-  const totalSize = 44 + dataSize;
-
-  const out = new ArrayBuffer(totalSize);
-  const view = new DataView(out);
+function writeWavHeader(view: DataView, channels: number, sampleRate: number, dataSize: number): number {
   let offset = 0;
-
   const writeStr = (s: string) => {
     for (let i = 0; i < s.length; i++) view.setUint8(offset++, s.charCodeAt(i));
   };
@@ -107,20 +96,73 @@ export function audioBufferToWavBytes(buffer: AudioBuffer): Uint8Array {
   writeU16(1); // PCM
   writeU16(channels);
   writeU32(sampleRate);
-  writeU32(sampleRate * blockAlign);
-  writeU16(blockAlign);
+  writeU32(sampleRate * channels * 2);
+  writeU16(channels * 2);
   writeU16(16);
   writeStr('data');
   writeU32(dataSize);
+  return offset; // 44
+}
+
+function encodeSample(view: DataView, offset: number, sample: number): number {
+  const clamped = clamp(sample, -1, 1);
+  const int16 = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
+  view.setInt16(offset, int16, true);
+  return offset + 2;
+}
+
+export function audioBufferToWavBytes(buffer: AudioBuffer): Uint8Array {
+  const channels = Math.min(2, buffer.numberOfChannels);
+  const sampleRate = buffer.sampleRate;
+  const length = buffer.length;
+  const dataSize = length * channels * 2;
+
+  const out = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(out);
+  let offset = writeWavHeader(view, channels, sampleRate, dataSize);
 
   const chData = Array.from({ length: channels }, (_, ch) => buffer.getChannelData(ch));
   for (let i = 0; i < length; i++) {
     for (let ch = 0; ch < channels; ch++) {
-      const sample = clamp(chData[ch][i] || 0, -1, 1);
-      const int16 = sample < 0 ? Math.round(sample * 0x8000) : Math.round(sample * 0x7fff);
-      view.setInt16(offset, int16, true);
-      offset += 2;
+      offset = encodeSample(view, offset, chData[ch][i] || 0);
     }
+  }
+
+  return new Uint8Array(out);
+}
+
+/**
+ * Async WAV encoder: the sample loop runs in chunks and yields to the event
+ * loop between chunks, so encoding a 30-second clip never blocks the page and
+ * progress can be reported. Output bytes are identical to
+ * {@link audioBufferToWavBytes}.
+ */
+export async function audioBufferToWavBytesAsync(
+  buffer: AudioBuffer,
+  onProgress?: (fraction: number) => void,
+  framesPerChunk = 8192
+): Promise<Uint8Array> {
+  const channels = Math.min(2, buffer.numberOfChannels);
+  const sampleRate = buffer.sampleRate;
+  const length = buffer.length;
+  const dataSize = length * channels * 2;
+
+  const out = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(out);
+  let offset = writeWavHeader(view, channels, sampleRate, dataSize);
+
+  const chData = Array.from({ length: channels }, (_, ch) => buffer.getChannelData(ch));
+
+  for (let start = 0; start < length; start += framesPerChunk) {
+    const end = Math.min(length, start + framesPerChunk);
+    for (let i = start; i < end; i++) {
+      for (let ch = 0; ch < channels; ch++) {
+        offset = encodeSample(view, offset, chData[ch][i] || 0);
+      }
+    }
+    onProgress?.(0.9 + 0.1 * (end / length));
+    // Yield so UI updates / input events / the responsiveness probe run.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
   }
 
   return new Uint8Array(out);

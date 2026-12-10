@@ -48,6 +48,14 @@ const CHANNEL_CONFIG = {
   ],
 };
 
+/**
+ * One scheduled note voice: the source node plus its envelope gain.
+ */
+interface TrackedVoice {
+  source: OscillatorNode | AudioBufferSourceNode;
+  envelope: GainNode | null;
+}
+
 export class GameBoyAPU {
   private audioContext: AudioContext;
   private config: V2Config;
@@ -70,9 +78,12 @@ export class GameBoyAPU {
   
   // Note scheduling stats (no limit - Web Audio handles scheduling)
   private scheduledNoteCount = 0;
-  
-  // Track active audio nodes for stop functionality
-  private activeNodes: Set<OscillatorNode | AudioBufferSourceNode> = new Set();
+
+  // Every currently scheduled/playing voice. A voice owns its source node and
+  // its per-note envelope gain so stopAll() can silence and disconnect the
+  // whole voice immediately, including notes scheduled far in the future by a
+  // previous playback segment.
+  private activeVoices: Set<TrackedVoice> = new Set();
   
   constructor(audioContext?: AudioContext, config?: Partial<V2Config>) {
     this.audioContext = audioContext || new AudioContext();
@@ -254,11 +265,11 @@ export class GameBoyAPU {
   ): void {
     const channel = this.pulseChannels.get(channelId);
     if (!channel) return;
-    
+
     const result = channel.playNote(midiNote, duration, velocity, startTime);
-    this.trackNode(result.oscillator, result.stopTime);
+    this.trackVoice(result.oscillator, result.gainNode);
   }
-  
+
   /**
    * Schedule a wave channel note.
    */
@@ -271,11 +282,11 @@ export class GameBoyAPU {
   ): void {
     const channel = this.waveChannels.get(channelId);
     if (!channel) return;
-    
+
     const result = channel.playNote(midiNote, duration, velocity, startTime);
-    this.trackNode(result.oscillator, result.stopTime);
+    this.trackVoice(result.oscillator, result.gainNode);
   }
-  
+
   /**
    * Schedule a noise channel note.
    */
@@ -288,22 +299,36 @@ export class GameBoyAPU {
   ): void {
     const channel = this.noiseChannels.get(channelId);
     if (!channel) return;
-    
+
     const result = channel.playNote(midiNote, duration, velocity, startTime);
-    this.trackNode(result.source, result.stopTime);
+    this.trackVoice(result.source, result.gainNode);
   }
-  
+
   /**
-   * Track an audio node for stop functionality.
+   * Register a note voice for cancellation/cleanup.
+   *
+   * The channel installs its own onended handler that disconnects the source
+   * and envelope; we chain ours around it so the voice leaves the registry
+   * without dropping the channel's cleanup.
    */
-  private trackNode(node: OscillatorNode | AudioBufferSourceNode, _stopTime: number): void {
-    this.activeNodes.add(node);
-    
-    // Auto-remove when the node ends naturally
-    const cleanup = () => {
-      this.activeNodes.delete(node);
+  private trackVoice(
+    source: OscillatorNode | AudioBufferSourceNode,
+    envelope: GainNode | null
+  ): void {
+    const voice: TrackedVoice = { source, envelope };
+    this.activeVoices.add(voice);
+
+    const channelOnEnded = source.onended;
+    source.onended = (event: Event) => {
+      this.activeVoices.delete(voice);
+      if (channelOnEnded) {
+        try {
+          channelOnEnded.call(source, event);
+        } catch {
+          // The channel's own cleanup is best-effort.
+        }
+      }
     };
-    node.onended = cleanup;
   }
   
   /**
@@ -468,22 +493,41 @@ export class GameBoyAPU {
   
   /**
    * Stop all currently playing and scheduled sounds immediately.
+   *
+   * Every registered voice is cancelled at the current audio time (this also
+   * cancels sources whose start was scheduled in the future) and its envelope
+   * gain is disconnected from the mix, so no voice from a previous playback
+   * segment can keep sounding after pause/seek/stop.
    */
   stopAll(): void {
     const now = this.audioContext.currentTime;
-    
-    // Stop all tracked nodes
-    for (const node of this.activeNodes) {
+
+    for (const voice of this.activeVoices) {
       try {
-        node.stop(now);
+        voice.source.stop(now);
       } catch {
-        // Node may have already stopped
+        // Node may have already stopped or never started.
+      }
+      // Cut the signal path immediately; the source's onended cleanup will
+      // disconnect the nodes fully once the stop event fires.
+      try {
+        voice.envelope?.disconnect();
+      } catch {
+        // Already disconnected.
       }
     }
-    this.activeNodes.clear();
-    
+    this.activeVoices.clear();
+
     // Reset channel states
     this.reset();
+  }
+
+  /**
+   * Number of voices still registered (playing or waiting to start).
+   * Useful for diagnostics and for proving a stop left no residual voices.
+   */
+  getActiveVoiceCount(): number {
+    return this.activeVoices.size;
   }
   
   /**

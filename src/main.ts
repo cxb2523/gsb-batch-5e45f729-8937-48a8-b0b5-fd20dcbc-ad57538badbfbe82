@@ -41,13 +41,21 @@ class MotifApp {
   private preGenSupport!: HTMLElement;
   private generatedBlock!: HTMLElement;
   private playPauseBtn!: HTMLButtonElement;
+  private motifStopBtn!: HTMLButtonElement;
   private previewBtn!: HTMLButtonElement;
   private previewStopBtn!: HTMLButtonElement;
   private previewState!: HTMLElement;
   private isPreviewPlaying = false;
   private hasGenerated = false;
   private isMotifPlaying = false;
-  private motifResumeProgress = 0;
+  // True while the user is actively dragging the progress slider; the 100ms
+  // UI sync must not overwrite the thumb while the drag is in progress.
+  private isScrubbingProgress = false;
+  // Every Play/Pause/Stop transition bumps this token. An async resume chain
+  // that is still awaiting when a newer click happens bails out without
+  // re-asserting the old playing UI, so rapid toggles can never leave a stale
+  // chain (or its UI interval) behind.
+  private playPauseToggleSeq = 0;
 
   // Preview player (no UI volume)
 
@@ -203,6 +211,7 @@ class MotifApp {
     this.preGenSupport = document.getElementById('preGenSupport')!;
     this.generatedBlock = document.getElementById('generatedBlock')!;
     this.playPauseBtn = document.getElementById('playPauseBtn') as HTMLButtonElement;
+    this.motifStopBtn = document.getElementById('motifStopBtn') as HTMLButtonElement;
     this.previewBtn = document.getElementById('previewBtn') as HTMLButtonElement;
     this.previewStopBtn = document.getElementById('previewStopBtn') as HTMLButtonElement;
     this.previewState = document.getElementById('previewState')!;
@@ -264,18 +273,30 @@ class MotifApp {
 
     // Motif
     this.motifBtn.addEventListener('click', () => this.handleMotif());
-    this.playPauseBtn.addEventListener('click', () => void this.handlePlayPause());
+    this.playPauseBtn.addEventListener('click', () => {
+      // Fire-and-forget; the handler coalesces overlapping toggles.
+      void this.handlePlayPause();
+    });
+    this.motifStopBtn.addEventListener('click', () => this.handleUserStop());
 
     // Preview inside selected source only
     this.previewBtn.addEventListener('click', () => void this.handlePreviewToggle());
     this.previewStopBtn.addEventListener('click', () => this.stopPreview());
-    // Use both input and change for iOS compatibility
-    const seekHandler = (e: Event) => {
-      const progress = parseFloat((e.target as HTMLInputElement).value) / 100;
-      this.handleMotifSeek(progress);
-    };
-    this.motifProgressBar.addEventListener('input', seekHandler);
-    this.motifProgressBar.addEventListener('change', seekHandler);
+
+    // Progress scrubbing. `input` fires continuously while dragging (and for
+    // keyboard steps); `change` commits the final position. The scrubbing flag
+    // keeps the 100ms clock sync from fighting the thumb during a drag.
+    this.motifProgressBar.addEventListener('pointerdown', () => {
+      this.isScrubbingProgress = true;
+    });
+    this.motifProgressBar.addEventListener('pointercancel', () => {
+      this.isScrubbingProgress = false;
+    });
+    this.motifProgressBar.addEventListener('blur', () => {
+      this.isScrubbingProgress = false;
+    });
+    this.motifProgressBar.addEventListener('input', () => this.handleProgressInput());
+    this.motifProgressBar.addEventListener('change', () => this.handleProgressCommit());
 
     this.copyLinkBtn.addEventListener('click', () => void this.handleCopyLink());
     this.shareToXBtn.addEventListener('click', () => void this.handleShareToX());
@@ -319,7 +340,7 @@ class MotifApp {
     this.handleMotifStop();
     this.hasGenerated = false;
     this.isMotifPlaying = false;
-    this.motifResumeProgress = 0;
+    this.isScrubbingProgress = false;
     this.currentMIDI = null;
     this.currentSource = null;
     this.searchResults = [];
@@ -520,7 +541,6 @@ class MotifApp {
       this.stopPreview();
       this.hasGenerated = false;
       this.disablePlayerControls();
-      this.motifResumeProgress = 0;
       this.currentMIDI = { buffer: midiBuffer, events, metadata: { ...metadata, duration: actualDuration } };
       this.currentSource = { type: 'upload', fileName: file.name };
       if (this.embedSection) this.embedSection.style.display = 'none';
@@ -628,7 +648,7 @@ class MotifApp {
         actualDuration = Math.max(...events.map(e => e.time + e.duration));
       }
 
-      this.motifResumeProgress = 0;
+      this.motifEngine.stop();
       this.currentMIDI = { buffer: midiBuffer, events, metadata: { ...metadata, duration: actualDuration } };
       this.currentSource = { type: 'remote', resultIndex: index };
 
@@ -757,25 +777,75 @@ class MotifApp {
     }
   }
 
+  /**
+   * Internal teardown used when leaving the generated experience (new search,
+   * another source, upload, top-song open) and by the Stop button. Stops all
+   * sound immediately and returns the shared progress to 0.
+   */
   private handleMotifStop(): void {
+    // Invalidate any resume chain still awaiting audio unlock.
+    this.playPauseToggleSeq++;
     this.motifEngine.stop();
     this.isMotifPlaying = false;
+    this.isScrubbingProgress = false;
     this.playPauseBtn.textContent = 'Play';
     this.stopMotifProgressUpdates();
+    this.resetProgressUI();
     this.updateStatus('');
   }
 
-  private handleMotifSeek(progress: number): void {
-    this.motifResumeProgress = progress;
-    if (this.isMotifPlaying) {
-      this.motifEngine.seek(progress);
-      this.updateMotifProgress();
-      return;
-    }
+  /** User pressed the explicit Stop button: silence now and reset the clock. */
+  private handleUserStop(): void {
+    if (!this.hasGenerated) return;
+    this.handleMotifStop();
+  }
+
+  private resetProgressUI(): void {
     const duration = this.motifEngine.getDuration();
-    this.motifProgressBar.value = (progress * 100).toString();
-    this.motifProgressFill.style.width = `${progress * 100}%`;
-    this.motifCurrentTime.textContent = this.formatTime(progress * duration);
+    this.motifDuration.textContent = this.formatTime(duration);
+    this.motifCurrentTime.textContent = '0:00';
+    this.motifProgressBar.value = '0';
+    this.motifProgressFill.style.width = '0%';
+  }
+
+  /**
+   * Live slider movement: move the shared transport to the dragged fraction and
+   * render the preview time immediately from the same position. While playing
+   * the engine restarts its scheduler at the new point (and cancels the old
+   * segment's voices); while paused it only stores the position. The scrubbing
+   * flag itself is set by the pointerdown handler for real drags; a lone
+   * `input` event (keyboard or test harness) must not stall the clock sync.
+   */
+  private handleProgressInput(): void {
+    if (!this.hasGenerated) return;
+    const fraction = this.readBarFraction();
+    this.applySeekFraction(fraction);
+  }
+
+  /** Slider release / keyboard commit: finish scrubbing and sync to engine. */
+  private handleProgressCommit(): void {
+    if (!this.hasGenerated) return;
+    const fraction = this.readBarFraction();
+    this.isScrubbingProgress = false;
+    this.applySeekFraction(fraction);
+    this.syncProgressFromEngine();
+  }
+
+  private readBarFraction(): number {
+    const value = parseFloat(this.motifProgressBar.value);
+    if (!Number.isFinite(value)) return 0;
+    return Math.max(0, Math.min(100, value)) / 100;
+  }
+
+  private applySeekFraction(fraction: number): void {
+    this.motifEngine.seek(fraction);
+    const duration = this.motifEngine.getDuration();
+    const seconds = fraction * duration;
+    // Reflect the drag target immediately; the interval reconciles to the
+    // engine's audio-clock position once scrubbing ends.
+    this.motifProgressBar.value = (fraction * 100).toString();
+    this.motifProgressFill.style.width = `${fraction * 100}%`;
+    this.motifCurrentTime.textContent = this.formatTime(seconds);
   }
 
   private startMotifProgressUpdates(): void {
@@ -792,23 +862,42 @@ class MotifApp {
     }
   }
 
-  private updateMotifProgress(): void {
-    const progress = this.motifEngine.getProgress();
+  /** Write the engine's shared position into the bar, fill and time label. */
+  private syncProgressFromEngine(): void {
+    const duration = this.motifEngine.getDuration();
     const currentTime = this.motifEngine.getCurrentTime();
+    const progress = duration > 0 ? currentTime / duration : 0;
 
     this.motifProgressBar.value = (progress * 100).toString();
     this.motifProgressFill.style.width = `${progress * 100}%`;
     this.motifCurrentTime.textContent = this.formatTime(currentTime);
+  }
 
-    // Auto-pause at end
+  private updateMotifProgress(): void {
+    // While the user drags, the input handler owns the displayed values.
+    if (this.isScrubbingProgress) return;
+
+    this.syncProgressFromEngine();
+
+    // Natural end: park the UI at the endpoint and settle the engine in the
+    // 'ended' state (position stays at duration, never resets to zero).
     const duration = this.motifEngine.getDuration();
-    if (duration > 0 && progress >= 0.999) {
-      this.motifResumeProgress = 0;
-      this.handleMotifStop();
-      this.motifCurrentTime.textContent = this.formatTime(duration);
-      this.motifProgressBar.value = '100';
-      this.motifProgressFill.style.width = '100%';
+    const state = this.motifEngine.getState();
+    const currentTime = this.motifEngine.getCurrentTime();
+    if (state === 'ended' || (duration > 0 && currentTime >= duration - 0.01)) {
+      this.handlePlaybackEnded(duration);
     }
+  }
+
+  private handlePlaybackEnded(duration: number): void {
+    // Idempotent engine settlement: cancels residual voices, keeps position=duration.
+    this.motifEngine.complete();
+    this.isMotifPlaying = false;
+    this.stopMotifProgressUpdates();
+    this.playPauseBtn.textContent = 'Play';
+    this.motifCurrentTime.textContent = this.formatTime(duration);
+    this.motifProgressBar.value = '100';
+    this.motifProgressFill.style.width = '100%';
   }
 
   private formatTime(seconds: number): string {
@@ -909,9 +998,12 @@ class MotifApp {
   private async handleSaveAudio(): Promise<void> {
     if (!this.hasGenerated || !this.motifEngine.hasGeneratedContent()) return;
     this.saveAudioBtn.disabled = true;
-    this.updateStatus('Exporting audio…');
+    this.updateStatus('Exporting audio… 0%');
     try {
-      const bytes = await this.motifEngine.exportMotifWAVBytes();
+      const bytes = await this.motifEngine.exportMotifWAVBytes((fraction) => {
+        const percent = Math.max(0, Math.min(100, Math.round(fraction * 100)));
+        this.updateStatus(`Exporting audio… ${percent}%`);
+      });
       const base = this.sanitizeFileBase(this.getActiveTitle());
       this.triggerDownload(bytes, `${base}-motif.wav`, 'audio/wav');
       this.trackSong('save');
@@ -1069,30 +1161,48 @@ class MotifApp {
     }
   }
 
-  private async handlePlayPause(): Promise<void> {
+  /**
+   * Play/Pause toggle. The engine transport state is the source of truth; the
+   * app flag/button are just a view of it. Pause is synchronous (instant
+   * silence + retained position); resume is async only for audio unlock and is
+   * guarded by a sequence token so a burst of clicks converges on the newest
+   * intent instead of stacking resume chains.
+   */
+  private handlePlayPause(): void {
     if (!this.hasGenerated) return;
 
-    if (this.isMotifPlaying) {
-      this.motifResumeProgress = this.motifEngine.getProgress();
-      this.motifEngine.stop();
+    const seq = ++this.playPauseToggleSeq;
+    const engineState = this.motifEngine.getState();
+
+    if (engineState === 'playing') {
+      this.motifEngine.pause();
       this.isMotifPlaying = false;
       this.stopMotifProgressUpdates();
       this.playPauseBtn.textContent = 'Play';
+      this.syncProgressFromEngine();
       return;
     }
 
+    void this.resumePlayback(seq);
+  }
+
+  private async resumePlayback(seq: number): Promise<void> {
     try {
-      // Audio exclusivity
+      // Audio exclusivity with the original-MIDI preview.
       this.stopPreview();
       await unlockAudio();
+      if (seq !== this.playPauseToggleSeq) return; // Superseded by a newer click/stop.
 
       this.motifEngine.setVolume(0.8);
       await this.motifEngine.play();
-      if (this.motifResumeProgress > 0) this.motifEngine.seek(this.motifResumeProgress);
+      if (seq !== this.playPauseToggleSeq) return; // A newer transition won.
+
       this.isMotifPlaying = true;
       this.playPauseBtn.textContent = 'Pause';
       this.startMotifProgressUpdates();
+      this.syncProgressFromEngine();
     } catch (error) {
+      if (seq !== this.playPauseToggleSeq) return;
       this.updateStatus(`Playback error: ${error instanceof Error ? error.message : 'Please try again.'}`);
     }
   }
