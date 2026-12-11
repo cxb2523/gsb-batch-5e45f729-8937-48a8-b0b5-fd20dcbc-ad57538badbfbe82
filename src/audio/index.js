@@ -88,6 +88,10 @@ export class Audio {
        the left is the setting, and a state struct that omits the new fields
        should get the setting rather than get silence. */
     this._shore = { distance: 70, drop: 40, side: -1 };
+    /* Latched exposure (0 lee .. 1 headland). -1 means "no real value has
+       arrived yet"; the ambience then derives a stand-in from shore distance
+       instead of treating the first omitted frame as a deep cutting. */
+    this._open = -1;
   }
 
   /** Create and resume the context, building the graph on first call. Safe to
@@ -419,6 +423,10 @@ export class Audio {
     if (state.shoreDistance != null) sh.distance = Math.max(0, state.shoreDistance);
     if (state.shoreDrop != null) sh.drop = Math.max(0, state.shoreDrop);
     if (state.oceanSide != null) sh.side = clamp(state.oceanSide, -1, 1);
+    /* Exposure is latched for the same reason as the shore fields: a frame
+       whose track query omitted it must not snap the lee/headland mix back to
+       a default and forth. */
+    if (state.openness != null) this._open = clamp(state.openness, 0, 1);
 
     this.ambience.update(step, {
       speed,
@@ -426,7 +434,7 @@ export class Audio {
       shoreDistance: sh.distance,
       shoreDrop: sh.drop,
       oceanSide: sh.side,
-      openness: state.openness,
+      openness: this._open >= 0 ? this._open : null,
     }, t);
 
     /* Landing.
@@ -468,13 +476,21 @@ export class Audio {
     this.send.gain.setTargetAtTime(
       0.3 + 0.4 * smoothstep(0, 40, speed) + 0.2 * throttle, t, 0.25);
 
-    /* The rock is opposite the water. Slow, because the only thing that
-       changes it is the road turning, and a reverb image that moves faster
-       than the geometry does is more distracting than one that lags. */
-    const swap = clamp((1 - sh.side) * 0.5, 0, 1);
+    /* The rock is opposite the water, so the cliff image crosses with the
+       sea axis. It reads the AMBIENCE's smoothed `side` — the exact same
+       state the surf panners are written from — rather than the raw latched
+       target: previously the surf moved on one smoother (rate 2.2 + a 0.4 s
+       panner tau) and the reverb exchange on another (0.5 s), so through a
+       switch the waves had reached the new side while the cliff slap was
+       still arriving from the old one. The short tau here only de-stairs the
+       crossfade; the shared follower supplies the transition shape. At
+       side=0 (sea dead ahead at the crossover) swap=0.5 and the tail is
+       momentarily centred, which is the correct image for that geometry. */
+    const spatialSide = this.ambience.side;
+    const swap = clamp((1 - spatialSide) * 0.5, 0, 1);
     for (let ch = 0; ch < 2; ch++) {
-      this.wetThru[ch].gain.setTargetAtTime(1 - swap, t, 0.5);
-      this.wetSwap[ch].gain.setTargetAtTime(swap, t, 0.5);
+      this.wetThru[ch].gain.setTargetAtTime(1 - swap, t, 0.09);
+      this.wetSwap[ch].gain.setTargetAtTime(swap, t, 0.09);
     }
   }
 

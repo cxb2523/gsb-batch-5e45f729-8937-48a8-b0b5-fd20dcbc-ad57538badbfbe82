@@ -754,6 +754,10 @@ class Game {
     // Where the sea is, for the audio's surf placement. Optional by design:
     // the coast helpers are absent on any stage built without a shoreline.
     this.coast = env.userData?.coast ?? null;
+    // Exposure along the road (1 open headland, 0 sheltered cutting/bore),
+    // for the same audio layer. Also optional: a stage with no coast supplies
+    // none of this and the audio derives a stand-in from shore distance.
+    this.opennessAt = env.userData?.opennessAt ?? null;
     // Same reason as `coast`: the diagnostics need to ask the terrain what it
     // looks like at a station without rebuilding the stage to find out.
     this.field = env.userData?.field ?? null;
@@ -2038,24 +2042,34 @@ class Game {
   coastState(p) {
     const c = this.coast;
     if (!c) return null;
-    const shore = c.shoreDistanceAt(p.s);
-    const water = c.waterDistanceAt(p.s);
+    /* Prefer the continuous pair. The stepped accessors pick the seaward
+       shoulder by a ±1 sign that flips at the crossover; the smooth pair
+       blends the two margins and the alignment itself passes through zero
+       where the road turns through the water. The old accessors remain as a
+       fallback for a coast adapter that predates them. */
+    const shore = c.shoreDistanceSmoothAt
+      ? c.shoreDistanceSmoothAt(p.s) : c.shoreDistanceAt(p.s);
+    const water = c.waterDistanceSmoothAt
+      ? c.waterDistanceSmoothAt(p.s) : c.waterDistanceAt(p.s);
     if (!Number.isFinite(shore) || !Number.isFinite(water)) return null;
     /* Car-relative, not track-relative: the road doubles back on itself at
        every switchback, so the side the sea is on flips even though the
-       seaward side of the track has not changed. Projecting onto the car's
-       own right vector is what makes the surf stay put in the stereo field
-       through a hairpin. */
+       seaward side of the track has not changed. Projecting the continuous
+       axis onto the car's own right vector is what keeps the surf moving
+       through a hairpin instead of slamming ear to ear. On a straight with no
+       slip the projection is exactly the old ±1 answer. */
     const f = this.track.frameAt(p.s);
     const right = f.flatRight ?? f.right;
-    const side = c.seaSideAt(p.s);
-    return {
+    const axis = c.seaAxisAt ? c.seaAxisAt(p.s) : c.seaSideAt(p.s);
+    const state = {
       shoreDistance: shore,
       // Pythagoras on the two distances the world exposes; there is no
       // separate sea-level query and this avoids adding one.
       shoreDrop: Math.sqrt(Math.max(0, water * water - shore * shore)),
-      oceanSide: clamp(right.dot(p.right) * side, -1, 1),
+      oceanSide: clamp(right.dot(p.right) * axis, -1, 1),
     };
+    if (this.opennessAt) state.openness = clamp(this.opennessAt(p.s), 0, 1);
+    return state;
   }
 
   /** Advance simulation without rendering, so springs settle before a shot.

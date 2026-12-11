@@ -33,6 +33,27 @@ import { noiseSource } from './noise.js';
 const TAU = 0.30;          // ambience is slow; nothing here should snap
 const GULL_MIN = 7;        // seconds between calls, at best
 const GULL_MAX = 23;
+const GULL_VOICES = 4;    // permanent pooled cry voices (see constructor)
+/* Spatial smoothing. The incoming axis is already continuous from the stage;
+   this follower is the single place a hard/stepped caller input is softened
+   and it is read by both the surf panners and the cliff reverb crossfade in
+   index.js. Rate 8 (tau ≈ 0.125 s) tracks a hairpin sweep at racing speed
+   while a full −1→+1 step still takes well under a second to cross. */
+const SIDE_RATE = 8;
+/* AudioParam smoothing on the panners after the JS follower: only enough to
+   remove the per-frame staircase, not a second slow spatial stage. */
+const PAN_TAU = 0.09;
+/* Exposure (openness) asymmetry: quick to duck into a lee, slow to open out. */
+const OPEN_IN_RATE = 2.8;
+const OPEN_OUT_RATE = 0.9;
+/* Bed floors at openness 0: the surf never loses the coast entirely (a line
+   source hundreds of metres long), the onshore breeze is nearly blocked. */
+const SURF_LEE_FLOOR = 0.52;
+const WIND_LEE_FLOOR = 0.14;
+/* The sea-air pair keeps its wide ±base straddle for correlation/width and
+   gains a small shared-axis bias so its image follows the water side. */
+const AIR_PAN_BASE = 0.72;
+const AIR_SIDE_BIAS = 0.16;
 
 export class Ambience {
   constructor(ctx, dest, buffers, seed = 8123) {
@@ -209,9 +230,55 @@ export class Ambience {
     this.gull.connect(dest);
     this.gullTimer = this.rand.f(3, 9);
 
+    /* Gull voices, built once and reused for the life of the graph.
+     *
+     * A cry used to allocate an oscillator, two filters, an envelope gain and
+     * a panner on every call and tear them down on `ended`. That is only a
+     * handful of nodes every ten to twenty seconds, but the brief for this
+     * pass is explicit that a full stage must never grow the node count with
+     * driving time — and an instrument counting factory calls over a long
+     * run sees even event allocation as growth. So four permanent voices are
+     * wired here; `cry()` only writes AudioParams and schedules contours.
+     * Calls are at least several seconds apart and a full contour is under
+     * two seconds, so four voices can never collide in practice; if they do,
+     * the oldest is stolen, which is exactly what a second overlapping gull
+     * should do. Every oscillator runs from construction and is silenced by
+     * its envelope gain between calls. */
+    this.gulls = [];
+    for (let i = 0; i < GULL_VOICES; i++) {
+      const osc = ctx.createOscillator();
+      osc.type = 'sawtooth';
+      const band = bq('bandpass', 1500, 3.4);
+      const hp = bq('highpass', 700, 0.7);
+      /* Born at zero. A GainNode is born at its `.value` (default 1) and the
+         running oscillator below would pass a sample or two at full level
+         before the scheduled envelope takes over — the same click the
+         per-call path avoided by zeroing first. */
+      const g = node(ctx.createGain());
+      /* Exactly silent while idle. The oscillators run for the life of the
+         graph, so a non-zero floor here would turn four persistent saws into
+         a faint continuous whine that a long-run analysis reads as a layer;
+         each cry re-arms from 0.0001 with an attacked envelope. */
+      g.gain.value = 0;
+      const p = node(ctx.createStereoPanner());
+      p.pan.value = 0;
+      osc.connect(band);
+      band.connect(hp);
+      hp.connect(g);
+      g.connect(p);
+      p.connect(this.gull);
+      osc.start(0);
+      this.sources.push(osc);
+      this.gulls.push({ osc, band, hp, g, p, freeAt: 0 });
+    }
+
     this.swell = 0;
     this.near = 0;
     this.side = 0;
+    /* Smoothed exposure 0..1 (lee .. headland). Starts open: the graph is
+       built on the first gesture, often while the car is still at the top of
+       the stage, and the first real sample converges it within a second. */
+    this.open = 1;
   }
 
   /**
@@ -222,13 +289,15 @@ export class Ambience {
   update(dt, s, t) {
     const set = (p, v, tau = TAU) => p.setTargetAtTime(v, t, tau);
     const r = this.rand;
+    dt = clamp(dt || 0, 1 / 480, 0.1);
+    const speed = Math.max(0, s.speed || 0);
 
-    /* Distance to the water as the sound travels: along the ground and down
-       the cliff. The drop counts for less than the horizontal run because the
-       road is looking straight at the water rather than past it — the cliff
-       does not shadow what is directly below. */
-    const flat = Math.max(0, s.shoreDistance);
-    const drop = Math.max(0, s.shoreDrop);
+    /* Distance to the water as the sound travels for the LEVEL model: along
+       the ground and down the cliff, with the drop counting for less than
+       the horizontal run because the road looks straight at the water rather
+       than past it — the cliff does not shadow what is directly below. */
+    const flat = Math.max(0, s.shoreDistance || 0);
+    const drop = Math.max(0, s.shoreDrop || 0);
     const dist = Math.hypot(flat, drop * 0.62);
 
     /* Inverse-square would fade the surf to nothing within a hundred metres
@@ -244,74 +313,130 @@ export class Ambience {
        being exactly periodic. */
     this.swell = approach(this.swell, r.f(-1, 1), 0.55, dt);
 
-    /* Wind noise past the shell rises with v² and buries everything quiet
-       long before it buries the engine. Pulling the ambience down as the car
-       gets fast is not realism, it is the mix staying legible: at 200 km/h
-       there is no headroom left for a distant ocean and holding it up only
-       adds mud in the same band as the tyres. */
-    const fast = smoothstep(18, 62, s.speed);
-    const duck = lerp(1, 0.45, fast);
+    /* Height and path length drive TIMBRE, not just level. The level model
+       above is a line-source proximity curve with a softened drop term; the
+       air-absorption model below is the true slant range from the road to the
+       water. Air eats treble over the whole path — a road four hundred metres
+       up the cliff has roughly that much extra air between the surf and the
+       ear even when its horizontal distance is small — so the descent from
+       the mountain top to the waterline opens the filters continuously with
+       the road's height. `bright` is 1 at the water's edge and 0 on the high
+       bluff; every cutoff below is a function of it. */
+    const slant = Math.hypot(flat, drop);
+    const altitude = clamp(drop / 420, 0, 1);
+    const airPath = clamp(slant / 235, 0, 1);
+    const bright = clamp(1 - Math.pow(airPath, 0.85), 0, 1);
 
-    /* Air absorption. Forty metres up and a hundred out, surf is a rumble;
-       from the roadside at ten metres it hisses. */
-    this.boom.tune(1, 150 + n * 110, t, 0.5);
-    this.wash.tune(0, 190 - n * 70, t, 0.5);
-    this.wash.tune(1, 420 + n * 1500, t, 0.5);
-    this.foam.tune(0, 1500 - n * 700, t, 0.5);
-    this.foam.tune(1, 2200 + n * 4200, t, 0.5);
+    this.boom.tune(1, 150 + bright * 110, t, 0.5);
+    this.wash.tune(0, 190 - bright * 70, t, 0.5);
+    this.wash.tune(1, 420 + bright * 1500, t, 0.5);
+    this.foam.tune(0, 1500 - bright * 700, t, 0.5);
+    this.foam.tune(1, 2200 + bright * 4200, t, 0.5);
+
+    /* Exposure: 1 on an open headland, 0 inside a cutting or tunnel. The
+       stage supplies it from the terrain's own shape (see opennessAt); when
+       no value arrives — a stripped state struct, or a stage with no coast —
+       derive a stand-in from proximity. It is smoothed here with an
+       asymmetric response: entering a lee at speed is an event the ear
+       expects to be quick (fast concede), while leaving it the wind fills
+       back more slowly. This single state drives the surf bed, the sea air
+       and the gull gate, so those layers can never disagree about where the
+       road is. */
+    const openWant = s.openness == null
+      ? lerp(0.42, 1, n)
+      : clamp(s.openness, 0, 1);
+    this.open = approach(this.open, openWant,
+      openWant < this.open ? OPEN_IN_RATE : OPEN_OUT_RATE, dt);
+    const open = clamp(this.open, 0, 1);
+    /* The surf is a shoreline hundreds of metres long and stays audible even
+       in a cutting; the lee takes it down by about five and a half dB at the
+       deepest rather than gating it. The onshore breeze is blocked far more
+       completely by rock. Each factor is applied exactly once. */
+    const surfLee = lerp(SURF_LEE_FLOOR, 1, open);
+    const windBed = lerp(WIND_LEE_FLOOR, 1, Math.pow(open, 0.9));
+
+    /* Wind noise past the shell rises with v² and buries everything quiet
+       long before it buries the engine. Pulling the whole ambient bed down as
+       the car gets fast is the mix staying legible: at 200 km/h there is no
+       headroom left for a distant ocean and holding it up only adds mud in
+       the same band as the tyres. This multiplies the surf master once; the
+       car's own wind in surface.js is the v² layer and is untouched. */
+    const fast = smoothstep(18, 62, speed);
+    const speedDuck = lerp(1, 0.45, fast);
+    const bed = speedDuck * surfLee;
 
     const swell = 1 + this.swell * 0.14;
-    set(this.surf.gain, 1, 0.1);
-    set(this.boom.lvl.gain, 0.0001 + 0.34 * Math.pow(n, 0.75) * swell * duck);
-    set(this.wash.lvl.gain, 0.0001 + 0.26 * n * swell * duck);
+    /* The surf master is the one place the bed-wide factors meet; the band
+       levels below carry only distance and swell. Its short tau removes the
+       per-frame stair without adding a second slow smoother on top of the
+       exposure state. */
+    set(this.surf.gain, 0.0001 + bed, t, 0.16);
+    set(this.boom.lvl.gain, 0.0001 + 0.34 * Math.pow(n, 0.75) * swell);
+    set(this.wash.lvl.gain, 0.0001 + 0.26 * n * swell);
     /* Foam is the first thing distance takes away, so it is squared: audible
        from the roadside, gone from the top of the cliff. */
-    set(this.foam.lvl.gain, 0.0001 + 0.17 * n * n * swell * duck);
+    set(this.foam.lvl.gain, 0.0001 + 0.17 * n * n * swell);
 
-    /* Which side the water is on, and how wide each band is allowed to be.
-     *
-     * The higher the frequency the better the ear localises it, so the bright
-     * band is placed hardest and the boom stays near the middle. The two
-     * sources inside each band are not placed at the same point — they
-     * straddle the nominal direction — which is what keeps the water a body of
-     * sound off to one side rather than a hard-panned loop. */
-    this.side = approach(this.side, clamp(s.oceanSide || 0, -1, 1), 2.2, dt);
+    /* The ONE spatial axis for everything in this layer — and Audio.index
+       reads the same `this.side` for the cliff reflection crossfade, so surf
+       and rock move together instead of on two different time constants.
+       The incoming axis is already continuous from the stage (a signed
+       alignment that passes through zero at a crossover; a hard ±1 from a
+       scripted caller is smoothed here too). A fast frame-rate-independent
+       follower keeps the image coupled to the road at racing speed while the
+       short AudioParam tau below takes the 60 Hz stair out of the panners. */
+    const sideWant = clamp(s.oceanSide || 0, -1, 1);
+    this.side = approach(this.side, sideWant, SIDE_RATE, dt);
     const place = (b, centre, spread) => {
-      set(b.pans[0].pan, clamp(this.side * centre - spread, -1, 1), 0.4);
-      set(b.pans[1].pan, clamp(this.side * centre + spread, -1, 1), 0.4);
+      set(b.pans[0].pan, clamp(this.side * centre - spread, -1, 1), PAN_TAU);
+      set(b.pans[1].pan, clamp(this.side * centre + spread, -1, 1), PAN_TAU);
     };
+    /* Higher frequencies localise best, so the bright band is placed
+       hardest and the boom stays near the middle. The two sources inside a
+       band straddle the nominal direction, keeping the water a body of sound
+       off to one side rather than a hard-panned loop. Equal-power panners
+       mean the pair's summed power is constant through the crossing, so a
+       switch can never produce a level hole. */
     place(this.boom, 0.18, 0.52);
     place(this.wash, 0.50, 0.46);
     place(this.foam, 0.72, 0.34);
 
-    /* Sea air. Onshore, so it is stronger when the ocean is close and when
-       the road is exposed; the low-pass opens a little with the car's own
-       speed because the relative airflow does rise, but the level does not —
-       that is surface.js's job and doubling it up is how you get mud. */
-    const exposure = lerp(0.55, 1, clamp(s.openness ?? lerp(0.4, 1, n), 0, 1));
-    const air = 0.052 * exposure * lerp(1, 0.5, fast);
+    /* Sea air. The decorrelated stereo pair is the width texture that stops
+       a parked car sounding like a vacuum; its two panners keep their wide
+       straddle (which is what keeps inter-channel correlation low) but are
+       biased a little toward the sea side with the shared axis, so the breeze
+       does not stay nailed to the old side through a switch. Its level is
+       governed by exposure and speed; the low-pass darkens with height and
+       opens slightly with the car's own airflow (the level rise itself is
+       surface.js's job). */
+    const air = 0.052 * windBed * lerp(1, 0.5, fast);
     set(this.seaWind.gain, 0.0001 + air);
-    for (const side of [this.airL, this.airR]) {
-      set(side.lo.frequency, 900 + s.speed * 9, 0.4);
-      set(side.hi.frequency, 200 + n * 60, 0.4);
+    const airTop = lerp(900, 620, altitude) + speed * 9;
+    for (const pair of [this.airL, this.airR]) {
+      const bias = this.side * AIR_SIDE_BIAS;
+      const base = pair === this.airL ? -AIR_PAN_BASE : AIR_PAN_BASE;
+      set(pair.pan.pan, clamp(base + bias, -1, 1), PAN_TAU);
+      set(pair.lo.frequency, airTop, 0.4);
+      set(pair.hi.frequency, 200 + bright * 60, 0.4);
     }
 
-    /* Gulls. Gated on being near the water, on not going fast enough to drown
-       them, and on the clock — and the interval is redrawn every time, so the
-       calls never fall into a rhythm. */
+    /* Gulls. Gated on being near the water, on the road being open enough
+       for a call to carry (a cutting is not where gulls are), on not going
+       fast enough to drown them, and on the clock — the interval is redrawn
+       every time so calls never fall into a rhythm. */
     this.gullTimer -= dt;
-    const canCall = n > 0.22 && s.speed < 46 && !s.airborne;
+    const canCall = n > 0.22 && open > 0.45 && speed < 46 && !s.airborne;
     if (this.gullTimer <= 0) {
       this.gullTimer = r.f(GULL_MIN, GULL_MAX) * lerp(1.8, 1.0, n);
       if (canCall) {
         this.cry(t, clamp(this.side * r.f(0.2, 0.9) + r.f(-0.25, 0.25), -1, 1),
-          0.16 * n * (1 - smoothstep(20, 46, s.speed)));
+          0.16 * n * open * (1 - smoothstep(20, 46, speed)));
       }
     }
   }
 
   /**
-   * One gull call, two or three syllables.
+   * One gull call, two or three syllables, on a permanent pooled voice.
    *
    * A herring gull's cry is a harsh nasal thing with a hard attack and a
    * falling glide, and the harshness is the point: a sine glide reads as a
@@ -320,33 +445,36 @@ export class Ambience {
    * on a buzzy source is what makes a synthesised animal sound like an animal
    * rather than like a synthesiser.
    *
+   * No nodes are created here. One of the GULL_VOICES voices built in the
+   * constructor is claimed (the oldest free one, or the oldest overall if
+   * every voice is somehow still contouring), its running oscillator gets a
+   * fresh frequency/formant contour and its envelope is re-armed. Scheduled
+   * ramps from a previous call are cancelled first so two contours can never
+   * fight over the same AudioParam and produce a step.
+   *
    * @param {number} t
    * @param {number} pan -1..1
    * @param {number} level 0..1
    */
   cry(t, pan, level) {
     if (level < 0.005) return;
-    const ctx = this.ctx;
     const r = this.rand;
 
-    const osc = ctx.createOscillator();
-    osc.type = 'sawtooth';
-    const band = ctx.createBiquadFilter();
-    band.type = 'bandpass';
-    band.Q.value = 3.4;
-    const hp = ctx.createBiquadFilter();
-    hp.type = 'highpass';
-    hp.frequency.value = 700;
-    const g = ctx.createGain();
-    /* See impact.js: a GainNode is born at 1 and the oscillator below starts
-       sample-accurately, so the envelope has to be zeroed before it is
-       scheduled or the call opens with a click. */
-    g.gain.value = 0;
-    g.gain.setValueAtTime(0.0001, t);
-    const p = ctx.createStereoPanner();
-    p.pan.value = pan;
+    let voice = this.gulls.find(v => v.freeAt <= t);
+    if (!voice) {
+      voice = this.gulls.reduce((a, b) => (b.freeAt < a.freeAt ? b : a));
+    }
+    const { osc, band, g, p } = voice;
 
-    osc.connect(band); band.connect(hp); hp.connect(g); g.connect(p); p.connect(this.gull);
+    /* Interrupt any contour still scheduled on this voice before writing the
+       new one. Without the cancel, a call landing while the previous tail is
+       ramping leaves two schedules fighting over one parameter, and the
+       vector of that fight is an audible step. */
+    g.gain.cancelScheduledValues(t);
+    osc.frequency.cancelScheduledValues(t);
+    band.frequency.cancelScheduledValues(t);
+    g.gain.setValueAtTime(0.0001, t);
+    p.pan.setTargetAtTime(clamp(pan, -1, 1), t, 0.05);
 
     const syllables = r.i(2, 3);
     const f0 = r.f(760, 1180);
@@ -366,16 +494,16 @@ export class Ambience {
       band.frequency.exponentialRampToValueAtTime(bot * 2.4, at + dur);
       g.gain.setValueAtTime(0.0001, at);
       g.gain.linearRampToValueAtTime(level * lerpAmp(i, syllables), at + 0.014);
-      g.gain.setTargetAtTime(0.0001, at + dur * 0.55, dur * 0.22);
+      /* Release all the way to the idle zero: the pooled oscillator keeps
+         running and must be inaudible between calls. */
+      g.gain.setTargetAtTime(0, at + dur * 0.55, dur * 0.22);
       at += dur + r.f(0.05, 0.13);
     }
 
-    const end = at + 0.25;
-    osc.start(t);
-    osc.stop(end);
-    osc.onended = () => {
-      osc.disconnect(); band.disconnect(); hp.disconnect(); g.disconnect(); p.disconnect();
-    };
+    /* The oscillator never stops; the envelope floor silences the voice
+       between calls and this marks when its contour is fully scheduled.
+       There is nothing to disconnect, so nothing can accumulate. */
+    voice.freeAt = at + 0.25;
   }
 
   dispose() {

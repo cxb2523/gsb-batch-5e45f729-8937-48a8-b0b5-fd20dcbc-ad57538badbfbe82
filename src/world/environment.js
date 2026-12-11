@@ -317,6 +317,54 @@ class Coastline {
     const frame = this.track.frameAt(s);
     return Math.hypot(this.shoreDistanceAt(s), Math.max(0, frame.pos.y - this.seaLevel));
   }
+
+  /**
+   * Which side the water is on as a *signed amount*, not a sign.
+   *
+   * `seaSideAt` is a hard ±1 and every world-building consumer (which
+   * shoulder gets planted, where the shore ladder marches) keeps using it:
+   * placement wants a boolean answer. The audio cannot. `seaAlignment` is the
+   * dot product of the road's flat right axis with the seaward radial, so it
+   * is continuous through the crossover where the road turns through the sea —
+   * there the alignment passes through zero (the water is dead ahead of the
+   * car) instead of stepping from −1 to +1. Feeding the hard sign to the
+   * stereo field is what made the surf slam from one ear to the other at a
+   * switchback and left the image sitting on the old side through a fast
+   * double flip. This returns the alignment itself, clamped to −1..1: ±1 on an
+   * ordinary coastal straight, zero at the crossover.
+   */
+  seaAxis(s) {
+    const frame = this.track.frameAt(s);
+    return clamp(this.seaAlignment(frame, 1), -1, 1);
+  }
+
+  /**
+   * Horizontal distance to the waterline, continuous across the crossover.
+   *
+   * The two shoulder margins swap roles at the crossover (the seaward shoulder
+   * is an 18 m grass apron, the inland one a ~78 m rising bank), and picking
+   * the margin by the hard side flips the distance in a single frame — measured
+   * on seed 22 at s=2788, 83 m on one sample and 62 m on the next, a 21 m
+   * teleport two metres of road apart. A surf bed that jumps that far in one
+   * frame is a level step and a filter step at once: the audible "brief
+   * dropout" around a hairpin. Blending the two margins by the same alignment
+   * that decides the side is smooth everywhere and agrees with the hard answer
+   * away from the crossover. The ±0.55 window is wide on purpose: the margins
+   * turn at their own rates and a narrow blend would inject the difference
+   * between them into the derivative.
+   */
+  shoreDistanceSmooth(s) {
+    const frame = this.track.frameAt(s);
+    const w = smoothstep(-0.55, 0.55, this.seaAlignment(frame, 1));
+    return lerp(this.shoreMargin(frame, -1), this.shoreMargin(frame, 1), w);
+  }
+
+  /** Slant range from the road to the sea surface, using the smooth shore. */
+  waterDistanceSmooth(s) {
+    const frame = this.track.frameAt(s);
+    return Math.hypot(this.shoreDistanceSmooth(s),
+      Math.max(0, frame.pos.y - this.seaLevel));
+  }
 }
 
 function setColor(array, offset, hex, light = 1) {
@@ -342,6 +390,19 @@ function environmentCelMaterial(params) {
   return material;
 }
 
+
+/**
+ * Elevation angle (radians) of a shoulder's near slope as seen from the
+ * driver's eyeline, sampled from the same groundDelta surface the landform
+ * ribbon is built from. Negative values mean the ground falls away (an open
+ * cliff edge); large positive values mean a bank standing up close enough to
+ * close the sky — which is exactly what makes a cutting feel sheltered.
+ */
+function coastExposureAngle(field, s, side) {
+  const profile = field.profile(s, side);
+  const run = Math.max(6, profile.wallDist * 0.85);
+  return Math.atan2(field.groundDelta(s, side, 0.85, profile) - 1.6, run);
+}
 
 /**
  * The road cannot be carved into one x/z heightfield: adjacent switchbacks
@@ -515,12 +576,70 @@ class CoastField {
     for (let i = nc; i < this.count; i++) {
       this.valleyY[i] = Math.min(this.valleyY[i], this.valleyY[i - 1] + 3);
     }
+
+    /* Exposure ladder for the audio's lee/headland cue.
+     *
+     * The sound layer needs one number that says "open sea headland" against
+     * "behind a rock shoulder / inside a cutting", and the stage already
+     * builds the shape that answers it: the same shoulder profiles and
+     * groundDelta the landform ribbon is triangulated from. It is not the sea
+     * alignment alone — a switchback can turn the seaward axis hard while a
+     * pinnacle of rock closes the sky — and it is not wall height alone,
+     * because a low bank twenty metres out shuts the view as completely as a
+     * high one eighty metres away. What closes a cutting is the elevation
+     * angle of the near slope from the driver's eyeline, so that is what is
+     * measured, on both shoulders, combined with the sea alignment.
+     *
+     * The per-rung result is box-blurred ±6 rungs (54 m): the ridge noise is
+     * deliberate visual texture and must not reach the mix as a flutter. The
+     * tunnel bores are chosen AFTER this constructor runs, so their contribution
+     * is applied at query time in opennessAt() rather than baked here. */
+    this.openLadder = new Float32Array(this.count);
+    const exposureRaw = new Float32Array(this.count);
+    for (let i = 0; i < this.count; i++) {
+      const s = this.ss[i];
+      const side = this.coast.seaSideAt(s);
+      const seaAngle = coastExposureAngle(this, s, side);
+      const inlandAngle = coastExposureAngle(this, s, -side);
+      const align = Math.abs(this.coast.seaAlignment(this.track.frameAt(s), 1));
+      const openSea = 1 - smoothstep(-0.03, 0.17, seaAngle);
+      const openInland = 1 - smoothstep(0.0, 0.3, inlandAngle);
+      const openSky = 1 - smoothstep(0.03, 0.34, Math.max(seaAngle, inlandAngle));
+      exposureRaw[i] = clamp(
+        (0.5 * align + 0.5 * openSky) * lerp(0.62, 1, openInland), 0, 1);
+    }
+    const OPEN_R = 6;
+    for (let i = 0; i < this.count; i++) {
+      let sum = 0;
+      for (let k = -OPEN_R; k <= OPEN_R; k++) {
+        sum += exposureRaw[clamp(i + k, 0, this.count - 1)];
+      }
+      this.openLadder[i] = sum / (OPEN_R * 2 + 1);
+    }
   }
 
   _sample(array, s) {
     const t = clamp(s / TERRAIN_STEP, 0, this.count - 1);
     const i = Math.floor(t), k = t - i;
     return lerp(array[i], array[Math.min(this.count - 1, i + 1)], k);
+  }
+
+  /**
+   * 0 = sheltered cutting or bore, 1 = fully exposed headland, at arc length
+   * `s`. The terrain ladder is sampled linearly; the two tunnels — chosen
+   * after the field is built — pin it toward zero through their eased mouths
+   * and bodies, because under a hundred and fifty metres of rock the onshore
+   * wind stops and the surf becomes a memory. The audio additionally smooths
+   * this value with asymmetric time constants, so a portal crossing can never
+   * become a level step in the mix.
+   */
+  opennessAt(s) {
+    const base = this._sample(this.openLadder, s);
+    const bore = Math.max(
+      boreDepth(s, this.tunnel),
+      boreDepth(s, this.tunnel2),
+    );
+    return clamp(base * (1 - 0.92 * bore), 0, 1);
   }
 
   /**
@@ -9259,6 +9378,10 @@ export function buildEnvironment(track, { seed = track.seed, sunDirection = new 
   root.userData.field = field;
   root.userData.tunnel = tunnel;
   root.userData.tunnel2 = tunnel2;
+  /* Exposure along the road for the audio's lee/headland cue. A function
+     rather than a stored array because the bore contribution is applied at
+     query time, after both tunnels have been chosen. */
+  root.userData.opennessAt = s => field.opennessAt(s);
   /* The station ladder itself, so an audit can ask how high the skyline is
      without re-deriving it from a scrambled non-indexed vertex buffer. */
   root.userData.landformPoint = (s, side, station, out = new THREE.Vector3()) =>
@@ -9351,6 +9474,14 @@ export function buildEnvironment(track, { seed = track.seed, sunDirection = new 
     seaSideAt: s => coast.seaSideAt(s),
     shoreDistanceAt: s => coast.shoreDistanceAt(s),
     waterDistanceAt: s => coast.waterDistanceAt(s),
+    /* The continuous pair for the mix. The three stepped accessors above
+       answer for the WORLD (which shoulder gets planted); these answer for the
+       ear: a signed axis that passes through zero at the crossover and a
+       shore distance blended across it, so the audio never receives a hard
+       ±1 flip or a tens-of-metres distance teleport. */
+    seaAxisAt: s => coast.seaAxis(s),
+    shoreDistanceSmoothAt: s => coast.shoreDistanceSmooth(s),
+    waterDistanceSmoothAt: s => coast.waterDistanceSmooth(s),
     signedDistanceXZ: (x, z) => coast.signedDistanceXZ(x, z),
   };
 
