@@ -2,10 +2,21 @@ import type { GameAudio } from './audio';
 import { getDriftFeedback, getIncomingThreat, getRocketTarget } from './race-feedback';
 import type { GameEvent, Racer, RaceState } from './types';
 
-export function threatProtection(player: Racer, eta: number): 'shield' | 'invulnerable' | 'expiring' | 'none' {
-  // Do not silence an alert for protection that will expire before the predicted impact.
-  if (player.shield >= eta + 0.12) return 'shield';
-  if (player.invulnerable >= eta + 0.12) return 'invulnerable';
+/**
+ * Classify whether current protection really covers the predicted first-contact
+ * time. The caller passes the rolled contact time (always <= the centreline ETA),
+ * so the only slack needed is floating-point tolerance: protection that reaches
+ * the contact moment genuinely blocks the strike and must read as active, while
+ * anything shorter is honestly reported as expiring.
+ */
+export function threatProtection(player: Racer, contactIn: number): 'shield' | 'invulnerable' | 'expiring' | 'none' {
+  // The caller passes the rolled first-contact time, which already accounts for the
+  // car's leading edge and therefore never overshoots the real impact moment. Exact
+  // coverage is sufficient: protection that reaches contact genuinely blocks it.
+  // Evaluate each layer independently so an expiring shield never masks a separate
+  // invulnerability window that still fully covers the strike.
+  if (player.shield >= contactIn) return 'shield';
+  if (player.invulnerable >= contactIn) return 'invulnerable';
   return player.shield > 0 || player.invulnerable > 0 ? 'expiring' : 'none';
 }
 
@@ -17,6 +28,7 @@ export class RaceFeedbackHUD {
   private releaseUntil = 0;
   private confirmationUntil = 0;
   private warningAt = 0;
+  private wasPaused = false;
 
   constructor(private readonly root: HTMLElement, private readonly audio: GameAudio,
     private readonly isTouch: () => boolean,
@@ -46,6 +58,7 @@ export class RaceFeedbackHUD {
   reset() {
     this.wasReady = false;
     this.wasCharged = false;
+    this.wasPaused = false;
     this.releaseUntil = this.confirmationUntil = this.warningAt = 0;
     this.hide();
   }
@@ -71,10 +84,23 @@ export class RaceFeedbackHUD {
   }
 
   update(state: RaceState) {
-    if (state.phase !== 'racing') {
-      if (state.phase !== 'paused') this.reset();
-      else this.hide();
+    if (state.phase === 'paused') {
+      // Remember the suspension so the next racing frame re-arms every cadence.
+      this.wasPaused = true;
+      this.hide();
       return;
+    }
+    if (state.phase !== 'racing') {
+      this.reset();
+      return;
+    }
+    if (this.wasPaused) {
+      // Race time froze during the pause, so a warningAt stamped before it could
+      // otherwise silence a live threat for up to a full cadence after resume.
+      // Re-arm to announce any current threat immediately; no sounds are queued
+      // while paused (the audio layer blocks them), so nothing can pile up.
+      this.wasPaused = false;
+      this.warningAt = 0;
     }
     const player = state.racers[0];
     const drift = getDriftFeedback(player);
@@ -115,7 +141,10 @@ export class RaceFeedbackHUD {
     warning.hidden = !threat;
     document.body.classList.toggle('has-threat', !!threat);
     if (threat) {
-      const protection = threatProtection(player, threat.eta);
+      // Judge coverage against the rolled first-contact time, not the centreline
+      // ETA: contact begins at the car's leading edge and always precedes the ETA,
+      // so a shield that merely reaches the ETA really does survive the impact.
+      const protection = threatProtection(player, threat.contactIn);
       const protectedNow = protection === 'shield' || protection === 'invulnerable';
       const directions = { left: '左后方', right: '右后方', rear: '后方', front: '前方' };
       warning.dataset.direction = threat.direction;

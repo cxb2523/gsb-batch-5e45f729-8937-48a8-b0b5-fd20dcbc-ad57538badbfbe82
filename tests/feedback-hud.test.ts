@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test, { afterEach, beforeEach } from 'node:test';
 import type { GameAudio } from '../src/audio';
 import { RaceFeedbackHUD, threatProtection } from '../src/feedback-hud';
+import { getIncomingThreat } from '../src/race-feedback';
 import { RaceSimulation } from '../src/simulation';
 import { EMPTY_INPUT } from '../src/types';
 
@@ -118,7 +119,7 @@ test('projectile obstruction and a light scrape cannot erase an ongoing mini-boo
   assert.equal(f.node('drift-indicator').hidden, true);
 });
 
-test('protection only suppresses warnings when it covers impact time with a safety margin', () => {
+test('protection reflects whether it really lasts to the predicted first-contact time', () => {
   const { player } = fixture();
   assert.equal(threatProtection(player, 1), 'none');
   player.shield = 0.8;
@@ -127,9 +128,18 @@ test('protection only suppresses warnings when it covers impact time with a safe
   assert.equal(threatProtection(player, 1), 'invulnerable');
   player.shield = 2;
   assert.equal(threatProtection(player, 1), 'shield');
-  player.shield = 1.1; player.invulnerable = 0;
+  // Contact always precedes the centreline ETA, so a shield reaching the contact
+  // moment genuinely blocks the strike and must read as active, not "expiring".
+  player.shield = 1; player.invulnerable = 0;
+  assert.equal(threatProtection(player, 1), 'shield');
+  // Only protection that ends strictly before contact is honestly reported as expiring.
+  player.shield = 0.999;
   assert.equal(threatProtection(player, 1), 'expiring');
-});
+  // Invulnerability uses the same truthful boundary and takes precedence while active.
+  player.shield = 0; player.invulnerable = 1;
+  assert.equal(threatProtection(player, 1), 'invulnerable');
+  player.invulnerable = 0.5;
+  assert.equal(threatProtection(player, 1), 'expiring');});
 
 test('incoming warning guides shield use, stays independent, and warns before protection expires', () => {
   const f = fixture(); f.incoming(); f.player.item = 'shield';
@@ -186,4 +196,43 @@ test('hit confirmation has its own lifetime and is cleared with every new race o
   assert.equal(f.node('combat-confirmation').hidden, true);
   f.state.phase = 'menu'; f.hud.update(f.state);
   assert.equal(body.classList.contains('has-threat'), false);
+});
+
+test('a live threat re-announces immediately after resume without queuing sounds during the pause', () => {
+  const f = fixture(); f.incoming();
+  f.hud.update(f.state);
+  assert.deepEqual(f.sounds, ['warning']);
+  // Pause: cues hide and no warning may be scheduled for any number of paused frames.
+  f.state.phase = 'paused';
+  for (let frame = 0; frame < 30; frame++) f.hud.update(f.state);
+  assert.equal(f.node('threat-warning').hidden, true);
+  assert.deepEqual(f.sounds, ['warning']);
+  // Resume while the missile is still a credible threat: it must alert on the first
+  // racing frame even though race time (and the sound cadence) froze during the pause.
+  f.state.phase = 'racing';
+  f.hud.update(f.state);
+  assert.equal(f.node('threat-warning').hidden, false);
+  assert.deepEqual(f.sounds, ['warning', 'warning']);
+  // Subsequent reminders stay rate-limited rather than firing every frame.
+  const before = f.sounds.length;
+  for (let frame = 0; frame < 20; frame++) { f.state.time += 1 / 60; f.hud.update(f.state); }
+  assert.ok(f.sounds.length - before <= 2, 'warning sound stays restrained under a sustained threat');
+});
+
+test('the shield verdict tracks the rolled contact time and flips honestly when it can no longer cover it', () => {
+  const f = fixture(); f.incoming();
+  f.hud.update(f.state);
+  const contactIn = getIncomingThreat(f.state)?.contactIn ?? 0;
+  assert.ok(contactIn > 0);
+  assert.ok(contactIn < (getIncomingThreat(f.state)?.eta ?? Infinity), 'contact precedes the centreline ETA');
+  // A shield that lasts to the real contact moment reads as active (no 0.12 s over-margin).
+  f.player.shield = contactIn;
+  f.hud.update(f.state);
+  assert.equal(f.node('threat-warning').dataset.protected, 'true');
+  assert.match(f.node('threat-action').textContent, /护盾生效/);
+  // One frame shorter honestly downgrades to expiring and restores the urgent styling path.
+  f.player.shield = Math.max(0, contactIn - 0.05);
+  f.hud.update(f.state);
+  assert.equal(f.node('threat-warning').dataset.protected, 'false');
+  assert.match(f.node('threat-action').textContent, /保护即将结束/);
 });

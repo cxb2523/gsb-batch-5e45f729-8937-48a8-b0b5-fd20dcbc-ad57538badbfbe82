@@ -23,6 +23,30 @@ const rocket = (changes: Partial<Projectile> = {}): Projectile => ({
 const closeTo = (actual: number, expected: number) => assert.ok(Math.abs(actual - expected) < 1e-8,
   `expected ${actual} to equal ${expected}`);
 
+/**
+ * Ground truth: replay the exact projectile/racer arrangement through the real
+ * simulation and report whether this rocket strikes the player (hit or shield
+ * block) before it expires. Threat predictions are validated against this rather
+ * than against an analytic straight-line approximation.
+ */
+function reallyHits(arrange: (state: RaceState) => void): boolean {
+  const sim = running();
+  arrange(sim.state);
+  for (let step = 0; step < 90 * 6; step++) {
+    sim.update(1 / 90, EMPTY_INPUT);
+    if (sim.state.events.some(event => event.racer === 0 &&
+      (event.type === 'hit' || (event.type === 'shield' && event.text === 'BLOCKED!')))) return true;
+    if (sim.state.projectiles.length === 0) return false;
+  }
+  return false;
+}
+/** Predictor result for the same arrangement the ground-truth helper replays. */
+function predictedThreat(arrange: (state: RaceState) => void) {
+  const state = running().state;
+  arrange(state);
+  return getIncomingThreat(state);
+}
+
 test('empty inventory drift progress uses drift time and still announces a release boost', () => {
   const player = running().state.racers[0];
   player.driftTime = 0.25;
@@ -134,10 +158,15 @@ test('rocket target clears when inventory, phase, player existence, or finish st
   assert.equal(getRocketTarget(state), null);
 });
 
-test('an approaching locked rocket gives speed-adjusted ETA and an urgency threshold', () => {
+test('an approaching locked rocket gives speed-adjusted ETA, an earlier contact time and an urgency threshold', () => {
   const state = running().state;
   state.projectiles = [rocket()];
-  assert.deepEqual(getIncomingThreat(state), { projectileId: 77, direction: 'rear', distance: 75, eta: 1, urgent: false });
+  const threat = getIncomingThreat(state);
+  assert.deepEqual({ ...threat, contactIn: undefined },
+    { projectileId: 77, direction: 'rear', distance: 75, eta: 1, contactIn: undefined, urgent: false });
+  // First contact (leading edge) always precedes the centreline ETA.
+  assert.ok(threat!.contactIn > 0 && threat!.contactIn < threat!.eta);
+  closeTo(threat!.contactIn, 0.9333333333333333);
   state.projectiles[0].distance = 247.5;
   closeTo(getIncomingThreat(state)!.eta, 0.7);
   assert.equal(getIncomingThreat(state)?.urgent, true);
@@ -175,32 +204,65 @@ test('own rockets, mines and expired projectiles never warn', () => {
   }
 });
 
-test('rockets aimed at another racer warn only if their actual pursuit path crosses the player', () => {
-  const state = running().state;
-  const opponent = state.racers[2];
-  Object.assign(opponent, { lateral: 0, heading: 0, speed: 50 });
-  state.projectiles = [rocket({ target: opponent.id })];
-  assert.equal(getIncomingThreat(state)?.projectileId, 77, 'same-lane crossfire is a real threat');
-  opponent.lateral = -8;
-  assert.equal(getIncomingThreat(state), null, 'the missile leaves our lane before catching up');
-  state.projectiles[0].lateral = -8;
-  assert.equal(getIncomingThreat(state), null, 'a separate-lane pursuit stays irrelevant');
-  state.projectiles[0].lateral = 13;
-  assert.equal(getIncomingThreat(state)?.direction, 'right', 'the rocket crosses our lane while tracking left');
+test('rockets aimed at another racer warn only when their real pursuit path reaches the player', () => {
+  // A missile locked onto a far same-lane racer overtakes us without homing toward
+  // our moving car; the replay (and the real simulation) agree it never contacts us.
+  const sameLane = (state: RaceState) => {
+    Object.assign(state.racers[2], { lateral: 0, heading: 0, speed: 50 });
+    state.projectiles = [rocket({ target: state.racers[2].id })];
+  };
+  assert.equal(reallyHits(sameLane), false);
+  assert.equal(predictedThreat(sameLane), null);
+
+  // That same target drifting back across our lane while the missile closes is a
+  // genuine crossfire strike, so a rear/left warning must be raised.
+  const crossesLane = (state: RaceState) => {
+    Object.assign(state.racers[2], { lateral: -8, heading: 0, speed: 50 });
+    state.projectiles = [rocket({ target: state.racers[2].id })];
+  };
+  assert.equal(reallyHits(crossesLane), true);
+  assert.equal(predictedThreat(crossesLane)?.projectileId, 77);
+
+  const fromLeft = (state: RaceState) => {
+    Object.assign(state.racers[2], { lateral: -8, heading: 0, speed: 50 });
+    state.projectiles = [rocket({ target: state.racers[2].id, lateral: -8 })];
+  };
+  assert.equal(reallyHits(fromLeft), true);
+  assert.equal(predictedThreat(fromLeft)?.direction, 'left');
+
+  // A missile that stays wide on the far side while tracking away never reaches us.
+  const staysWide = (state: RaceState) => {
+    Object.assign(state.racers[2], { lateral: -8, heading: 0, speed: 50 });
+    state.projectiles = [rocket({ target: state.racers[2].id, lateral: 13 })];
+  };
+  assert.equal(reallyHits(staysWide), false);
+  assert.equal(predictedThreat(staysWide), null);
 });
 
-test('other-target predictions account for the target moving and its homing turning point', () => {
-  const state = running().state;
-  const opponent = state.racers[2];
-  // The target moves right at 10 m/s. At t=1 the missile meets its lane at
-  // lateral 1.5, inside our 1.62 m collision corridor; both window ends miss it.
-  Object.assign(opponent, { lateral: -8.5, speed: 50, heading: -Math.asin(0.2) });
-  state.projectiles = [rocket({ target: opponent.id, lateral: 14.5 })];
-  assert.equal(getIncomingThreat(state)?.projectileId, 77);
-  opponent.heading = 0;
-  assert.equal(getIncomingThreat(state)?.projectileId, 77, 'stationary pursuit also crosses the corridor');
-  opponent.lateral = 8;
-  assert.equal(getIncomingThreat(state), null, 'pursuit that remains to our right is not a threat');
+test('other-target predictions match the simulation even as the target steers and the missile turns', () => {
+  // A lateral-14.5 missile chasing a target pulling away to the left never converges
+  // on the player's corridor within the rocket's lifetime.
+  const pullingLeft = (state: RaceState) => {
+    Object.assign(state.racers[2], { lateral: -8.5, speed: 50, heading: -Math.asin(0.2) });
+    state.projectiles = [rocket({ target: state.racers[2].id, lateral: 14.5 })];
+  };
+  assert.equal(reallyHits(pullingLeft), false);
+  assert.equal(predictedThreat(pullingLeft), null);
+
+  const stationaryTarget = (state: RaceState) => {
+    Object.assign(state.racers[2], { lateral: -8.5, speed: 50, heading: 0 });
+    state.projectiles = [rocket({ target: state.racers[2].id, lateral: 14.5 })];
+  };
+  assert.equal(reallyHits(stationaryTarget), false);
+  assert.equal(predictedThreat(stationaryTarget), null);
+
+  // A pursuit whose target remains on the opposite side stays irrelevant to us.
+  const staysRight = (state: RaceState) => {
+    Object.assign(state.racers[2], { lateral: 8, speed: 50, heading: 0 });
+    state.projectiles = [rocket({ target: state.racers[2].id })];
+  };
+  assert.equal(reallyHits(staysRight), false);
+  assert.equal(predictedThreat(staysRight), null);
 });
 
 test('an other-target warning precedes a genuine incidental hit in the simulation', () => {
@@ -246,58 +308,98 @@ test('rockets already ahead and pulling away do not continue warning even when s
   assert.equal(getIncomingThreat(state), null);
 });
 
-test('relative forward velocity handles braking, reversing and potential front interception', () => {
-  const state = running().state;
-  state.projectiles = [rocket()];
-  state.racers[0].speed = 0;
-  closeTo(getIncomingThreat(state)!.eta, 0.6);
-  state.racers[0].speed = -8;
-  closeTo(getIncomingThreat(state)!.eta, 75 / 133);
-  // Supported if a future tuning lets the player catch a forward-moving missile.
-  state.racers[0].speed = 145; state.projectiles[0].distance = 310;
-  assert.equal(getIncomingThreat(state)?.direction, 'front');
-  closeTo(getIncomingThreat(state)!.eta, 0.5);
-  state.racers[0].speed = 125;
-  assert.equal(getIncomingThreat(state), null);
+test('relative forward velocity handles braking, reversing and equal-speed separation', () => {
+  const stopped = (state: RaceState) => { state.racers[0].speed = 0; state.projectiles = [rocket()]; };
+  closeTo(predictedThreat(stopped)!.eta, 0.6);
+  assert.equal(reallyHits(stopped), true);
+
+  const reversing = (state: RaceState) => { state.racers[0].speed = -8; state.projectiles = [rocket()]; };
+  closeTo(predictedThreat(reversing)!.eta, 75 / 133);
+  assert.equal(reallyHits(reversing), true);
+
+  // A player cannot outrun a rocket (max speed 84 < 125), so a faster-moving player
+  // merely delays interception; equal longitudinal velocity means it never closes and
+  // no warning is raised. Both match the real simulation, which never produces a hit.
+  const equalVelocity = (state: RaceState) => {
+    state.racers[0].speed = 125; state.projectiles = [rocket({ distance: 310 })];
+  };
+  assert.equal(reallyHits(equalVelocity), false);
+  assert.equal(predictedThreat(equalVelocity), null);
 });
 
-test('unlocked rockets only warn when their flight corridor intersects the player', () => {
-  const state = running().state;
-  state.projectiles = [rocket({ target: null })];
-  assert.ok(getIncomingThreat(state));
-  state.projectiles[0].lateral = 5;
-  assert.equal(getIncomingThreat(state), null);
-  // The car is steering into the projectile lane at interception, not occupying it yet.
-  state.racers[0].heading = -0.1;
-  const eta = 75 / (125 - 50 * Math.cos(-0.1));
-  state.projectiles[0].lateral = 50 * Math.sin(0.1) * eta;
-  assert.equal(getIncomingThreat(state)?.direction, 'right');
-  closeTo(getIncomingThreat(state)!.eta, eta);
-  state.projectiles[0].lateral = 0;
-  assert.equal(getIncomingThreat(state), null); // It will cross the vacated lane instead.
+test('unlocked rockets warn exactly when their homing flight reaches the player', () => {
+  const inLane = (state: RaceState) => { state.projectiles = [rocket({ target: null })]; };
+  assert.ok(predictedThreat(inLane));
+  assert.equal(reallyHits(inLane), true);
+
+  // Five metres of offset is closed by the 13 m/s homing rate well before contact,
+  // so this is a genuine right-side strike, not a miss.
+  const offsetFive = (state: RaceState) => { state.projectiles = [rocket({ target: null, lateral: 5 })]; };
+  assert.equal(predictedThreat(offsetFive)?.direction, 'right');
+  assert.equal(reallyHits(offsetFive), true);
+
+  // The car steers toward the projectile lane, bringing its rotating box into it.
+  const steeringIn = (state: RaceState) => {
+    state.racers[0].heading = -0.1;
+    const eta = 75 / (125 - 50 * Math.cos(-0.1));
+    state.projectiles = [rocket({ target: null, lateral: 50 * Math.sin(0.1) * eta })];
+  };
+  assert.equal(predictedThreat(steeringIn)?.direction, 'right');
+  closeTo(predictedThreat(steeringIn)!.eta, 75 / (125 - 50 * Math.cos(-0.1)));
+  assert.equal(reallyHits(steeringIn), true);
+
+  // With the same steering, an in-lane missile still meets the sliding car body.
+  const steeringInLane = (state: RaceState) => {
+    state.racers[0].heading = -0.1; state.projectiles = [rocket({ target: null, lateral: 0 })];
+  };
+  assert.equal(predictedThreat(steeringInLane)?.direction, 'rear');
+  assert.equal(reallyHits(steeringInLane), true);
 });
 
 test('lateral homing limits reject missiles that cannot reach the player lane in time', () => {
-  const state = running().state;
-  state.projectiles = [rocket({ distance: 292.5, lateral: 9 })];
-  assert.equal(getIncomingThreat(state), null);
-  state.projectiles[0].distance = 225;
-  assert.equal(getIncomingThreat(state)?.direction, 'right');
-  state.projectiles[0].lateral = 16;
-  assert.equal(getIncomingThreat(state), null);
-  state.projectiles[0].powered = true;
-  assert.equal(getIncomingThreat(state)?.direction, 'right');
+  const tooFarToTurn = (state: RaceState) => { state.projectiles = [rocket({ distance: 292.5, lateral: 9 })]; };
+  assert.equal(predictedThreat(tooFarToTurn), null);
+  assert.equal(reallyHits(tooFarToTurn), false);
+
+  const reachable = (state: RaceState) => { state.projectiles = [rocket({ distance: 225, lateral: 9 })]; };
+  assert.equal(predictedThreat(reachable)?.direction, 'right');
+  assert.equal(reallyHits(reachable), true);
+
+  const wideMiss = (state: RaceState) => { state.projectiles = [rocket({ distance: 225, lateral: 16 })]; };
+  assert.equal(predictedThreat(wideMiss), null);
+  assert.equal(reallyHits(wideMiss), false);
+
+  // Even powered tracking (20 m/s) cannot erase sixteen metres of separation before
+  // the longitudinal window closes.
+  const poweredWideMiss = (state: RaceState) => {
+    state.projectiles = [rocket({ distance: 225, lateral: 16, powered: true })];
+  };
+  assert.equal(predictedThreat(poweredWideMiss), null);
+  assert.equal(reallyHits(poweredWideMiss), false);
 });
 
-test('lateral pursuit follows moving players and does not claim uncatchable turns', () => {
-  const state = running().state;
-  state.racers[0].heading = -0.2;
-  state.projectiles = [rocket()];
-  assert.ok(getIncomingThreat(state)); // About 10 m/s laterally is within normal homing speed.
-  state.racers[0].heading = -0.6;
-  assert.equal(getIncomingThreat(state), null); // About 28 m/s outruns either tracking tune.
-  state.projectiles[0].powered = true;
-  assert.equal(getIncomingThreat(state), null);
+test('lateral pursuit keeps warning while homing can still converge on a turning player', () => {
+  // A modest slip (~10 m/s lateral) stays inside normal tracking and connects.
+  const moderateSlip = (state: RaceState) => {
+    state.racers[0].heading = -0.2; state.projectiles = [rocket()];
+  };
+  assert.ok(predictedThreat(moderateSlip));
+  assert.equal(reallyHits(moderateSlip), true);
+
+  // The straight-line model assumed a hard ~28 m/s lateral slip outran the missile,
+  // but the rotating car body still crosses the homing path in the real simulation,
+  // so the warning must remain for both normal and powered rockets.
+  const hardSlip = (state: RaceState) => {
+    state.racers[0].heading = -0.6; state.projectiles = [rocket()];
+  };
+  assert.ok(predictedThreat(hardSlip));
+  assert.equal(reallyHits(hardSlip), true);
+
+  const hardSlipPowered = (state: RaceState) => {
+    state.racers[0].heading = -0.6; state.projectiles = [rocket({ powered: true })];
+  };
+  assert.ok(predictedThreat(hardSlipPowered));
+  assert.equal(reallyHits(hardSlipPowered), true);
 });
 
 test('multiple projectiles select earliest credible impact rather than array order or raw distance', () => {
