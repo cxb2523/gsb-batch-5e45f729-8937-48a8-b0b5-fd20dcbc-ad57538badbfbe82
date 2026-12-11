@@ -103,8 +103,9 @@ export function hann(n) {
 // Processes x[a, b) in place. onFrame(re, im, t) may modify the spectrum of
 // the frame starting at sample t; active(t) === false skips the FFT round trip
 // (the frame passes through untouched). Samples outside [a, b) are read as
-// context but never written.
-export function stftProcess(x, { n, a = 0, b = x.length, active, onFrame }) {
+// context but never written. `shouldCancel()` (if given) is polled between
+// frames so a cancelled worker unwinds instead of running to the end.
+export function stftProcess(x, { n, a = 0, b = x.length, active, onFrame, shouldCancel = null }) {
   const len = x.length;
   a = Math.max(0, a); b = Math.min(len, b);
   if (b <= a) return 0;
@@ -114,6 +115,7 @@ export function stftProcess(x, { n, a = 0, b = x.length, active, onFrame }) {
   const norm = 1 / 1.5;
   let processed = 0;
   for (let t = a - (n - h); t < b; t += h) {
+    if (shouldCancel && shouldCancel()) throw spectralCancelled();
     const lo = Math.max(0, -t), hi = Math.min(n, len - t);
     if (active && !active(t)) {
       for (let i = lo; i < hi; i++) acc[i] += x[t + i] * w[i] * w[i];
@@ -163,6 +165,13 @@ function bandWeights(n, sr, lowHz, highHz, featherOct) {
 }
 
 const badArgs = (msg) => Object.assign(new Error(msg), { status: 400, code: 'invalid_args' });
+
+// Thrown (and mapped to a worker error with code 'cancelled') when a job's
+// cancellation token is observed. The worker closes every file handle in its
+// finally blocks before this reaches the parent, so the temp output can be
+// deleted immediately afterwards — including on Windows.
+export const spectralCancelled = (reason = 'Spectral job cancelled') =>
+  Object.assign(new Error(reason), { status: 499, code: 'cancelled' });
 
 // ── regions: box, lasso polygon, brush strokes ───────────────────────────
 // A region is given in source seconds + Hz and rasterised lazily, one STFT
@@ -350,7 +359,7 @@ function checkInside(region, sr, frames) {
 }
 
 // ── spectral edit: attenuate a region (box, lasso or brush) ──────────────
-export function attenuateRegion(channels, sr, params = {}) {
+export function attenuateRegion(channels, sr, params = {}, hooks = {}) {
   const frames = channels[0].length, gainDb = params.gainDb ?? -20;
   const n = fftSizeFor(sr), half = n / 2, m = n >> 1;
   const region = makeRegion(sr, n, params);
@@ -371,6 +380,7 @@ export function attenuateRegion(channels, sr, params = {}) {
           re[k] *= g; im[k] *= g;
         }
       },
+      shouldCancel: hooks.shouldCancel || null,
     });
   }
   return { framesProcessed: processed, fftSize: n, shape: region.shape };
@@ -386,8 +396,9 @@ export function attenuateRegion(channels, sr, params = {}) {
 // random phase. Everything else is untouched, so tones running through the
 // region survive. The frequency (and brush-rim) softness blends the result.
 // With brush strokes this is Audition's spot healing brush.
-export function healRegion(channels, sr, params = {}) {
+export function healRegion(channels, sr, params = {}, hooks = {}) {
   const { contextFrames = 4, seed = 1 } = params;
+  const shouldCancel = hooks.shouldCancel || null;
   const frames = channels[0].length;
   const n = fftSizeFor(sr), h = n >> 2, m = n >> 1, half = n >> 1, w = hann(n), fft = getFFT(n);
   const region = makeRegion(sr, n, params);
@@ -413,6 +424,7 @@ export function healRegion(channels, sr, params = {}) {
     const cA = new Float64Array(m + 1), cB = new Float64Array(m + 1);
     const cFirst = Math.floor((Lmin - ctx) / g) * g, cLast = Hmax + ctx + g;
     for (let cc = cFirst; cc <= cLast; cc += g) {
+      if (shouldCancel && shouldCancel()) throw spectralCancelled();
       const t = Math.round(cc) - half;
       if (t < 0 || t + n > frames) continue;
       let need = false;
@@ -469,6 +481,7 @@ export function healRegion(channels, sr, params = {}) {
           }
         }
       },
+      shouldCancel,
     });
   });
   return { framesProcessed: processed, fftSize: n, shape: region.shape, binsTouched: bins.length };
@@ -480,7 +493,7 @@ export function healRegion(channels, sr, params = {}) {
 // FFT cross-correlation plus running energies, so cost is O(N log N) per
 // frame. Each frame reports hz (null when unvoiced) and a confidence 1 − d'
 // (aperiodicity). x covers source time [offset, offset + x.length / sr).
-export function detectPitch(x, sr, { offset = 0, start = offset, end = offset + x.length / sr, hop = 0.01, minHz = 50, maxHz = 1000, threshold = 0.15, silenceDb = -55 } = {}) {
+export function detectPitch(x, sr, { offset = 0, start = offset, end = offset + x.length / sr, hop = 0.01, minHz = 50, maxHz = 1000, threshold = 0.15, silenceDb = -55, shouldCancel = null } = {}) {
   if (!(maxHz > minHz) || minHz <= 0) throw badArgs('maxHz must be greater than minHz > 0');
   const D = Math.max(1, Math.floor(sr / 16000)), srD = sr / D;
   maxHz = Math.min(maxHz, srD / 4);
@@ -514,6 +527,7 @@ export function detectPitch(x, sr, { offset = 0, start = offset, end = offset + 
   const times = [], hz = [], conf = [];
   const count = Math.max(0, Math.floor((end - start) / hop + 1e-9) + 1);
   for (let f = 0; f < count; f++) {
+    if (shouldCancel && shouldCancel()) throw spectralCancelled();
     const tc = start + f * hop;
     // YIN compares [s0, s0 + W) with [s0 + τ, s0 + τ + W): centre that pair on tc.
     const s0 = Math.round((tc - offset) * srD) - ((W + tauMin) >> 1);
@@ -686,57 +700,171 @@ function profileFor(profile, chIndex, n, sr) {
 //   sensitivity  0–10 (default 5): over-subtraction; each step ≈ +1 dB of
 //                threshold above the print. Higher removes more, risks dulling.
 //   smoothing    0–1 (default 0.5): mask smoothing in time and frequency.
-export function reduceNoise(channels, sr, profile, { reductionDb = 18, sensitivity = 5, smoothing = 0.5 } = {}) {
+// One channel's decision-directed Wiener gate. The per-frame math lives here
+// so the whole-file reduceNoise() and the streaming reduceNoiseChunked() run
+// the identical state machine on the identical STFT frame grid and therefore
+// agree sample-for-sample (Float32 rounding included).
+export function createNoiseGate(sr, profile, params = {}, chIndex = 0) {
+  const { reductionDb = 18, sensitivity = 5, smoothing = 0.5 } = params;
   const n = fftSizeFor(sr), m = n >> 1;
   const alpha = 2 * Math.pow(10, (sensitivity - 5) / 10);
   const gMin = Math.pow(10, -reductionDb / 20);
   const beta = 0.9 + 0.09 * smoothing;            // DD smoothing
   const release = 0.6 * smoothing;               // gain may rise at once, falls smoothed
   const fw = Math.round(1 + 3 * smoothing);       // ±bins of frequency smoothing
+  const P = profileFor(profile, chIndex, n, sr);
+  const Pn = Float64Array.from(P, (v) => Math.max(1e-20, v * alpha));
+  const prevA2 = new Float64Array(m + 1), prevG = new Float64Array(m + 1).fill(1);
+  const G = new Float64Array(m + 1), Gs = new Float64Array(m + 1), conf = new Float64Array(m + 1);
+  let first = true;
+  return {
+    n, m, alpha,
+    apply(re, im) {
+      for (let k = 0; k <= m; k++) {
+        const y2 = re[k] * re[k] + im[k] * im[k];
+        const gamma = y2 / Pn[k];
+        const ml = Math.max(gamma - 1, 0);
+        const xi = first ? ml : beta * (prevA2[k] / Pn[k]) + (1 - beta) * ml;
+        const g = xi / (1 + xi);
+        G[k] = g;
+        prevA2[k] = g * g * y2;
+        // Confidence that this bin is clearly signal (a-posteriori SNR 8–14 dB):
+        // such bins keep their own gain so smoothing never dulls real peaks.
+        conf[k] = Math.min(1, Math.max(0, (10 * Math.log10(gamma + 1e-20) - 8) / 6));
+      }
+      first = false;
+      // Frequency smoothing (triangular kernel), then release over time.
+      for (let k = 0; k <= m; k++) {
+        let s = 0, ws = 0;
+        for (let d = -fw; d <= fw; d++) {
+          const j = k + d;
+          if (j < 0 || j > m) continue;
+          const wv = fw + 1 - Math.abs(d);
+          s += G[j] * wv; ws += wv;
+        }
+        let g = s / ws;
+        const own = G[k] * conf[k];
+        if (own > g) g = own;
+        if (g < prevG[k]) g = release * prevG[k] + (1 - release) * g;
+        prevG[k] = g;
+        Gs[k] = g < gMin ? gMin : g;
+      }
+      for (let k = 0; k <= m; k++) { re[k] *= Gs[k]; im[k] *= Gs[k]; }
+    },
+  };
+}
+
+export function reduceNoise(channels, sr, profile, params = {}) {
+  const n = fftSizeFor(sr);
+  const alpha = 2 * Math.pow(10, ((params.sensitivity ?? 5) - 5) / 10);
   let processed = 0;
   channels.forEach((x, ci) => {
-    const P = profileFor(profile, ci, n, sr);
-    const Pn = Float64Array.from(P, (v) => Math.max(1e-20, v * alpha));
-    const prevA2 = new Float64Array(m + 1), prevG = new Float64Array(m + 1).fill(1);
-    const G = new Float64Array(m + 1), Gs = new Float64Array(m + 1), conf = new Float64Array(m + 1);
-    let first = true;
-    processed += stftProcess(x, {
-      n,
-      onFrame: (re, im) => {
-        for (let k = 0; k <= m; k++) {
-          const y2 = re[k] * re[k] + im[k] * im[k];
-          const gamma = y2 / Pn[k];
-          const ml = Math.max(gamma - 1, 0);
-          const xi = first ? ml : beta * (prevA2[k] / Pn[k]) + (1 - beta) * ml;
-          const g = xi / (1 + xi);
-          G[k] = g;
-          prevA2[k] = g * g * y2;
-          // Confidence that this bin is clearly signal (a-posteriori SNR 8–14 dB):
-          // such bins keep their own gain so smoothing never dulls real peaks.
-          conf[k] = Math.min(1, Math.max(0, (10 * Math.log10(gamma + 1e-20) - 8) / 6));
-        }
-        first = false;
-        // Frequency smoothing (triangular kernel), then release over time.
-        for (let k = 0; k <= m; k++) {
-          let s = 0, ws = 0;
-          for (let d = -fw; d <= fw; d++) {
-            const j = k + d;
-            if (j < 0 || j > m) continue;
-            const wv = fw + 1 - Math.abs(d);
-            s += G[j] * wv; ws += wv;
-          }
-          let g = s / ws;
-          const own = G[k] * conf[k];
-          if (own > g) g = own;
-          if (g < prevG[k]) g = release * prevG[k] + (1 - release) * g;
-          prevG[k] = g;
-          Gs[k] = g < gMin ? gMin : g;
-        }
-        for (let k = 0; k <= m; k++) { re[k] *= Gs[k]; im[k] *= Gs[k]; }
-      },
-    });
+    const gate = createNoiseGate(sr, profile, params, ci);
+    processed += stftProcess(x, { n, onFrame: (re, im) => gate.apply(re, im) });
   });
   return { framesProcessed: processed, fftSize: n, overSubtraction: round2(alpha) };
+}
+
+// ── streaming noise reduction ────────────────────────────────────────────
+// Same algorithm as reduceNoise but the audio never exists as one duration-
+// sized array: `readChunk(f0, nf)` supplies the next fixed block of samples
+// per channel and `writeChunk(f0, channels, count)` consumes the processed
+// block. The STFT frame grid is the global grid of stftProcess (first frame
+// start t = -(n - h), hop h = n/4) and the OLA accumulator plus every gate's
+// decision-directed state are carried across chunks, so chunk boundaries are
+// invisible: output is bit-for-bit the same as the one-shot call. Only
+// O(chunkFrames + n) memory per channel is live, whatever the file length.
+//
+// Options:
+//   sr, profile, params        same as reduceNoise
+//   channelCount, totalFrames  file geometry
+//   chunkFrames                I/O + output routing block size (default 262144)
+//   readChunk(f0, nf) → Float32Array[]  (one array per channel, length nf;
+//                              indices outside the file are never requested)
+//   writeChunk(f0, chs, count)         chs[c][0..count) are the output frames
+//   shouldCancel() → boolean   polled per STFT frame; throws 'cancelled'
+export async function reduceNoiseChunked({
+  sr, profile, params = {}, channelCount, totalFrames,
+  chunkFrames = 1 << 18, readChunk, writeChunk, shouldCancel = null,
+}) {
+  if (!Number.isInteger(channelCount) || channelCount < 1) throw badArgs('reduceNoiseChunked needs channelCount >= 1');
+  if (!Number.isInteger(totalFrames) || totalFrames <= 0) throw badArgs('reduceNoiseChunked needs totalFrames > 0');
+  if (typeof readChunk !== 'function' || typeof writeChunk !== 'function') throw badArgs('reduceNoiseChunked needs readChunk and writeChunk');
+  const n = fftSizeFor(sr), h = n >> 2, m = n >> 1;
+  const CF = Math.max(h, Math.floor(chunkFrames) || (1 << 18));
+  const w = hann(n), fft = getFFT(n), norm = 1 / 1.5;
+  const gates = Array.from({ length: channelCount }, (_, c) => createNoiseGate(sr, profile, params, c));
+  const acc = gates.map(() => new Float64Array(n));
+  const frame = gates.map(() => new Float64Array(n));
+  const re = gates.map(() => new Float64Array(m + 1));
+  const im = gates.map(() => new Float64Array(m + 1));
+  // Current output chunk being filled (Float32 storage rounds exactly like the
+  // in-place stftProcess write `x[s] = acc[i] * norm`).
+  let outChs = gates.map(() => new Float32Array(CF));
+  let outStart = 0, outCursor = 0;
+  // Sequential input block queue; blocks are dropped once the frame window
+  // has moved past them, so at most two blocks are live.
+  const inBlocks = [];
+  let fetchPos = 0;
+  const fetchBlock = async () => {
+    const f0 = fetchPos;
+    const nf = Math.min(CF, totalFrames - f0);
+    if (nf <= 0) return;
+    const data = await readChunk(f0, nf);
+    if (!Array.isArray(data) || data.length < channelCount) throw new Error('readChunk must return one Float32Array per channel');
+    inBlocks.push({ start: f0, len: nf, ch: data });
+    fetchPos += nf;
+  };
+  const flushOutput = async (count) => {
+    await writeChunk(outStart, outChs, count);
+    outStart += count;
+    outChs = gates.map(() => new Float32Array(CF));
+    outCursor = 0;
+  };
+  let frameCount = 0;
+  // Exact replica of stftProcess's loop for a = 0, b = totalFrames, with the
+  // per-channel work interleaved by global frame so all channels share one
+  // grid and one cancellation point.
+  for (let t = -(n - h); t < totalFrames; t += h) {
+    if (shouldCancel && shouldCancel()) throw spectralCancelled();
+    frameCount++;
+    const needEnd = Math.min(totalFrames, t + n);
+    while (fetchPos < needEnd && fetchPos < totalFrames) await fetchBlock();
+    const lo = Math.max(0, -t), hi = Math.min(n, totalFrames - t);
+    for (let c = 0; c < channelCount; c++) {
+      const fr = frame[c];
+      fr.fill(0);
+      for (let i = lo; i < hi; i++) {
+        const gi = t + i;
+        let v = 0;
+        for (let b = 0; b < inBlocks.length; b++) {
+          const bl = inBlocks[b];
+          if (gi >= bl.start && gi < bl.start + bl.len) { v = bl.ch[c][gi - bl.start]; break; }
+        }
+        fr[i] = v * w[i];
+      }
+      fft.forward(fr, re[c], im[c]);
+      gates[c].apply(re[c], im[c]);
+      fft.inverse(re[c], im[c], fr);
+      const ac = acc[c];
+      for (let i = 0; i < n; i++) ac[i] += fr[i] * w[i];
+    }
+    // The h samples [t, t+h) are complete now (same emission point as
+    // stftProcess); route them into output chunks in global order.
+    for (let i = 0; i < h; i++) {
+      const s = t + i;
+      if (s < 0 || s >= totalFrames) continue;
+      for (let c = 0; c < channelCount; c++) outChs[c][outCursor] = acc[c][i] * norm;
+      outCursor++;
+      if (outCursor >= CF) await flushOutput(CF);
+    }
+    for (let c = 0; c < channelCount; c++) { const ac = acc[c]; ac.copyWithin(0, h); ac.fill(0, n - h); }
+    const keepBefore = t + h;
+    while (inBlocks.length && inBlocks[0].start + inBlocks[0].len <= keepBefore) inBlocks.shift();
+  }
+  if (outCursor > 0) await flushOutput(outCursor);
+  const alpha = gates[0].alpha;
+  return { framesProcessed: frameCount * channelCount, fftSize: n, overSubtraction: round2(alpha), chunkFrames: CF };
 }
 
 // ── spectrogram picture ─────────────────────────────────────────────────
@@ -760,7 +888,7 @@ const LUT = (() => {
   return lut;
 })();
 
-export function renderSpectrogram(readFrames, sr, totalFrames, { start, end, width, height, minHz, maxHz, minDb = -110, maxDb = -10 }) {
+export function renderSpectrogram(readFrames, sr, totalFrames, { start, end, width, height, minHz, maxHz, minDb = -110, maxDb = -10, shouldCancel = null }) {
   const n = sr > 64000 ? 8192 : 4096, m = n >> 1, h = n >> 2, w = hann(n), fft = getFFT(n), binHz = sr / n;
   const buf = new Float64Array(n), re = new Float64Array(m + 1), im = new Float64Array(m + 1), pw = new Float64Array(m + 1);
   // Row → bin ranges.
@@ -778,6 +906,7 @@ export function renderSpectrogram(readFrames, sr, totalFrames, { start, end, wid
   const img = Buffer.alloc(height * (1 + width * 3));
   const dt = (end - start) / width;
   for (let x = 0; x < width; x++) {
+    if (shouldCancel && shouldCancel()) throw spectralCancelled();
     const span = dt * sr;
     const K = Math.max(1, Math.min(6, Math.ceil(span / h)));
     const centers = Array.from({ length: K }, (_, j) => Math.round((start + (x + (j + 0.5) / K) * dt) * sr));

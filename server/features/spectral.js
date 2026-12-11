@@ -6,40 +6,42 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { Worker } from 'node:worker_threads';
 import { newId, findClip, OpError } from '../ops.js';
 import { validate } from '../validate.js';
 import * as audio from '../audio.js';
 import { describeProfile, summarizePitch, pitchPoints, regionShape } from './spectral-dsp.js';
+import { spectralJobs, removeTempFile } from './spectral-jobs.js';
 
-const WORKER = new URL('./spectral-worker.js', import.meta.url);
-const MAX_WORKERS = Math.max(2, Math.min(4, os.cpus().length - 1));
 const tmpFile = (ext = '') => path.join(os.tmpdir(), `klang-${newId('tmp')}${ext}`);
 
-// ── worker pool (one short-lived worker per job, bounded concurrency) ─────
-let running = 0;
-const queue = [];
-function runJob(job) {
-  return new Promise((resolve, reject) => { queue.push({ job, resolve, reject }); pump(); });
+// Per-request cancellation: when the HTTP client disconnects (the UI Cancel
+// button aborts its fetch, or an agent times out), the response socket closes
+// before the reply is finished and the signal aborts the spectral worker.
+// The manager cancels cooperatively; the worker closes its file handles and
+// the produce() finally removes the temp output with Windows-safe retries.
+function requestSignal(req, res) {
+  const ac = new AbortController();
+  const onClose = () => { if (!res.writableFinished) ac.abort(); };
+  res.on('close', onClose);
+  req.on('error', () => ac.abort());
+  return { signal: ac.signal, detach: () => res.off('close', onClose) };
 }
-function pump() {
-  while (running < MAX_WORKERS && queue.length) {
-    const { job, resolve, reject } = queue.shift();
-    running++;
-    let settled = false;
-    const w = new Worker(WORKER, { workerData: { klangSpectral: job } });
-    w.once('message', (m) => {
-      settled = true;
-      if (m.ok) resolve(m.result);
-      else reject(new OpError(m.error.message, m.error.code || 'spectral_failed', m.error.status || 422));
-    });
-    w.once('error', (e) => { if (!settled) { settled = true; reject(e); } });
-    w.once('exit', (code) => {
-      running--;
-      if (!settled) reject(new OpError(`Spectral worker exited (${code})`, 'spectral_failed', 500));
-      pump();
-    });
-  }
+
+// Route wrapper: runs `fn(signal)`, sends `status` with its JSON result, and
+// swallows cancellation once the socket is gone (the client already aborted).
+function abortableJson(api, method, route, middlewares, status, fn) {
+  api[method](route, ...middlewares, async (req, res, next) => {
+    const ctrl = requestSignal(req, res);
+    try {
+      const data = await fn(req, res, ctrl.signal);
+      ctrl.detach();
+      if (!res.writableEnded && !res.destroyed) res.status(status).json(data);
+    } catch (err) {
+      ctrl.detach();
+      if (err?.code === 'cancelled' || res.destroyed || res.writableEnded) return;
+      next(err);
+    }
+  });
 }
 
 // ── schemas ─────────────────────────────────────────────────────────────
@@ -119,12 +121,21 @@ export async function register({ api, json, wrap, store, mcpTools, actorOf }) {
   const suffixed = (name, suffix) => (name.endsWith(` · ${suffix}`) ? name : `${name} · ${suffix}`);
 
   // Shared flow: run a worker job that writes a new WAV, register it, swap it into clips.
-  async function produce(pid, asset, { label, suffix, job, process, replaceInClips = true }, actor) {
+  // `signal` (from the HTTP request) cancels the worker when the client goes away;
+  // the temp output is always removed (with Windows lock retries) and the source
+  // asset is never opened for writing, so a cancel/failure leaves it editable.
+  async function produce(pid, asset, { label, suffix, job, process, replaceInClips = true }, actor, signal = null) {
     const jobId = newId('job');
     store.notify(pid, { type: 'job', jobId, status: 'running', label, actor });
     const out = tmpFile('.wav');
+    const handle = spectralJobs.start({ ...job, src: store.assetPath(pid, asset.id), dest: out });
+    const onAbort = () => handle.cancel('Request cancelled');
+    if (signal) {
+      if (signal.aborted) handle.cancel('Request cancelled');
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
     try {
-      const stats = await runJob({ ...job, src: store.assetPath(pid, asset.id), dest: out });
+      const stats = await handle.promise;
       const created = await registerAsset(pid, out, { name: suffixed(asset.name, suffix), actor, derivedFrom: asset.id, process });
       let clipsUpdated = 0;
       if (replaceInClips !== false && store.get(pid).tracks.some((t) => t.clips.some((c) => c.assetId === asset.id))) {
@@ -134,10 +145,16 @@ export async function register({ api, json, wrap, store, mcpTools, actorOf }) {
       store.notify(pid, { type: 'job', jobId, status: 'done', label, actor });
       return { asset: created, clipsUpdated, stats };
     } catch (err) {
-      store.notify(pid, { type: 'job', jobId, status: 'failed', label, error: err.message, actor });
+      const cancelled = err?.code === 'cancelled' || signal?.aborted;
+      store.notify(pid, { type: 'job', jobId, status: cancelled ? 'cancelled' : 'failed', label, ...(cancelled ? {} : { error: err.message }), actor });
+      if (cancelled && err?.code !== 'cancelled') throw new OpError('Spectral job cancelled', 'cancelled', 499);
       throw err;
     } finally {
-      await fs.rm(out, { force: true });
+      if (signal) signal.removeEventListener('abort', onAbort);
+      spectralJobs.dispose(handle.id);
+      // Best-effort, retry-aware unlink: a just-closed worker handle can still
+      // lock the file for a moment on Windows. Never leave the temp behind.
+      await removeTempFile(out).catch((e) => console.error(`[spectral] failed to remove temp ${out}: ${e.message}`));
     }
   }
 
@@ -192,7 +209,7 @@ export async function register({ api, json, wrap, store, mcpTools, actorOf }) {
     return { start: r3(Math.max(0, Math.min(...ts) - pad)), end: r3(Math.max(...ts) + pad), lowHz: Math.round(Math.min(...fs2)), highHz: Math.round(Math.max(...fs2)) };
   }
 
-  async function spectralEdit(pid, aid, body, actor) {
+  async function spectralEdit(pid, aid, body, actor, signal = null) {
     validate({ type: 'object', properties: EDIT_PROPS, required: ['action'], additionalProperties: false }, body, 'body');
     const asset = findAsset(pid, aid), sr = store.get(pid).sampleRate, nyq = sr / 2;
     const region = regionParams(body, asset, nyq), shape = regionShape(region), bounds = regionBounds(region);
@@ -201,11 +218,11 @@ export async function register({ api, json, wrap, store, mcpTools, actorOf }) {
     const tool = shape === 'box' ? '' : shape === 'polygon' ? ' (lasso)' : body.action === 'heal' ? ' (spot heal brush)' : ' (brush)';
     const what = body.action === 'heal' ? 'Spectral heal' : `Spectral ${params.gainDb} dB`;
     const label = `${what}${tool} ${r3(bounds.start)}–${r3(bounds.end)} s, ${Math.round(bounds.lowHz)}–${Math.round(bounds.highHz)} Hz on “${asset.name}”`;
-    const r = await produce(pid, asset, { label, suffix: 'spectral edit', job: { op: body.action, params }, process: { kind: 'spectral', params: { action: body.action, shape, ...params } }, replaceInClips: body.replaceInClips }, actor);
+    const r = await produce(pid, asset, { label, suffix: 'spectral edit', job: { op: body.action, params }, process: { kind: 'spectral', params: { action: body.action, shape, ...params } }, replaceInClips: body.replaceInClips }, actor, signal);
     return { asset: r.asset, clipsUpdated: r.clipsUpdated, region: { action: body.action, shape, bounds, ...params } };
   }
 
-  async function pitch(pid, aid, q = {}) {
+  async function pitch(pid, aid, q = {}, signal = null) {
     const asset = findAsset(pid, aid);
     const n = (v, d) => (v === undefined || v === '' || !Number.isFinite(+v) ? d : +v);
     const start = Math.max(0, n(q.start, 0)), end = Math.min(asset.duration, n(q.end, asset.duration));
@@ -213,7 +230,7 @@ export async function register({ api, json, wrap, store, mcpTools, actorOf }) {
     if (end - start > 3600) throw bad('At most one hour per pitch request');
     const minHz = Math.max(20, n(q.minHz, 50)), maxHz = Math.min(4000, n(q.maxHz, 1000));
     if (!(maxHz > minHz * 1.5)) throw bad('maxHz must be at least 1.5 × minHz');
-    const track = await runJob({ op: 'pitch', src: store.assetPath(pid, aid), opts: { start, end, minHz, maxHz, hop: 0.01 } });
+    const track = await spectralJobs.run({ op: 'pitch', src: store.assetPath(pid, aid), opts: { start, end, minHz, maxHz, hop: 0.01 } }, { signal });
     const maxPoints = Math.max(10, Math.round(n(q.maxPoints, Infinity)));
     const points = pitchPoints(track, maxPoints);
     return {
@@ -224,12 +241,12 @@ export async function register({ api, json, wrap, store, mcpTools, actorOf }) {
     };
   }
 
-  async function learnPrint(pid, aid, body, actor) {
+  async function learnPrint(pid, aid, body, actor, signal = null) {
     validate({ type: 'object', properties: PRINT_PROPS, required: ['start', 'end'], additionalProperties: false }, body, 'body');
     const asset = findAsset(pid, aid);
     const end = Math.min(body.end, asset.duration);
     if (!(end > body.start)) throw new OpError(`end must be greater than start (asset is ${asset.duration} s long)`, 'invalid_args', 400);
-    const profile = await runJob({ op: 'learn', src: store.assetPath(pid, aid), start: body.start, end });
+    const profile = await spectralJobs.run({ op: 'learn', src: store.assetPath(pid, aid), start: body.start, end }, { signal });
     profile.assetId = aid; profile.createdAt = new Date().toISOString(); profile.createdBy = actor;
     await fs.mkdir(printDir(pid), { recursive: true });
     await fs.writeFile(printFile(pid, aid), JSON.stringify(profile));
@@ -244,12 +261,12 @@ export async function register({ api, json, wrap, store, mcpTools, actorOf }) {
     return { noisePrint: { assetId: aid, storedOn: found.storedOn, createdAt: p.createdAt, createdBy: p.createdBy, ...describeProfile({ ...p, channels: p.channels }) } };
   }
 
-  async function denoisePrint(pid, aid, body, actor) {
+  async function denoisePrint(pid, aid, body, actor, signal = null) {
     validate({ type: 'object', properties: DENOISE_PROPS, additionalProperties: false }, body, 'body');
     const asset = findAsset(pid, aid);
     if ((body.start === undefined) !== (body.end === undefined)) throw new OpError('Give both start and end of the noise-only stretch, or neither', 'invalid_args', 400);
     let learned;
-    if (body.start !== undefined) learned = (await learnPrint(pid, body.profileFrom || aid, { start: body.start, end: body.end }, actor)).noisePrint;
+    if (body.start !== undefined) learned = (await learnPrint(pid, body.profileFrom || aid, { start: body.start, end: body.end }, actor, signal)).noisePrint;
     const found = await loadPrint(pid, body.profileFrom ? findAsset(pid, body.profileFrom).id : aid);
     if (!found) throw new OpError('No noise print yet. Learn one first (POST …/noiseprint {start,end} on a noise-only stretch), or pass start/end here.', 'no_noiseprint', 409);
     const params = { reductionDb: body.reductionDb ?? 18, sensitivity: body.sensitivity ?? 5, smoothing: body.smoothing ?? 0.5 };
@@ -259,7 +276,7 @@ export async function register({ api, json, wrap, store, mcpTools, actorOf }) {
       job: { op: 'denoise', profile: found.profile, params },
       process: { kind: 'noiseReduction', params: { ...params, noisePrint: { assetId: found.storedOn, start: found.profile.start, end: found.profile.end } } },
       replaceInClips: body.replaceInClips,
-    }, actor);
+    }, actor, signal);
     return {
       asset: r.asset, clipsUpdated: r.clipsUpdated, params,
       noisePrint: { storedOn: found.storedOn, start: r3(found.profile.start), end: r3(found.profile.end), ...(learned ? { learnedNow: true, character: learned.character } : {}) },
@@ -267,7 +284,7 @@ export async function register({ api, json, wrap, store, mcpTools, actorOf }) {
     };
   }
 
-  async function spectrogram(pid, aid, q = {}) {
+  async function spectrogram(pid, aid, q = {}, signal = null) {
     const asset = findAsset(pid, aid), sr = store.get(pid).sampleRate, nyq = sr / 2;
     const n = (v, d) => (v === undefined || v === '' || !Number.isFinite(+v) ? d : +v);
     const start = Math.max(0, n(q.start, 0)), end = Math.min(asset.duration, n(q.end, asset.duration));
@@ -277,39 +294,56 @@ export async function register({ api, json, wrap, store, mcpTools, actorOf }) {
     const maxHz = Math.min(nyq, Math.max(2, n(q.maxHz, nyq)));
     const minHz = Math.min(maxHz / 2, Math.max(1, n(q.minHz, 30)));
     const minDb = n(q.minDb, -110), maxDb = n(q.maxDb, -10);
-    const png = await runJob({ op: 'spectrogram', src: store.assetPath(pid, aid), opts: { start, end, width, height, minHz, maxHz, minDb: Math.min(minDb, maxDb - 6), maxDb } });
+    const png = await spectralJobs.run({ op: 'spectrogram', src: store.assetPath(pid, aid), opts: { start, end, width, height, minHz, maxHz, minDb: Math.min(minDb, maxDb - 6), maxDb } }, { signal });
     return { png: Buffer.from(png.buffer, png.byteOffset, png.byteLength), meta: { start, end, width, height, minHz, maxHz, minDb, maxDb } };
   }
 
   const mappingText = (m) => `Spectrogram ${m.width}×${m.height}px. x → source time: t = ${m.start} + (x / ${m.width}) × ${r3(m.end - m.start)} s. y (0 = top) → frequency, log scale: f = ${m.maxHz} × (${m.minHz} / ${m.maxHz})^(y / ${m.height}) Hz. Colour: ${m.minDb}…${m.maxDb} dBFS per bin, dark → bright (inferno).`;
 
   // ── REST ───────────────────────────────────────────────────────────────
-  api.post('/projects/:id/assets/:aid/spectral', json, wrap(async (req, res) => {
-    res.status(201).json(await spectralEdit(req.params.id, req.params.aid, req.body || {}, actorOf(req)));
-  }));
+  abortableJson(api, 'post', '/projects/:id/assets/:aid/spectral', [json], 201,
+    (req, _res, signal) => spectralEdit(req.params.id, req.params.aid, req.body || {}, actorOf(req), signal));
   api.get('/projects/:id/assets/:aid/noiseprint', wrap(async (req, res) => res.json(await getPrint(req.params.id, req.params.aid))));
-  api.post('/projects/:id/assets/:aid/noiseprint', json, wrap(async (req, res) => {
-    res.status(201).json(await learnPrint(req.params.id, req.params.aid, req.body || {}, actorOf(req)));
-  }));
+  abortableJson(api, 'post', '/projects/:id/assets/:aid/noiseprint', [json], 201,
+    (req, _res, signal) => learnPrint(req.params.id, req.params.aid, req.body || {}, actorOf(req), signal));
   api.delete('/projects/:id/assets/:aid/noiseprint', wrap(async (req, res) => {
     findAsset(req.params.id, req.params.aid);
     await fs.rm(printFile(req.params.id, req.params.aid), { force: true });
     res.status(204).end();
   }));
-  api.post('/projects/:id/assets/:aid/denoise-print', json, wrap(async (req, res) => {
-    res.status(201).json(await denoisePrint(req.params.id, req.params.aid, req.body || {}, actorOf(req)));
-  }));
-  api.get('/projects/:id/assets/:aid/pitch', wrap(async (req, res) => res.json(await pitch(req.params.id, req.params.aid, req.query))));
-  api.get('/projects/:id/assets/:aid/spectrogram', wrap(async (req, res) => {
-    const { png, meta } = await spectrogram(req.params.id, req.params.aid, req.query);
-    res.set({
-      'Content-Type': 'image/png', 'Cache-Control': 'private, max-age=31536000, immutable',
-      'X-Freq-Min': String(meta.minHz), 'X-Freq-Max': String(meta.maxHz), 'X-Freq-Scale': 'log',
-      'X-Time-Start': String(meta.start), 'X-Time-End': String(meta.end),
-      'Access-Control-Expose-Headers': 'X-Freq-Min, X-Freq-Max, X-Freq-Scale, X-Time-Start, X-Time-End',
-    });
-    res.send(png);
-  }));
+  abortableJson(api, 'post', '/projects/:id/assets/:aid/denoise-print', [json], 201,
+    (req, _res, signal) => denoisePrint(req.params.id, req.params.aid, req.body || {}, actorOf(req), signal));
+  api.get('/projects/:id/assets/:aid/pitch', async (req, res, next) => {
+    const ctrl = requestSignal(req, res);
+    try {
+      const data = await pitch(req.params.id, req.params.aid, req.query, ctrl.signal);
+      ctrl.detach();
+      if (!res.writableEnded && !res.destroyed) res.json(data);
+    } catch (err) {
+      ctrl.detach();
+      if (err?.code === 'cancelled' || res.destroyed || res.writableEnded) return;
+      next(err);
+    }
+  });
+  api.get('/projects/:id/assets/:aid/spectrogram', async (req, res, next) => {
+    const ctrl = requestSignal(req, res);
+    try {
+      const { png, meta } = await spectrogram(req.params.id, req.params.aid, req.query, ctrl.signal);
+      ctrl.detach();
+      if (res.writableEnded || res.destroyed) return;
+      res.set({
+        'Content-Type': 'image/png', 'Cache-Control': 'private, max-age=31536000, immutable',
+        'X-Freq-Min': String(meta.minHz), 'X-Freq-Max': String(meta.maxHz), 'X-Freq-Scale': 'log',
+        'X-Time-Start': String(meta.start), 'X-Time-End': String(meta.end),
+        'Access-Control-Expose-Headers': 'X-Freq-Min, X-Freq-Max, X-Freq-Scale, X-Time-Start, X-Time-End',
+      });
+      res.send(png);
+    } catch (err) {
+      ctrl.detach();
+      if (err?.code === 'cancelled' || res.destroyed || res.writableEnded) return;
+      next(err);
+    }
+  });
 
   // ── MCP ────────────────────────────────────────────────────────────────
   const target = {

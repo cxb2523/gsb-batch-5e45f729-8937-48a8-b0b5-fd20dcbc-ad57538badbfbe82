@@ -66,12 +66,12 @@ const PITCH_KEY = 'klang.spectral.pitch';
 const store = { get: (k) => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } } };
 const fmtDb = (v) => `${v > 0 ? '+' : v < 0 ? '−' : ''}${Math.abs(Math.round(v))} dB`;
 
-async function request(method, url, body) {
+async function request(method, url, body, signal) {
   const headers = { 'X-Actor': actor() };
   const t = getToken();
   if (t) headers.Authorization = `Bearer ${t}`;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
-  const res = await fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  const res = await fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal });
   if (!res.ok) {
     const j = await res.json().catch(() => ({}));
     throw Object.assign(new Error(j.error?.message || res.statusText), { status: res.status, code: j.error?.code });
@@ -93,6 +93,7 @@ export class SpectralView {
     this.showPitch = store.get(PITCH_KEY) === '1';
     this.pitch = null;        // { key, track } for the visible window
     this.busy = null;         // label while a job runs
+    this.abort = null;        // AbortController for the running spectral request (Cancel)
     this.print = undefined;   // noise print summary (null = none)
     this.denoise = { reductionDb: 18, sensitivity: 5, smoothing: 0.5 };
     this.pc = [];             // pitch correction curve: [{ time (source s), cents }]
@@ -135,6 +136,7 @@ export class SpectralView {
     this.taxis = el('div', { class: 'sp-taxis', title: 'Drag to select a time span across all frequencies' });
     this.readout = el('span', { class: 'sp-readout' });
     this.cursor = el('span', { class: 'sp-cursor muted small' });
+    this.cancelBtn = el('button', { class: 'btn sp-cancel', type: 'button', hidden: true, title: 'Cancel the running processing. The server stops the worker, removes its temp file and keeps the original asset editable.', onclick: () => this.cancelRun() }, 'Cancel');
     this.attBtn = btn('', () => this.edit('attenuate'), { title: 'Turn the selected region down by the chosen amount' });
     this.healBtn = btn('Heal', () => this.edit('heal'), { title: 'Rebuild the selected region from the audio around it (coughs, clicks, rings)' });
     this.learnBtn = btn('Learn noise print', () => this.learn(), { title: 'Capture the noise in the selected time span (room tone only)' });
@@ -165,7 +167,7 @@ export class SpectralView {
       el('div', { class: 'sp-bar' }, [this.toolBar, this.sizeSlider, this.info, el('span', { class: 'spacer' }), this.printLine, this.pitchBtn, this.repairBtn]),
       el('div', { class: 'sp-main' }, [this.faxis, this.view, el('div', { class: 'sp-corner muted' }, 'Hz'), this.taxis]),
       el('div', { class: 'sp-tools' }, [
-        el('div', { class: 'sp-sel' }, [this.readout, this.cursor]),
+        el('div', { class: 'sp-sel' }, [this.readout, this.cursor, this.cancelBtn]),
         this.editGroup, this.noiseGroup, this.pcGroup,
       ]),
     ]);
@@ -695,6 +697,7 @@ export class SpectralView {
     this.learnBtn.title = this.tool === 'box' ? 'Capture the noise in the selected time span (room tone only)' : 'Switch to the box tool and select a stretch of room tone';
     this.reduceBtn.disabled = busy || (!this.print && !(s && s.t1 - s.t0 >= 0.05));
     this.repairBtn.disabled = busy;
+    if (this.cancelBtn) this.cancelBtn.hidden = !busy;
     this.gainSlider.querySelector('input').disabled = busy;
     this.root.classList.toggle('busy', busy);
     const hasCurve = this.pc.length > 0;
@@ -728,14 +731,27 @@ export class SpectralView {
   }
 
   // ── actions ───────────────────────────────────────────────────────────
+  cancelRun() {
+    if (this.abort) this.abort.abort();
+    if (this.cancelBtn) this.cancelBtn.disabled = true;
+  }
+
   async run(label, fn) {
     if (this.busy) return;
     this.busy = label;
+    this.abort = new AbortController();
+    if (this.cancelBtn) this.cancelBtn.disabled = false;
     this.updateButtons();
-    try { return await fn(); }
-    catch (e) { this.app.fail(e); }
+    try { return await fn(this.abort.signal); }
+    catch (e) {
+      // A user Cancel aborts the fetch; the server has already cancelled the
+      // worker and cleaned its temp file, so this is not an error to surface.
+      if (e?.name === 'AbortError' || e?.code === 'cancelled') toast('Cancelled', { kind: 'info' });
+      else this.app.fail(e);
+    }
     finally {
-      this.busy = null; this.updateButtons();
+      this.busy = null; this.abort = null;
+      this.updateButtons();
       // Buttons are disabled while busy, which drops focus to <body>; give it back
       // to the spectrogram so the tool shortcuts keep working.
       if (this.canvas?.isConnected && (document.activeElement === document.body || this.root.contains(document.activeElement))) this.canvas.focus({ preventScroll: true });
@@ -746,8 +762,8 @@ export class SpectralView {
     const r = this.region(), aid = this.clip.assetId;
     if (!r) return;
     const body = { action, ...r, ...(action === 'attenuate' ? { gainDb } : {}) };
-    return this.run(action === 'heal' ? 'Healing' : `Attenuating ${fmtDb(gainDb)}`, async () => {
-      await request('POST', `/api/projects/${this.app.pid}/assets/${aid}/spectral`, body);
+    return this.run(action === 'heal' ? 'Healing' : `Attenuating ${fmtDb(gainDb)}`, async (signal) => {
+      await request('POST', `/api/projects/${this.app.pid}/assets/${aid}/spectral`, body, signal);
     });
   }
 
@@ -756,8 +772,8 @@ export class SpectralView {
     const aid = this.clip.assetId;
     this.spotPending = stroke;
     this.maskDirty = this.dirty = true;
-    return this.run('Spot healing', async () => {
-      await request('POST', `/api/projects/${this.app.pid}/assets/${aid}/spectral`, { action: 'heal', strokes: [this.strokeBody(stroke)] });
+    return this.run('Spot healing', async (signal) => {
+      await request('POST', `/api/projects/${this.app.pid}/assets/${aid}/spectral`, { action: 'heal', strokes: [this.strokeBody(stroke)] }, signal);
     }).finally(() => { this.spotPending = null; this.maskDirty = this.dirty = true; });
   }
 
@@ -830,8 +846,8 @@ export class SpectralView {
     if (pts[0].cents !== 0) pts.unshift({ time: Math.max(0, +(pts[0].time - 0.02).toFixed(4)), cents: 0 });
     if (pts.at(-1).cents !== 0) pts.push({ time: +(pts.at(-1).time + 0.02).toFixed(4), cents: 0 });
     const points = pts.filter((p, i) => i === 0 || p.time > pts[i - 1].time);
-    return this.run('Correcting pitch', async () => {
-      await request('POST', `/api/projects/${this.app.pid}/assets/${aid}/pitch-curve`, { points });
+    return this.run('Correcting pitch', async (signal) => {
+      await request('POST', `/api/projects/${this.app.pid}/assets/${aid}/pitch-curve`, { points }, signal);
       // The new asset arrives through live sync; until then keep nothing stale on screen.
       if (this.clip?.assetId === aid) this.pc = [];
       toast('Pitch curve applied', { kind: 'ok' });
@@ -864,8 +880,8 @@ export class SpectralView {
   learn() {
     const s = this.sel, aid = this.clip.assetId;
     if (!s) return;
-    return this.run('Learning noise print', async () => {
-      const r = await (await request('POST', `/api/projects/${this.app.pid}/assets/${aid}/noiseprint`, { start: s.t0, end: s.t1 })).json();
+    return this.run('Learning noise print', async (signal) => {
+      const r = await (await request('POST', `/api/projects/${this.app.pid}/assets/${aid}/noiseprint`, { start: s.t0, end: s.t1 }, signal)).json();
       if (this.clip?.assetId === aid) this.print = r.noisePrint;
       toast(`Noise print learned: ${r.noisePrint.character.toLowerCase()}`, { kind: 'ok' });
     });
@@ -890,8 +906,8 @@ export class SpectralView {
       actions: [{ label: 'Cancel' }, { label: 'Reduce noise', primary: true, action: () => {
         this.app.interacting = false;
         const body = { ...v, ...(learnFirst ? { start: s.t0, end: s.t1 } : {}) };
-        this.run('Reducing noise', async () => {
-          const r = await (await request('POST', `/api/projects/${this.app.pid}/assets/${aid}/denoise-print`, body)).json();
+        this.run('Reducing noise', async (signal) => {
+          const r = await (await request('POST', `/api/projects/${this.app.pid}/assets/${aid}/denoise-print`, body, signal)).json();
           const m = r.measured?.noisePrintRangeDbfs;
           if (m) toast(`Noise in the print range: ${m.before} → ${m.after} dBFS`, { kind: 'ok' });
         });

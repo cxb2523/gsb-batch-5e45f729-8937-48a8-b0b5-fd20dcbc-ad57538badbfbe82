@@ -32,6 +32,8 @@
 .sp-sel { display: flex; flex-direction: column; flex: 1 1 200px; min-width: 0; gap: 1px; }
 .sp-readout { font-size: 12px; font-variant-numeric: tabular-nums; }
 .sp-cursor { min-height: 1.45em; font-variant-numeric: tabular-nums; }
+.sp-cancel { align-self: flex-start; margin-top: 2px; padding: 2px 14px; font-size: 12px; }
+.sp-cancel[hidden] { display: none; }
 .sp-group { display: flex; gap: 6px; align-items: center; }
 .sp-gain { grid-template-columns: auto 96px 44px; gap: 6px; margin: 0; }
 .sp .btn:disabled { opacity: .45; cursor: default; }
