@@ -228,9 +228,12 @@ export class GifEncoder {
 	#frameCount = 0;
 	/** @type {Uint8Array<ArrayBuffer> | null} */
 	#result = null;
-	/** Palette index per pixel, reused across frames. */
+	/** Palette index per pixel, reused across frames; released by finish(). */
+	/** @type {Uint8Array<ArrayBuffer> | null} */
 	#indices;
+	/** @type {Int32Array<ArrayBuffer> | null} */
 	#hashKeys = new Int32Array(HASH_SIZE);
+	/** @type {Uint16Array<ArrayBuffer> | null} */
 	#hashCodes = new Uint16Array(HASH_SIZE);
 	/** One data sub-block: length byte followed by up to 255 bytes. */
 	#block = new Uint8Array(256);
@@ -304,6 +307,11 @@ export class GifEncoder {
 		if (!this.#result) {
 			this.#writer.byte(0x3b);
 			this.#result = this.#writer.take();
+			// The file is complete; release the per-frame index and LZW scratch buffers
+			// now instead of keeping them alive until the encoder is garbage-collected.
+			this.#indices = null;
+			this.#hashKeys = null;
+			this.#hashCodes = null;
 		}
 		return this.#result;
 	}
@@ -328,7 +336,7 @@ export class GifEncoder {
 
 	/** @param {Uint8ClampedArray | Uint8Array} rgba */
 	#quantize(rgba) {
-		const indices = this.#indices;
+		const indices = /** @type {Uint8Array} */ (this.#indices);
 		const palette = this.#palette;
 		const count = indices.length;
 		// Canvas frames are dominated by runs of one color, so cache the previous pixel.
@@ -349,11 +357,11 @@ export class GifEncoder {
 
 	/** Writes the LZW minimum code size, the image data sub-blocks and the block terminator. */
 	#compress() {
-		const indices = this.#indices;
+		const indices = /** @type {Uint8Array} */ (this.#indices);
 		const count = indices.length;
 		const writer = this.#writer;
-		const keys = this.#hashKeys;
-		const codes = this.#hashCodes;
+		const keys = /** @type {Int32Array} */ (this.#hashKeys);
+		const codes = /** @type {Uint16Array} */ (this.#hashCodes);
 		const block = this.#block;
 		let blockLength = 0;
 		let bits = 0;

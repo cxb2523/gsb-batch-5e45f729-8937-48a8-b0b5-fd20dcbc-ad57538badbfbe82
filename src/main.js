@@ -492,32 +492,68 @@ class App {
 	}
 
 	async toggleRecording() {
-		if (this.#finishingRecording) return;
+		// A stop is already being finalised (the REC button, the V key, the 120 s
+		// automatic time limit or a renderer recovery can all trigger it). Join the
+		// same outcome instead of starting a new recording or presenting a second result.
+		if (this.#recordingDone) {
+			await this.#recordingDone.catch(() => {});
+			return;
+		}
 		if (this.recorder.recording) {
 			await this.#finishRecording();
 			return;
 		}
+		if (this.recordingDialog.open) return;
 		const rgb = parseHexColor(this.settings.background) ?? { r: 0, g: 0, b: 0 };
 		this.recorder.start(this.renderer.canvas, [rgb.r, rgb.g, rgb.b]);
 		this.#syncRecordingIndicator();
 		this.toast.show("Recording… press V or tap REC to stop", 2500);
 	}
 
-	/** Set while a stopped recording's video is still being finished. */
-	#finishingRecording = false;
+	/**
+	 * The one in-flight stop/result promise, or null when nothing is finishing.
+	 * While non-null every stop trigger awaits it, so a manual stop and the automatic
+	 * time limit racing in the same frame can never create two results or URL sets.
+	 * @type {Promise<void> | null}
+	 */
+	#recordingDone = null;
 
-	async #finishRecording() {
-		const stopping = this.recorder.stop();
+	/**
+	 * Stops the recorder and shows the resulting dialog exactly once. The recorder
+	 * detaches its state synchronously inside `stop()`, so frames cannot be written after
+	 * stopping and a repeated/concurrent call gets `null` from the recorder; here the
+	 * shared promise additionally coalesces the UI presentation.
+	 *
+	 * @returns {Promise<void>} Resolves once the single result has been presented.
+	 */
+	#finishRecording() {
+		if (this.#recordingDone) return this.#recordingDone;
+		// A concurrent stop already detached the recorder: there is no result to build.
+		if (!this.recorder.recording) return Promise.resolve();
+
 		this.#syncRecordingIndicator();
-		this.#finishingRecording = true;
-		let recording;
-		try {
-			recording = await stopping;
-		} finally {
-			this.#finishingRecording = false;
-		}
-		if (!recording) return; // already finished (e.g. the time limit and V together)
-		this.#discardRecording();
+		const done = (async () => {
+			try {
+				const recording = await this.recorder.stop();
+				if (recording) this.#presentRecording(recording);
+			} catch (error) {
+				console.warn(error);
+				this.toast.show("Couldn't finish the recording");
+			}
+		})().finally(() => {
+			this.#recordingDone = null;
+		});
+		this.#recordingDone = done;
+		return done;
+	}
+
+	/**
+	 * Populates the recording dialog with the one result and opens it.
+	 *
+	 * @param {{ video: Blob | null, gif: Blob | null, seconds: number, gifTruncated: boolean }} recording
+	 */
+	#presentRecording(recording) {
+		this.#discardRecording(); // revoke the previous result's object URLs first
 		const video = byId("recording-video", HTMLVideoElement);
 		const gif = byId("recording-gif", HTMLImageElement);
 		const videoLink = byId("recording-download-video", HTMLAnchorElement);
@@ -554,7 +590,14 @@ class App {
 		const video = byId("recording-video", HTMLVideoElement);
 		video.pause();
 		video.removeAttribute("src");
-		byId("recording-gif", HTMLImageElement).removeAttribute("src");
+		const gif = byId("recording-gif", HTMLImageElement);
+		gif.removeAttribute("src");
+		const videoLink = byId("recording-download-video", HTMLAnchorElement);
+		const gifLink = byId("recording-download-gif", HTMLAnchorElement);
+		// Drop stale download targets as well: their object URLs are revoked below, so a
+		// closed dialog never keeps links pointing at dead temporary resources.
+		videoLink.removeAttribute("href");
+		gifLink.removeAttribute("href");
 		for (const url of this.#recordingUrls) URL.revokeObjectURL(url);
 		this.#recordingUrls = [];
 	}
