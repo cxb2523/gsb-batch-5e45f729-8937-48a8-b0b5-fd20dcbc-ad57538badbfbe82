@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- The stage finally follows the mix instead of its own history. Switching the Groove album now
+  eases the show from one palette to the next instead of cutting (and never snaps back to the old
+  colours, or to a default one, when a layer is cleared); Audio FX tints fade out cleanly instead
+  of sticking to the palette. Clearing a layer takes its part of the rig off screen with it: beams,
+  lasers and the heads' lens points for Lead, the side towers, the haze and the phone lights for
+  Extra, the LEDs, edges and the crowd for Groove, so no stray bright spot is left behind. The help
+  panel (and a pause) now quiets the stage to near black while its clock keeps up with the music, so
+  it comes back on the phrase it is at rather than replaying a cue. The camera only cuts on a phrase
+  line (the old mid-phrase wide answer changed the framing's size inside a phrase), and a cleared
+  last layer holds the colours it reached. If the show can't start, or throws, or loses its WebGL
+  context after starting, the starfield takes over with a fresh canvas instead of leaving a black or
+  half-started stage. Render targets are rebuilt only when their pixel size actually changes (and
+  dropped when the canvas collapses), the adaptive resolution only steps down instead of
+  oscillating on resizes, and its budget is measured from drawn-frame timing so it can't mistake a
+  paced-down frame for a slow one
+
 - Safari: changing a stem no longer leaves the old one playing in the background at its old tempo.
   The engine kept each fade-out's plan on Web Audio objects it didn't hold, which Safari can throw
   away; the next swap's fade-out then failed, the stop after it was skipped and the old stem looped

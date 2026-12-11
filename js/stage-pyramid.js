@@ -10,6 +10,11 @@
 // A cue changes every 8 bars (LED program, beams, camera) and everything moves in musical time.
 // Most of the screen stays dark, one palette plays at a time, and the white hit is kept for the
 // phrase changes. The groove's album picks the palette.
+//
+// The show follows the mix, never its own history: every part of the rig rises and leaves with the
+// layer that owns it (nothing of a cleared layer stays lit), the palette crosses over when the
+// groove's album changes (and holds when the last layer is cleared), the help panel (f.paused)
+// quiets it to near black without stopping its clock, and the camera only cuts on a phrase line.
 
 import {
   AdditiveBlending, BoxGeometry, BufferAttribute, CustomBlending, OneMinusSrcAlphaFactor, SrcAlphaFactor, ZeroFactor, BufferGeometry, CanvasTexture, CylinderGeometry, DataTexture,
@@ -557,10 +562,10 @@ const FINAL_FRAG = /* glsl */`
 
 function detectLowEnd() {
   const coarse = matchMedia('(pointer: coarse)').matches;
-  return coarse || (navigator.hardwareConcurrency || 8) <= 4;
+  return coarse || (navigator.hardwareConcurrency || 8) <= 4 || (navigator.deviceMemory || 8) <= 4;
 }
 
-export function createPyramid(canvas, getFrame) {
+export function createPyramid(canvas, getFrame, fail = () => {}) {
   const reduce = matchMedia('(prefers-reduced-motion: reduce)');
   const low = detectLowEnd();
   const renderer = new WebGLRenderer({ canvas, antialias: false, alpha: false, powerPreference: 'high-performance', stencil: false, depth: false });
@@ -578,7 +583,13 @@ export function createPyramid(canvas, getFrame) {
   specTex.magFilter = specTex.minFilter = LinearFilter;
   specTex.needsUpdate = true;
 
-  const palA = new Vector3(...PALETTES.alive[0]), palB = new Vector3(...PALETTES.alive[1]);
+  // The palette eases instead of cutting. `albumTarget` is where the groove's album points and
+  // `albumA`/`albumB` what the show has reached; the cue's swap and the Audio FX tint are applied
+  // on top every frame (never accumulated), so a released effect can't leave the show off-colour
+  // and a cleared last layer keeps the colours it reached.
+  const albumA = new Vector3(...PALETTES.alive[0]), albumB = new Vector3(...PALETTES.alive[1]);
+  const albumTargetA = albumA.clone(), albumTargetB = albumB.clone();
+  const palA = albumA.clone(), palB = albumB.clone();
   const shared = { uA: { value: palA }, uB: { value: palB }, uT: { value: 0 }, uTime: { value: 0 }, uGlow: { value: 0 }, uKick: { value: 0 } };
 
   // backdrop and floor
@@ -883,31 +894,37 @@ export function createPyramid(canvas, getFrame) {
   };
 
   const hdrOptions = { type: HalfFloatType, format: RGBAFormat, minFilter: LinearFilter, magFilter: LinearFilter, depthBuffer: false };
-  let hdr = null, mips = [], streakA = null, streakB = null;
+  const MIPS = low ? 5 : 6;
+  let hdr = null, mips = [], streakA = null, streakB = null, targetKey = '';
   let w = 0, h = 0, scale = low ? 0.62 : 0.86, cap = low ? 1 : 1.5;
   function disposeTargets() {
     [hdr, streakA, streakB, ...mips].forEach((t) => t && t.dispose());
+    hdr = streakA = streakB = null;
     mips = [];
+    targetKey = '';
   }
   function buildTargets() {
-    disposeTargets();
     const rw = Math.max(2, Math.round(w * scale)), rh = Math.max(2, Math.round(h * scale));
+    const key = `${rw}x${rh}`;
+    if (key === targetKey) return; // the same pixel size is already built: don't churn the GPU
+    disposeTargets();
     hdr = new WebGLRenderTarget(rw, rh, { ...hdrOptions, depthBuffer: true, samples: low ? 0 : 4 });
     let mw = rw, mh = rh;
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < MIPS; i++) {
       mw = Math.max(2, mw >> 1); mh = Math.max(2, mh >> 1);
       mips.push(new WebGLRenderTarget(mw, mh, hdrOptions));
     }
     const s = mips[2];
     streakA = new WebGLRenderTarget(s.width, s.height, hdrOptions);
     streakB = new WebGLRenderTarget(s.width, s.height, hdrOptions);
+    targetKey = key;
   }
   function resize() {
     const dpr = Math.min(devicePixelRatio || 1, cap);
     const cw = Math.round(canvas.clientWidth * dpr), ch = Math.round(canvas.clientHeight * dpr);
     if (cw === w && ch === h) return;
     w = cw; h = ch;
-    if (!w || !h) return;
+    if (!w || !h) { disposeTargets(); return; } // a hidden window: hold render targets for nothing
     renderer.setPixelRatio(1);
     renderer.setSize(w, h, false);
     buildTargets();
@@ -950,14 +967,16 @@ export function createPyramid(canvas, getFrame) {
   const pres = { groove: 0, lead: 0, texture: 0 };
   const peak = { groove: 0.25, lead: 0.25, texture: 0.25, bass: 0.3 };
   const level = { groove: 0, lead: 0, texture: 0 };
-  let nodDepth = 0;
+  let nodDepth = 0, quiet = 0, swap = 0;
   let kick = 0, bassSlow = 0, hit = 0, glow = 0, fxAmt = 0, tIdle = 0, time = 0;
   let T = 0, lastBar = -1, lastPhrase = -1, loops = 0, cue = CUES[0], camIndex = 0, album = null;
   const camPos = new Vector3(), camAim = new Vector3();
-  const A = new Vector3(...PALETTES.alive[0]), B = new Vector3(...PALETTES.alive[1]);
   const tintFx = new Vector3(), q = new Quaternion(), dir = new Vector3(), down = new Vector3(0, -1, 0);
   const specSmooth = new Float32Array(64);
 
+  // A layer's meter is normalised against its own recent peak. When its stem is gone the meter
+  // reads zero and the peak's floor makes the level look quiet at once (the presence takes it to
+  // nothing over a fraction of a second; see update).
   function normalise(key, value, dt) {
     peak[key] = Math.max(value, peak[key] * Math.exp(-dt * 0.12), 0.12);
     return clamp01(value / peak[key]);
@@ -1070,12 +1089,20 @@ export function createPyramid(canvas, getFrame) {
   function update(f, dt) {
     const reduced = reduce.matches;
     const m = f.meters;
+    const paused = !!f.paused;
     const playing = f.playing && m.beatIndex >= 0;
+    // The help panel (or a pause) covers the stage: it quiets down, but its clock keeps up with
+    // the music underneath, so when the panel lifts the show is on the phrase and the shot the
+    // music is on (not replaying the one it was covered on).
+    quiet = approach(quiet, paused ? 1 : 0, dt, paused ? 5 : 6, paused ? 5 : 6);
+    const dim = 1 - quiet * 0.93;
     time += dt;
     tIdle = playing ? 0 : tIdle + dt;
 
     for (const k of ['groove', 'lead', 'texture']) {
-      pres[k] = approach(pres[k], f.active[k] ? 1 : 0, dt, 7, 3);
+      // A cleared layer takes its fixtures off screen with it (their power follows this presence);
+      // it fades out inside a second, and falls faster than it rises.
+      pres[k] = approach(pres[k], f.active[k] ? 1 : 0, dt, 7, 5.5);
       level[k] = approach(level[k], normalise(k, m[k], dt), dt, 34, 8);
     }
     const bassN = normalise('bass', m.bass, dt);
@@ -1097,7 +1124,8 @@ export function createPyramid(canvas, getFrame) {
       specTex.needsUpdate = true;
     }
 
-    // the clock: musical while playing, slow when not
+    // the clock: musical while playing, slow when not. The cue is picked on a phrase line only, so
+    // within one 8-bar phrase the shot and the frame's size stay put.
     if (playing) T = m.beatIndex + m.beat;
     else T += dt * 0.35;
     const bar = Math.floor(T / 4);
@@ -1109,22 +1137,33 @@ export function createPyramid(canvas, getFrame) {
       if (phrase !== lastPhrase) {
         lastPhrase = phrase;
         cue = CUES[(loops * 4 + phrase) % CUES.length];
-        if (layers >= 2 && !reduced) hit = 1;
+        if (!paused && layers >= 2 && !reduced) hit = 1;
         if (!reduced) camIndex = cue.cam;
-      } else if (bar % 4 === 0 && !reduced) {
-        camIndex = cue.cam === 0 ? 1 : 0; // answer the close shot with a wide one, halfway through
       }
     }
     if (!playing) { lastBar = -1; lastPhrase = -1; loops = 0; cue = CUES[0]; if (tIdle > 0.2) camIndex = 0; }
     hit *= Math.exp(-dt * 5);
 
+    // The groove's album picks the show's colours, eased so an album change crosses over instead
+    // of cutting. A cleared last layer (album null) keeps the colours it reached instead of
+    // flashing back to the default palette.
     if (f.album !== album) {
       album = f.album;
-      const [a, b] = paletteFor(album);
-      A.set(...a); B.set(...b);
+      if (album) {
+        const [a, b] = paletteFor(album);
+        albumTargetA.set(...a); albumTargetB.set(...b);
+      }
     }
-    palA.lerp(cue.swap ? B : A, 1 - Math.exp(-dt * 14));
-    palB.lerp(cue.swap ? A : B, 1 - Math.exp(-dt * 14));
+    const albumMix = 1 - Math.exp(-dt * 3.6);
+    albumA.lerp(albumTargetA, albumMix);
+    albumB.lerp(albumTargetB, albumMix);
+    // Every frame the shown colours are rebuilt from the eased base: the cue's swap of which colour
+    // each half of the rig plays (eased in itself, so it is a short crossfade rather than a cut),
+    // then the Audio FX tint. Nothing accumulates, so a released effect can't leave a colour
+    // behind, and the two halves settle exactly on the album's colours.
+    swap = approach(swap, cue.swap ? 1 : 0, dt, 8, 8);
+    palA.lerpVectors(albumA, albumB, swap);
+    palB.lerpVectors(albumB, albumA, swap);
     fxAmt = approach(fxAmt, f.fx ? 1 : 0, dt, 18, 8);
     if (fxAmt > 0.001) {
       if (f.fxX < 0) tintFx.set(0.34, 0.06, 1); else tintFx.set(0.04, 0.72, 1);
@@ -1132,27 +1171,31 @@ export function createPyramid(canvas, getFrame) {
       palB.lerp(tintFx, fxAmt * 0.6);
     }
 
-    // The breath before the phrase: half a beat of dark, then the hit lands.
+    // The breath before the phrase: half a beat of dark, then the hit lands. The help panel's dim
+    // rides on top of everything (see the powers below and the exposure).
     const inPhrase = (T % 32) / 32;
-    const gate = playing && !reduced && inPhrase > 0.984 && pres.groove > 0.5 ? 0.04 : 1;
+    const gate = (playing && !reduced && inPhrase > 0.984 && pres.groove > 0.5 ? 0.04 : 1) * dim;
     const g = pres.groove;
     faceU.uGate.value = g * gate;
     faceU.uLevel.value = level.groove * 0.55 + bassN * 0.45;
-    faceU.uHit.value = hit * g;
+    faceU.uHit.value = hit * g * dim;
     faceU.uProg.value = cue.prog;
     faceU.uIdle.value = 1 - clamp01(g + pres.lead + pres.texture);
     shared.uT.value = reduced ? time * 0.25 : T;
     shared.uTime.value = time;
     shared.uKick.value = kick;
-    edgeMat.uniforms.uEdge.value = g * gate * (0.08 + kick * 0.5) + hit * g * 0.6 + faceU.uIdle.value * 0.012;
+    edgeMat.uniforms.uEdge.value = (g * gate * (0.08 + kick * 0.5) + hit * g * 0.6) * dim + faceU.uIdle.value * 0.012;
 
     const room = (0.25 + kick * 0.75) * g + pres.lead * level.lead * 0.5 + pres.texture * 0.1;
     glow = approach(glow, room * gate, dt, 30, 6);
-    shared.uGlow.value = glow + hit * g * 0.8;
-    cockU.uLight.value = 0.16 + clamp01(g + pres.lead + pres.texture) * (0.3 + kick * 0.4) + hit * 0.4;
+    shared.uGlow.value = (glow + hit * g * 0.8) * dim;
+    // The glow behind the two: the room is dark with nothing playing, and it rises with whatever
+    // is left on stage (the figures themselves never carry a cleared layer's colour).
+    const presence = clamp01(g + pres.lead + pres.texture);
+    cockU.uLight.value = (0.02 + presence * (0.14 + kick * 0.4) + hit * 0.4) * dim;
 
     // They nod with the beat for as long as anything is playing, harder as the groove pushes.
-    const nodTo = playing && !reduced ? clamp01(g + pres.lead + pres.texture) * (0.62 + level.groove * 0.38) : 0;
+    const nodTo = playing && !reduced ? presence * (0.62 + level.groove * 0.38) * dim : 0;
     nodDepth = approach(nodDepth, nodTo, dt, 7, 3);
     performers.forEach((p, i) => {
       const n = nodShape((m.beat - p.nodFrom + 1) % 1) * nodDepth;
@@ -1163,54 +1206,109 @@ export function createPyramid(canvas, getFrame) {
 
     const beamPw = pres.lead * (0.2 + level.lead * 0.9) * gate * (1 - fxAmt * 0.3) * 0.62;
     aimHeads(dt, shared.uT.value, beamPw, reduced);
-    aimLasers(shared.uT.value, cue.laser && !reduced ? beamPw * 1.6 : 0);
+    aimLasers(shared.uT.value, cue.laser && !reduced && !paused ? beamPw * 1.6 : 0);
+    // The heads' lenses are a hot point that goes with the lead's presence: none is left once a
+    // cleared lead has faded out.
     lensColor.copy(palA).multiplyScalar(beamPw * 2.4);
-    lens.visible = beamPw > 0.01;
+    lens.visible = beamPw > 0.005;
+    beams.visible = beamPw > 0.005; // a layer that has gone takes its beams off screen with it
 
     const tx = pres.texture * (0.4 + level.texture * 0.6);
     towerU.uTexture.value = tx * gate;
     towerU.uHigh.value = clamp01(level.texture * 0.9) * pres.texture;
+    towerMesh.visible = tx > 0.005;
+    // The air (dust) belongs to Extra, like the towers and the phone lights: it fades out with it
+    // and is gone once it has left, rather than hanging in a cleared room.
     dustColor.copy(palA).multiplyScalar(0.005 + glow * 0.02 + tx * 0.08).addScalar(0.002 + tx * 0.05);
-    phoneColor.set(0.8, 0.86, 1).multiplyScalar(pres.texture * 0.8);
-    phones.visible = pres.texture > 0.01;
-    crowdU.uLevel.value = g;
-    crowdU.uRim.value.copy(palA).multiplyScalar(0.14 + glow * 1.3 + hit * 1.8 + beamPw * 0.9);
+    dustColor.multiplyScalar(pres.texture * dim);
+    dust.visible = pres.texture > 0.005;
+    phoneColor.set(0.8, 0.86, 1).multiplyScalar(pres.texture * 0.8 * dim);
+    phones.visible = pres.texture > 0.005;
+    crowdU.uLevel.value = g * dim;
+    crowd.visible = g > 0.005;
+    crowdU.uRim.value.copy(palA).multiplyScalar((0.14 + glow * 1.3 + hit * 1.8 + beamPw * 0.9) * dim);
 
-    finalMat.uniforms.uExposure.value = 1.02 - fxAmt * 0.22 + hit * g * 0.15;
+    finalMat.uniforms.uExposure.value = (1.02 - fxAmt * 0.22 + hit * g * 0.15) * dim;
     placeCamera(f, dt, reduced);
     placeFigures();
     faceU.uRes.value = h;
   }
 
-  // Keep the page responsive: if frames run long, render fewer pixels.
-  let msAvg = 16, sinceResize = 0;
-  function adapt(ms) {
-    msAvg = msAvg * 0.95 + ms * 0.05;
-    if (++sinceResize < 90) return;
-    if (msAvg > 26 && scale > 0.5) {
-      scale = Math.max(0.5, scale - 0.13);
-      sinceResize = 0;
-      if (w && h) buildTargets();
+  // Keep the page responsive: if drawing runs long, render fewer pixels. Only drawn frames are
+  // measured (a skipped frame, or the paced-down frames under the help panel, aren't a budget
+  // problem), and the scale only ever steps down: resizes can't make it oscillate. On low-end
+  // devices it starts lower and may go further.
+  const FRAMES_PER_CHECK = 30;
+  let msAvg = 16, sinceResize = 0, minScale = low ? 0.45 : 0.5;
+  function adapt(cost) {
+    msAvg = msAvg * 0.92 + cost * 0.08;
+    if (++sinceResize < FRAMES_PER_CHECK) return;
+    sinceResize = 0;
+    if (msAvg > 26 && scale > minScale) {
+      scale = Math.max(minScale, scale - (low ? 0.15 : 0.1));
+      renderer.setPixelRatio(1);
+      renderer.setSize(w, h, false);
+      buildTargets();
     }
   }
 
-  let last = performance.now(), lastDraw = 0;
+  let last = performance.now(), lastDraw = 0, dead = false, wasVisible = true, drawn = 0;
   function frame(now) {
+    if (dead) return;
     requestAnimationFrame(frame);
-    const f = getFrame(); // every frame: it also advances the clock
-    const budget = f.paused ? 100 : msAvg > 40 ? 30 : 0;
-    if (now - lastDraw < budget) return;
-    lastDraw = now;
-    resize();
-    if (!w || !h) return;
-    const dt = Math.min(0.1, (now - last) / 1000);
-    adapt(now - last);
-    last = now;
-    update(f, dt);
-    renderFrame(f);
+    try {
+      const f = getFrame(); // every frame: it also advances the clock
+      // A hidden tab (or the help panel's 10 fps pace) skipping a frame is not a slow frame, so
+      // it neither counts as one nor inflates the next frame's dt.
+      if (document.hidden) { wasVisible = false; return; }
+      if (!wasVisible) { wasVisible = true; last = lastDraw = now; return; }
+      const budget = f.paused ? 100 : msAvg > 40 ? 30 : 0;
+      if (now - lastDraw < budget) return;
+      const gap = now - lastDraw; // real time since the previous drawn frame (GPU time included)
+      lastDraw = now;
+      resize();
+      if (!w || !h) return; // nothing laid out (yet): no targets, nothing to draw
+      if (dead) return; // the resize may have found the context gone
+      const dt = Math.min(0.1, (now - last) / 1000);
+      last = now;
+      update(f, dt);
+      renderFrame(f);
+      drawn++;
+      // What a frame cost is the real time between drawn frames (the GPU's work keeps the swap
+      // from happening), not the JS time, which returns long before the picture appears.
+      if (!f.paused) adapt(gap);
+    } catch (err) {
+      lose(err);
+    }
   }
-  canvas.addEventListener('webglcontextlost', (e) => e.preventDefault());
+
+  // A show that can't keep drawing hands over to the starfield: a lost context can't be recovered
+  // in place (the canvas would stay black), nor can a frame that throws every time. `fail` ignores
+  // a second call.
+  function lose(err) {
+    if (dead) return;
+    dead = true;
+    console.error('stage stopped', err);
+    try { disposeTargets(); } catch (_) { /* context gone */ }
+    try { renderer.dispose(); } catch (_) { /* context gone */ }
+    fail(err);
+  }
+
+  // The show has started: now the canvas may be attached to a lost context without surprise.
+  canvas.addEventListener('webglcontextlost', (e) => {
+    e.preventDefault();
+    lose('the WebGL context was lost');
+  });
 
   requestAnimationFrame(frame);
-  return { renderer };
+  // `debug` is read only by tools (the stage lab and any headless checks). The app ignores it.
+  const debug = () => ({
+    T, cue: CUES.indexOf(cue), camIndex, quiet, scale, msAvg, drawn, w, h, album,
+    palA: [palA.x, palA.y, palA.z], palB: [palB.x, palB.y, palB.z],
+    gate: faceU.uGate.value, hit: faceU.uHit.value, light: cockU.uLight.value, idle: faceU.uIdle.value,
+    texture: towerU.uTexture.value, rim: [crowdU.uRim.value.x, crowdU.uRim.value.y, crowdU.uRim.value.z],
+    visible: { beams: beams.visible, lasers: lasers.visible, lens: lens.visible, towers: towerMesh.visible, phones: phones.visible, crowd: crowd.visible, dust: dust.visible },
+    targets: mips.length, targetKey,
+  });
+  return { renderer, debug };
 }

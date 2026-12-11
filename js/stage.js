@@ -19,8 +19,13 @@
 //       open:     [from, to] the open area between the side panels, as fractions of the width
 //                 ([0, 1] when the panels are stacked: phones, portrait)
 //       paused:   true while the help dialog covers the screen
-//       album:    album id of the first filled layer, or null
+//       album:    album id of the Groove layer's song (the one heard, or still playing while a
+//                 pick lands), or null: it picks the show's colours, and null keeps the last ones
 //   - Respect prefers-reduced-motion, and keep frames cheap: the interface sits on top.
+//
+// The stage must never be left black or half-started: the starfield takes its place if the show
+// can't get a context, fails to load or start, throws while drawing, or loses its context later
+// (the show calls back through `fail`, see stage-pyramid.js).
 
 const TAU = Math.PI * 2;
 
@@ -35,7 +40,11 @@ function rng(seed) {
 }
 
 function createStarfield(canvas, getFrame) {
-  const g = canvas.getContext('2d');
+  // A canvas that has had a WebGL context can't hand out a 2D one (the fallback swaps in a fresh
+  // element for that, but if even that fails there is nothing to paint on: leave it alone).
+  let g = null;
+  try { g = canvas.getContext('2d'); } catch (_) { /* tried WebGL on this canvas */ }
+  if (!g) return {};
   const reduce = matchMedia('(prefers-reduced-motion: reduce)');
   let w = 0, h = 0, dpr = 1, t = 0, last = performance.now();
   let sky = null;
@@ -106,19 +115,43 @@ function canRunShow() {
 
 export function createStage(canvas, getFrame, after = null) {
   if (!canRunShow()) return createStarfield(canvas, getFrame);
-  // The show is downloaded after the app starts; keep the clock running meanwhile.
+  // The show is downloaded after the app starts; keep the clock running meanwhile. (The canvas
+  // stays black for that moment: a canvas that has had a 2D context can't give WebGL one, so the
+  // stars are only painted on a fresh canvas, in the fallback.)
   let loading = true;
   const idle = () => { if (loading) { getFrame(); requestAnimationFrame(idle); } };
   requestAnimationFrame(idle);
-  Promise.race([Promise.resolve(after).catch(() => {}), new Promise((r) => setTimeout(r, 8000))])
-    .then(() => import('./stage-pyramid.js'))
-    .then((m) => { m.createPyramid(canvas, getFrame); loading = false; })
-    .catch((err) => {
-      console.error('stage failed to start', err);
-      loading = false;
+  let fellBack = false;
+  const fallback = () => {
+    if (fellBack) return;
+    fellBack = true;
+    loading = false;
+    try {
       const fresh = canvas.cloneNode(); // a canvas that tried WebGL can't give a 2D context
       canvas.replaceWith(fresh);
       createStarfield(fresh, getFrame);
+    } catch (err) {
+      console.error('the starfield fallback failed too', err);
+    }
+  };
+  const timeout = (ms, msg) => new Promise((_, reject) => setTimeout(() => reject(new Error(msg)), ms));
+  Promise.race([Promise.resolve(after).catch(() => {}), new Promise((r) => setTimeout(r, 8000))])
+    .then(() => Promise.race([import('./stage-pyramid.js'), timeout(12000, 'the show took too long to load')]))
+    .then((m) => {
+      if (fellBack) return;
+      // Anything going wrong inside the show later (a lost context, a frame that throws) comes
+      // back through `fallback`, which only ever acts once.
+      try {
+        m.createPyramid(canvas, getFrame, fallback);
+        loading = false;
+      } catch (err) {
+        console.error('stage failed to start', err);
+        fallback();
+      }
+    })
+    .catch((err) => {
+      console.error('stage failed to start', err);
+      fallback();
     });
   return {};
 }
