@@ -28,6 +28,9 @@ const createOffscreen: OffscreenCanvasFactory<BrowserContext2D, BrowserOffscreen
  * Wire the shared Canvas2D pipeline for the browser: static caches render to
  * an OffscreenCanvas when available, falling back to a detached DOM canvas,
  * and are disabled entirely when neither exists.
+ *
+ * No release hook is passed: a browser offscreen has no explicit close, and
+ * its backing store is reclaimed when the object is garbage-collected.
  * @param pixelRatio The device pixel ratio the visible canvas is backed at
  * (`ViewportState.dpr`); static caches render at it so they stay crisp on HiDPI.
  * @internal
@@ -39,5 +42,7 @@ export function createBrowserCanvasDraw(
     pixelRatio: () => number,
 ): BrowserCanvasDraw {
     const staticCacheSupported = typeof OffscreenCanvas !== "undefined" || typeof document !== "undefined";
+    // The final argument is the optional offscreen release hook, which the
+    // browser platform does not have (see the note above).
     return new CanvasDraw(layers, transformer, camera, staticCacheSupported ? createOffscreen : null, pixelRatio);
 }

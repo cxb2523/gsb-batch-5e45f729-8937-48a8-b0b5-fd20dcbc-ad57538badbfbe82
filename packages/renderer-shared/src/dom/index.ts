@@ -3,6 +3,7 @@ export { EventBinder } from "./EventBinder";
 export { ImageLoader } from "./ImageLoader";
 export type { ImageCrossOrigin, ImageLoaderOptions } from "./ImageLoader";
 export { SizeController } from "./SizeController";
+export { DprWatcher } from "./DprWatcher";
 export { ResizeWatcher } from "./ResizeWatcher";
 export { ResponsiveWatcher } from "./ResponsiveWatcher";
 export { ReducedMotionWatcher } from "./ReducedMotionWatcher";

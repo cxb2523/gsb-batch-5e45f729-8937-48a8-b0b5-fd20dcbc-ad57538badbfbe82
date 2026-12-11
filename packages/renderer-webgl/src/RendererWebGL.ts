@@ -32,6 +32,7 @@ import {
     ResizeWatcher,
     ResponsiveWatcher,
     ReducedMotionWatcher,
+    DprWatcher,
     A11yAttributes,
     SizeController,
     createKeyDownHandler,
@@ -134,6 +135,7 @@ export class RendererWebGL implements IRenderer {
     private resizeWatcher?: ResizeWatcher;
     private responsiveWatcher?: ResponsiveWatcher;
     private reducedMotionWatcher?: ReducedMotionWatcher;
+    private dprWatcher?: DprWatcher;
     private a11yAttributes?: A11yAttributes;
     private unsubscribeA11y?: () => void;
     private eventsAttached = false;
@@ -365,6 +367,11 @@ export class RendererWebGL implements IRenderer {
         // not one of the opt-in eventHandlers.
         this.reducedMotionWatcher = new ReducedMotionWatcher(this.config);
         this.reducedMotionWatcher.start();
+
+        // Unconditional: a DPR flip re-backs both canvases even when no size
+        // watcher runs, so the GL surface and the 2D overlay stay 1:1 with it.
+        this.dprWatcher = new DprWatcher(this.viewport, [this.canvas, this.overlayCanvas], () => this.render());
+        this.dprWatcher.start();
 
         // The wrapper carries the accessible identity; the canvases are
         // hidden from assistive technology. Re-applied on config change
@@ -758,6 +765,8 @@ export class RendererWebGL implements IRenderer {
         this.responsiveWatcher = undefined;
         this.reducedMotionWatcher?.stop();
         this.reducedMotionWatcher = undefined;
+        this.dprWatcher?.stop();
+        this.dprWatcher = undefined;
         this.unsubscribeA11y?.();
         this.unsubscribeA11y = undefined;
         this.a11yAttributes?.destroy();

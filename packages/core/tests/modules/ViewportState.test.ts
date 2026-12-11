@@ -96,5 +96,17 @@ describe("ViewportState", () => {
             viewport.updateDpr();
             expect(viewport.dpr).toBe(1);
         });
+
+        it("reports whether the ratio actually changed", () => {
+            const viewport = new ViewportState(800, 600);
+            globalThis.window = { devicePixelRatio: 2 } as Window & typeof globalThis;
+            expect(viewport.updateDpr()).toBe(true);
+            // A second read at the same ratio changes nothing and says so.
+            expect(viewport.updateDpr()).toBe(false);
+
+            globalThis.window = { devicePixelRatio: 3 } as Window & typeof globalThis;
+            expect(viewport.updateDpr()).toBe(true);
+            expect(viewport.dpr).toBe(3);
+        });
     });
 });

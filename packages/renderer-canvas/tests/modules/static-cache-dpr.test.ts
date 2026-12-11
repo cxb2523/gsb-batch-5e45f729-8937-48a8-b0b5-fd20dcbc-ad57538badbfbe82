@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Config, CoordinateTransformer, ViewportState, type ICamera, type Rect } from "@canvas-tile-engine/core";
+import { CanvasDraw } from "@canvas-tile-engine/renderer-shared/canvas2d";
 import { DrawContext, Layer } from "@canvas-tile-engine/renderer-shared/scene";
-import { createBrowserCanvasDraw, type BrowserContext2D } from "../../src/modules/createCanvasDraw";
+import {
+    createBrowserCanvasDraw,
+    type BrowserContext2D,
+    type BrowserOffscreenCanvas,
+} from "../../src/modules/createCanvasDraw";
 import { RendererCanvas } from "../../src/RendererCanvas";
 
 // Static caches must render at the device pixel ratio the visible canvas is
@@ -50,6 +55,23 @@ class FakeOffscreenCanvas {
     getContext() {
         return this.ctx;
     }
+}
+
+/**
+ * The browser factory with a release hook standing in for a platform's
+ * explicit dispose (the real browser has none; @napi-rs/canvas does). Every
+ * released bitmap is recorded so memory reclamation can be asserted.
+ */
+function createOffscreenWithRelease(released: unknown[]) {
+    const factory = (width: number, height: number) => {
+        const canvas = new FakeOffscreenCanvas(width, height);
+        return {
+            canvas: canvas as unknown as BrowserOffscreenCanvas,
+            ctx: canvas.ctx as unknown as BrowserContext2D,
+        };
+    };
+    const release = (canvas: BrowserOffscreenCanvas) => released.push(canvas);
+    return { factory, release };
 }
 
 // 10 world units at scale 10: 100 CSS px, edges on whole pixels, covering
@@ -174,14 +196,123 @@ describe("browser static cache pixel ratio", () => {
 
         const [blit] = draw.withExportPixelRatio(4, () => render());
 
-        // A one-off 4x bitmap, blitted instead of the stretched 1x one...
+        // A one-off 4x bitmap confined to the exported 100-CSS-px view (the
+        // rect fills it: 9.5 world units at scale 10, plus the raster guard),
+        // blitted instead of the stretched 1x one...
         expect(FakeOffscreenCanvas.created).toHaveLength(2);
         const [, sharp] = FakeOffscreenCanvas.created;
-        expect(sharp.width).toBeGreaterThan(400);
+        expect(sharp.width).toBeLessThanOrEqual(402);
+        expect(sharp.width).toBeGreaterThan(380);
         expect(blit.args[0]).toBe(sharp);
         // ...and the next screen frame blits the old one, with nothing recorded again.
         expect(render()[0].args[0]).toBe(screen);
         expect(FakeOffscreenCanvas.created).toHaveLength(2);
+    });
+
+    it("reuses the export bitmap for repeated exports at the same ratio, then bounds the variants", () => {
+        const { draw, render } = setup(() => 1);
+        draw.drawStaticRect([rect], "rect");
+
+        // First export at 4x records a view-sized bitmap.
+        const first4x = draw.withExportPixelRatio(4, () => render())[0];
+        expect(FakeOffscreenCanvas.created).toHaveLength(2);
+
+        // A second export at the same ratio reuses it: no new offscreen.
+        const second4x = draw.withExportPixelRatio(4, () => render())[0];
+        expect(second4x.args[0]).toBe(first4x.args[0]);
+        expect(FakeOffscreenCanvas.created).toHaveLength(2);
+
+        // Two more ratios are retained; the per-layer LRU keeps only the two
+        // most recent export bitmaps, so the count stops growing here.
+        draw.withExportPixelRatio(3, () => render());
+        expect(FakeOffscreenCanvas.created).toHaveLength(3);
+        draw.withExportPixelRatio(2, () => render());
+        expect(FakeOffscreenCanvas.created).toHaveLength(4);
+        draw.withExportPixelRatio(5, () => render());
+        expect(FakeOffscreenCanvas.created).toHaveLength(5);
+
+        // The screen bitmap was never displaced by an export one.
+        const [screenBlit] = render();
+        expect(screenBlit.args[0]).toBe(FakeOffscreenCanvas.created[0]);
+    });
+
+    it("does not reuse an export bitmap that covers a different camera frame", () => {
+        const { draw, render } = setup(() => 1);
+        draw.drawStaticRect([{ ...rect, width: 100, height: 100 }], "big");
+
+        // First frame at the default top-left, then a panned frame: same
+        // ratio, but the bitmap for one cannot cover the other.
+        const first = draw.withExportPixelRatio(4, () => render())[0];
+        const panned = draw.withExportPixelRatio(4, () => render({ x: 0, y: 0 }))[0];
+
+        expect(panned.args[0]).not.toBe(first.args[0]);
+        expect(FakeOffscreenCanvas.created).toHaveLength(3);
+
+        // Re-exporting the first frame again hits its own bitmap.
+        const again = draw.withExportPixelRatio(4, () => render())[0];
+        expect(again.args[0]).toBe(first.args[0]);
+        expect(FakeOffscreenCanvas.created).toHaveLength(3);
+    });
+
+    it("releases replaced and cleared bitmaps through the platform hook", () => {
+        const released: unknown[] = [];
+        const camera = { x: 0, y: 0, scale: 10 } as unknown as ICamera;
+        const transformer = new CoordinateTransformer(camera);
+        const layers = new Layer<DrawContext<BrowserContext2D>>();
+        const { factory, release } = createOffscreenWithRelease(released);
+        const draw = new CanvasDraw<BrowserContext2D, HTMLImageElement, BrowserOffscreenCanvas>(
+            layers,
+            transformer,
+            camera,
+            factory,
+            () => 1,
+            release,
+        );
+        const render = (topLeft = { x: -4.5, y: -4.5 }) => {
+            const ctx = recordingContext();
+            layers.drawAll({
+                ctx,
+                camera,
+                transformer,
+                config: { size: { width: 100, height: 100 }, scale: 10 } as never,
+                topLeft,
+            });
+            return ctx.calls.filter((call) => call.name === "drawImage");
+        };
+
+        draw.drawStaticRect([rect], "rect");
+        const [screen] = FakeOffscreenCanvas.created;
+
+        // An export bitmap is released when the LRU evicts it.
+        draw.withExportPixelRatio(4, () => render());
+        draw.withExportPixelRatio(3, () => render());
+        draw.withExportPixelRatio(2, () => render());
+        expect(released).toContain(FakeOffscreenCanvas.created[1]);
+
+        // Clearing the cache releases the screen bitmap and every export one.
+        draw.clearStaticCache("rect");
+        expect(released).toContain(screen);
+        for (const offscreen of FakeOffscreenCanvas.created) {
+            expect(released).toContain(offscreen);
+        }
+    });
+
+    it("keeps blitting a captured bitmap after its cache is cleared, without baking an orphan", () => {
+        let dpr = 1;
+        const { draw, render } = setup(() => dpr);
+        draw.drawStaticRect([rect], "rect");
+        const [first] = FakeOffscreenCanvas.created;
+
+        // The map entry goes away while the layer keeps the bitmap it
+        // captured (clearStaticCache does not remove layer callbacks).
+        draw.clearStaticCache("rect");
+
+        // A ratio flip must not allocate a replacement nobody owns: the
+        // layer keeps blitting its captured bitmap.
+        dpr = 2;
+        const [blit] = render();
+        expect(blit.args[0]).toBe(first);
+        expect(FakeOffscreenCanvas.created).toHaveLength(1);
     });
 
     it("blits the screen's bitmap for an export at the same or a lower ratio", () => {
@@ -192,6 +323,27 @@ describe("browser static cache pixel ratio", () => {
         draw.withExportPixelRatio(2, () => render());
 
         expect(FakeOffscreenCanvas.created).toHaveLength(1);
+    });
+
+    it("exports a map too large for a full-ratio cache at the export ratio anyway", () => {
+        const { draw, render } = setup(() => 3);
+        // 200 world units at scale 10: 2000 CSS px, 36M physical px at 3x,
+        // which exceeds the area cap, so the screen bitmap is ratio-capped.
+        draw.drawStaticRect([{ ...rect, size: 200 }], "minimap");
+        const [screenCache] = FakeOffscreenCanvas.created;
+        expect(screenCache.width * screenCache.height).toBeLessThanOrEqual(16_777_216);
+
+        // An export at 4x of the 100-CSS-px view: the one-off bitmap is
+        // confined to that view, so it fits at the full export ratio instead
+        // of inheriting the screen cache's capped, stretched resolution.
+        const [blit] = draw.withExportPixelRatio(4, () => render());
+        const exportBitmap = blit.args[0] as FakeOffscreenCanvas;
+        expect(exportBitmap).not.toBe(screenCache);
+        expect(exportBitmap.width).toBeLessThanOrEqual(402);
+        expect(exportBitmap.width).toBeGreaterThan(380);
+
+        // The screen frame keeps blitting its own bitmap afterwards.
+        expect(render()[0].args[0]).toBe(screenCache);
     });
 
     it("lowers the ratio to fit the per-side cap instead of dropping the cache", () => {

@@ -15,7 +15,10 @@ Renderer choice, what the engine already optimizes, and rough budgets.
   fill/stroke style avoid redundant context state changes. Batching never
   reorders.
 - **High-DPI**: browser renderers scale the backing store by
-  `devicePixelRatio` automatically.
+  `devicePixelRatio` automatically, and a DPR watcher re-backs the canvas (and
+  re-records the Canvas2D static caches) on one frame when the ratio flips -
+  browser zoom or moving the window onto a display with another density, even
+  when the window size does not change.
 - **Render-on-demand**: frames render on camera changes and explicit
   `render()` calls - there is no wasteful continuous loop. `SpriteAnimator`
   repaints at the animation fps only.
@@ -78,10 +81,17 @@ them for content that changes. Re-registering with the same `cacheKey`
 rebuilds the cache (core >= 0.10). Zoom behavior differs: Canvas2D/server
 blit a bitmap captured at the registration scale and pixel ratio (softens
 when zoomed in past it), Skia replays a recorded picture, WebGL draws
-dynamically. Canvas2D/server bitmaps are capped at 16384 physical px per
-side and ~16.7M px in area: past that the pixel ratio is lowered (never
-below 1), and only a cache too large even at ratio 1 warns once and falls
-back to dynamic drawing. Details: [drawing.md](drawing.md).
+dynamically. A browser pixel-ratio change re-records Canvas2D bitmaps at the
+new ratio on the next frame, so static and dynamic layers stay equally
+sharp. Image exports do not stretch the screen bitmap: the export paints a
+one-off bitmap at the export ratio, confined to the exported view (so the
+16.7M-pixel cap cannot force it below the export ratio for the visible
+region), and keeps at most two of these bitmaps per layer in an LRU -
+repeated exports settle at a steady memory level, and replaced or cleared
+caches release their bitmaps. Canvas2D/server bitmaps are capped at 16384
+physical px per side and ~16.7M px in area: past that the pixel ratio is
+lowered (never below 1), and only a cache too large even at ratio 1 warns
+once and falls back to dynamic drawing. Details: [drawing.md](drawing.md).
 
 ## Practical budgets (rough, from the repo's own examples)
 

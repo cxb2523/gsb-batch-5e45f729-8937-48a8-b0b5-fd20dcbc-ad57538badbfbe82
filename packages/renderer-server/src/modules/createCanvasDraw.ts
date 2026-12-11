@@ -13,6 +13,17 @@ const createOffscreen: OffscreenCanvasFactory<SKRSContext2D, Canvas> = (width, h
 };
 
 /**
+ * Free the native backing store immediately on @napi-rs/canvas versions that
+ * expose `dispose`; older versions have no explicit release, so there this is
+ * a no-op and the LRU bound plus GC keep memory in check. Either way,
+ * replaced and evicted bitmaps drop their reference at this point.
+ */
+const releaseOffscreen = (canvas: Canvas): void => {
+    const disposable = canvas as Canvas & { dispose?: () => void };
+    disposable.dispose?.();
+};
+
+/**
  * Wire the shared Canvas2D pipeline for the headless server: static caches
  * render to an in-memory @napi-rs/canvas surface, at the output's
  * `pixelRatio` so they match the main canvas's resolution.
@@ -24,5 +35,5 @@ export function createServerCanvasDraw(
     camera: ICamera,
     pixelRatio: number,
 ): ServerCanvasDraw {
-    return new CanvasDraw(layers, transformer, camera, createOffscreen, () => pixelRatio);
+    return new CanvasDraw(layers, transformer, camera, createOffscreen, () => pixelRatio, releaseOffscreen);
 }

@@ -4,5 +4,10 @@ export { CanvasTextBounds } from "./CanvasTextBounds";
 export { CoordinateOverlayRenderer } from "./CoordinateOverlayRenderer";
 export { DebugOverlay } from "./DebugOverlay";
 export { applyLineWidth } from "./applyLineWidth";
-export type { Canvas2DContextLike, CanvasImageSourceLike, OffscreenCanvasFactory } from "./types";
+export type {
+    Canvas2DContextLike,
+    CanvasImageSourceLike,
+    OffscreenCanvasFactory,
+    OffscreenCanvasRelease,
+} from "./types";
 export { canvas2dClipAdapter } from "./clip";

@@ -31,9 +31,16 @@ export class ViewportState {
     }
 
     /**
-     * Update DPR (useful when window moves between displays).
+     * Re-read the device pixel ratio (useful when the window moves between
+     * displays or the browser zoom changes). Returns whether the value
+     * actually changed, so callers can skip a canvas re-back when it did not.
      */
-    updateDpr() {
-        this._dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+    updateDpr(): boolean {
+        const next = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+        if (next === this._dpr) {
+            return false;
+        }
+        this._dpr = next;
+        return true;
     }
 }

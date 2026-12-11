@@ -69,7 +69,13 @@ import {
 } from "../geometry/staticBounds";
 import { applyLineWidth } from "./applyLineWidth";
 import { CanvasTextBounds } from "./CanvasTextBounds";
-import type { Canvas2DContextLike, CanvasGradientLike, CanvasImageSourceLike, OffscreenCanvasFactory } from "./types";
+import type {
+    Canvas2DContextLike,
+    CanvasGradientLike,
+    CanvasImageSourceLike,
+    OffscreenCanvasFactory,
+    OffscreenCanvasRelease,
+} from "./types";
 
 /**
  * Map a screen point into the local frame of a shape rotated by `rotation`
@@ -97,19 +103,32 @@ const MAX_STATIC_CANVAS_DIMENSION = 16384;
 // 4096^2). Only lowers the ratio, never below 1, so 1x caches are unaffected.
 const MAX_STATIC_CANVAS_AREA = 16_777_216;
 
+// How many one-off high-ratio export bitmaps to keep resident per static
+// layer before the oldest is released. Exports at a fresh ratio would
+// otherwise allocate a full-size offscreen on every call and leave its
+// backing store to the GC; a small bound keeps repeated exports at a steady
+// memory level while reusing the bitmap when the same ratio comes back.
+const EXPORT_BITMAP_LIMIT = 2;
+
 // A static layer's pre-rendered offscreen canvas, plus the world bounds,
 // camera scale, and pixel ratio it was rendered at, which the blit needs to
 // map it to screen. The bitmap holds `scale * pixelRatio` pixels per world unit.
 // `requestedRatio` is the renderer's ratio at recording time (`pixelRatio` may
 // be lower when the caps forced it down); `rerecord` renders the same items
-// again, without storing the result under the cache key.
+// again, without storing the result under the cache key. The `viewBounds`
+// argument confines a one-off recording to the frame being exported, so a
+// map-wide cache that hits the size caps still renders at the export's full
+// resolution for the visible region.
 interface StaticCache<TCanvas> {
     canvas: TCanvas;
     worldBounds: { minX: number; minY: number; maxX: number; maxY: number };
     scale: number;
     pixelRatio: number;
     requestedRatio: number;
-    rerecord: () => StaticCache<TCanvas> | null;
+    rerecord: (
+        ratio: number,
+        viewBounds?: { minX: number; minY: number; maxX: number; maxY: number },
+    ) => StaticCache<TCanvas> | null;
 }
 
 /** Grow `bounds` outwards to whole pixels of a `raster` (pixels per world unit) grid. */
@@ -142,6 +161,15 @@ export class CanvasDraw<
         screenToWorld: (x, y) => this.transformer.screenToWorld(x, y),
     };
     private staticCaches = new Map<string, StaticCache<TCanvas>>();
+    /**
+     * One-off export bitmaps per static layer, keyed by export ratio and the
+     * exact frame (view position and size) they cover, most recently used
+     * last. They never replace the screen bitmap in {@link staticCaches}; an
+     * LRU eviction releases the oldest so repeated exports cannot accumulate
+     * offscreen backing stores, and a different exported view never reuses a
+     * bitmap that only covers the previous one.
+     */
+    private exportCaches = new Map<string, Map<string, StaticCache<TCanvas>>>();
     private warnedStaticCacheDisabled = false;
     private textBounds = new CanvasTextBounds();
 
@@ -154,6 +182,9 @@ export class CanvasDraw<
      * caches read it at registration and render at that resolution, so the
      * blit copies 1:1 instead of upscaling a CSS-resolution bitmap. Defaults
      * to 1.
+     * @param releaseOffscreen Optional explicit release for an offscreen the
+     * factory created; without it, dropping the reference is all the platform
+     * offers.
      */
     constructor(
         private layers: Layer<DrawContext<TContext>>,
@@ -161,6 +192,7 @@ export class CanvasDraw<
         private camera: ICamera,
         private createOffscreen: OffscreenCanvasFactory<TContext, TCanvas> | null,
         private pixelRatio: () => number = () => 1,
+        private releaseOffscreen?: OffscreenCanvasRelease<TCanvas>,
     ) {}
 
     /**
@@ -936,6 +968,12 @@ export class CanvasDraw<
      * show new items or styles, or a sharp bitmap at a new zoom, register
      * again (through the engine, reusing the `cacheKey` replaces the old
      * registration). `clearStaticCache` only drops the stored reference.
+     *
+     * `ratioOverride` and `viewBounds` drive one-off export recordings: the
+     * former renders at the export's ratio instead of the live one, the
+     * latter confines the bitmap to the exported world rectangle so a
+     * map-wide cache that the size caps would force below the export ratio
+     * still gets a full-resolution bitmap for the region actually exported.
      */
     private createStaticCache<
         T extends AnchoredItem & {
@@ -959,6 +997,8 @@ export class CanvasDraw<
         /** Resets `renderFn`'s per-pass memo; every recording starts on a fresh context. */
         resetPass?: () => void,
         store = true,
+        ratioOverride?: number,
+        viewBounds?: { minX: number; minY: number; maxX: number; maxY: number },
     ): StaticCache<TCanvas> | null {
         if (!this.createOffscreen) {
             if (!this.warnedStaticCacheDisabled) {
@@ -969,8 +1009,26 @@ export class CanvasDraw<
         }
 
         const renderScale = this.camera.scale;
-        const requestedRatio = this.currentPixelRatio();
-        let box = staticCacheBounds(items, renderScale, boundsOf, requestedRatio);
+        const requestedRatio = ratioOverride ?? this.currentPixelRatio();
+        // Bounds per item, then either the union over every item (a normal
+        // screen cache) or clipped to the exported world rectangle (an export
+        // bitmap), so a huge map can still record the export at full ratio.
+        const clipBounds = viewBounds
+            ? (item: T, scale: number): Bounds | null => {
+                  const box = boundsOf(item, scale);
+                  if (!box) {
+                      return null;
+                  }
+                  const clipped = {
+                      minX: Math.max(box.minX, viewBounds.minX),
+                      minY: Math.max(box.minY, viewBounds.minY),
+                      maxX: Math.min(box.maxX, viewBounds.maxX),
+                      maxY: Math.min(box.maxY, viewBounds.maxY),
+                  };
+                  return clipped.minX <= clipped.maxX && clipped.minY <= clipped.maxY ? clipped : null;
+              }
+            : boundsOf;
+        let box = staticCacheBounds(items, renderScale, clipBounds, requestedRatio);
         if (!box) {
             return null;
         }
@@ -1051,6 +1109,20 @@ export class CanvasDraw<
             if (!isFinitePoint(item)) {
                 continue;
             }
+            // An export bitmap is confined to the exported view: skip items
+            // with no painted box inside it instead of recording the whole map.
+            if (viewBounds) {
+                const box = boundsOf(item, renderScale);
+                if (
+                    !box ||
+                    box.maxX < viewBounds.minX ||
+                    box.minX > viewBounds.maxX ||
+                    box.maxY < viewBounds.minY ||
+                    box.minY > viewBounds.maxY
+                ) {
+                    continue;
+                }
+            }
             // World units only: the cache is rendered once at renderScale
             // and blitted afterwards, so a screen-pixel size could not hold
             // its size across zooms. `ignoreSizePx` keeps hit testing in
@@ -1074,9 +1146,19 @@ export class CanvasDraw<
             scale: renderScale,
             pixelRatio,
             requestedRatio,
-            rerecord: () => this.createStaticCache(items, cacheKey, boundsOf, renderFn, resetPass, false),
+            rerecord: (ratio, nextViewBounds) =>
+                this.createStaticCache(items, cacheKey, boundsOf, renderFn, resetPass, false, ratio, nextViewBounds),
         };
         if (store) {
+            // A re-registration replaces whatever lived under this key: the
+            // previous screen bitmap and any export bitmaps derived from its
+            // content are stale, so release them rather than serving a frame
+            // from the old items on the next export.
+            const previous = this.staticCaches.get(cacheKey);
+            if (previous && previous !== cache) {
+                this.releaseExportCaches(cacheKey);
+                this.releaseCache(previous);
+            }
             this.staticCaches.set(cacheKey, cache);
         }
         return cache;
@@ -1095,9 +1177,10 @@ export class CanvasDraw<
     /**
      * Run `paint` as an image export at `ratio` image pixels per CSS pixel.
      * A static cache holds a bitmap at the screen's ratio, which an export at
-     * a higher one would stretch; while this runs such caches are re-recorded
-     * at `ratio` for the one blit and thrown away, leaving the screen's
-     * bitmaps in place.
+     * a higher one would stretch; while this runs such caches use a bitmap
+     * recorded at `ratio`, confined to the exported view. Export bitmaps are
+     * kept in a small per-layer LRU and reused when the same ratio comes
+     * back, leaving the screen's bitmaps in place.
      */
     withExportPixelRatio<T>(ratio: number, paint: () => T): T {
         const previous = this.exportRatio;
@@ -1116,24 +1199,126 @@ export class CanvasDraw<
     }
 
     /**
+     * Release an offscreen bitmap that no map entry references. The browser
+     * offers no explicit close for an `OffscreenCanvas`, so there this is a
+     * no-op and the GC reclaims it; @napi-rs/canvas frees its native memory
+     * immediately through its dispose hook.
+     */
+    private releaseCache(cache: StaticCache<TCanvas>): void {
+        this.releaseOffscreen?.(cache.canvas);
+    }
+
+    /** Drop every export bitmap of one layer (or all layers), releasing memory. */
+    private releaseExportCaches(cacheKey?: string): void {
+        const keys = cacheKey ? [cacheKey] : [...this.exportCaches.keys()];
+        for (const key of keys) {
+            const variants = this.exportCaches.get(key);
+            if (!variants) {
+                continue;
+            }
+            for (const variant of variants.values()) {
+                this.releaseCache(variant);
+            }
+            variants.clear();
+            this.exportCaches.delete(key);
+        }
+    }
+
+    /**
+     * The export-time bitmap for `screenCache`: reused from the per-frame LRU
+     * when the same export frame is asked for again, otherwise recorded once
+     * at the export ratio and confined to the exported world rectangle. A
+     * recording that fails falls back to the screen bitmap, which the blit
+     * then stretches.
+     */
+    private exportStaticCache(
+        screenCache: StaticCache<TCanvas>,
+        cacheKey: string,
+        ratio: number,
+        config: Required<CanvasTileEngineConfig>,
+        topLeft: Coords,
+    ): StaticCache<TCanvas> {
+        if (ratio <= screenCache.pixelRatio) {
+            return screenCache;
+        }
+
+        // The exact world rectangle this frame paints. Paint bounds and the
+        // blit both work in the camera's corner space (topLeft maps straight
+        // onto worldBounds), so this stays corner space too.
+        const viewBounds = {
+            minX: topLeft.x,
+            minY: topLeft.y,
+            maxX: topLeft.x + config.size.width / config.scale,
+            maxY: topLeft.y + config.size.height / config.scale,
+        };
+        // Key carries the frame, not just the ratio: another export at the
+        // same ratio but a different camera or size needs its own bitmap.
+        const frameKey = [ratio, viewBounds.minX, viewBounds.minY, viewBounds.maxX, viewBounds.maxY].join("|");
+
+        let variants = this.exportCaches.get(cacheKey);
+        const cached = variants?.get(frameKey);
+        if (cached) {
+            // Mark most-recently-used: Map iteration is insertion order.
+            variants!.delete(frameKey);
+            variants!.set(frameKey, cached);
+            return cached;
+        }
+
+        const next = screenCache.rerecord(ratio, viewBounds);
+        if (!next) {
+            return screenCache;
+        }
+
+        if (!variants) {
+            variants = new Map();
+            this.exportCaches.set(cacheKey, variants);
+        }
+        variants.set(frameKey, next);
+
+        // Bound the retained export bitmaps; release the least recently used.
+        while (variants.size > EXPORT_BITMAP_LIMIT) {
+            const oldest = variants.keys().next();
+            if (oldest.done) {
+                break;
+            }
+            const stale = variants.get(oldest.value)!;
+            variants.delete(oldest.value);
+            this.releaseCache(stale);
+        }
+        return next;
+    }
+
+    /**
      * A pixel-ratio change (browser zoom, another monitor) re-backs the
      * visible canvas, so re-record once at the new ratio (and the current
      * scale) to stay 1:1 with it. A failed re-record keeps the old bitmap and
-     * is not retried until the ratio changes again.
+     * is not retried until the ratio changes again. The previous bitmap is
+     * released as soon as it is replaced, so flipping ratios cannot pile
+     * backing stores up waiting for a GC.
      */
     private refreshStaticCache(current: StaticCache<TCanvas>, cacheKey: string): StaticCache<TCanvas> {
         const ratio = this.currentPixelRatio();
         if (ratio === current.requestedRatio) {
             return current;
         }
-        const next = current.rerecord();
+        // The cache was cleared or replaced while this layer kept blitting
+        // the bitmap it captured (clearStaticCache does not remove layers).
+        // Nothing owns a re-recording, so keep blitting the captured bitmap
+        // rather than baking an orphan that would have to be disposed while
+        // this frame still needs it.
+        if (this.staticCaches.get(cacheKey) !== current) {
+            return current;
+        }
+        const next = current.rerecord(ratio);
         if (!next) {
             current.requestedRatio = ratio;
             return current;
         }
-        if (this.staticCaches.get(cacheKey) === current) {
-            this.staticCaches.set(cacheKey, next);
-        }
+        this.staticCaches.set(cacheKey, next);
+        // Export bitmaps were derived from the old ratio; they can never
+        // match the new screen backing, so release them with the bitmap.
+        this.releaseExportCaches(cacheKey);
+        this.releaseCache(current);
         return next;
     }
 
@@ -1154,11 +1339,10 @@ export class CanvasDraw<
         return this.register(layer, options, ({ ctx, config, topLeft }) => {
             let current = screenCache;
             if (this.exportRatio !== undefined) {
-                // An export: a sharper one-off bitmap when the screen's is too
-                // coarse (a failed recording falls back to stretching it).
-                if (this.exportRatio > current.pixelRatio) {
-                    current = current.rerecord() ?? current;
-                }
+                // An export: a bitmap at the export ratio, confined to the
+                // exported view and reused from the LRU on the next export at
+                // the same ratio (a failed recording stretches the screen one).
+                current = this.exportStaticCache(screenCache, cacheKey, this.exportRatio, config, topLeft);
             } else {
                 current = this.refreshStaticCache(screenCache, cacheKey);
                 screenCache = current;
@@ -1496,16 +1680,26 @@ export class CanvasDraw<
     /**
      * Clear a static cache
      *
-     * Drops the stored reference to the pre-rendered bitmap. It does not
-     * re-render anything: an already-registered layer keeps blitting the bitmap
-     * it captured. Every `drawStatic*` call renders a fresh cache, so to refresh
-     * content, remove the old draw handle and register the call again.
+     * Drops the stored reference to the pre-rendered bitmap and releases it
+     * (and any export bitmaps recorded for the layer). It does not
+     * re-render anything: an already-registered layer keeps blitting the
+     * bitmap it captured. Every `drawStatic*` call renders a fresh cache, so
+     * to refresh content, remove the old draw handle and register the call
+     * again.
      * @param cacheKey The cache key to clear, or undefined to clear all
      */
     clearStaticCache(cacheKey?: string) {
+        this.releaseExportCaches(cacheKey);
         if (cacheKey) {
+            const cache = this.staticCaches.get(cacheKey);
+            if (cache) {
+                this.releaseCache(cache);
+            }
             this.staticCaches.delete(cacheKey);
         } else {
+            for (const cache of this.staticCaches.values()) {
+                this.releaseCache(cache);
+            }
             this.staticCaches.clear();
         }
     }
@@ -1558,7 +1752,7 @@ export class CanvasDraw<
     destroy() {
         this.drawChanges.clear();
         this.textBounds.clear();
-        this.staticCaches.clear();
+        this.clearStaticCache();
         this.layers.clear();
     }
 }

@@ -35,6 +35,7 @@ import {
     ResizeWatcher,
     ResponsiveWatcher,
     ReducedMotionWatcher,
+    DprWatcher,
     A11yAttributes,
     SizeController,
     createKeyDownHandler,
@@ -91,6 +92,7 @@ export class RendererCanvas implements IRenderer {
     private resizeWatcher?: ResizeWatcher;
     private responsiveWatcher?: ResponsiveWatcher;
     private reducedMotionWatcher?: ReducedMotionWatcher;
+    private dprWatcher?: DprWatcher;
     private a11yAttributes?: A11yAttributes;
     private unsubscribeA11y?: () => void;
     private eventsAttached = false;
@@ -304,6 +306,12 @@ export class RendererCanvas implements IRenderer {
         // not one of the opt-in eventHandlers.
         this.reducedMotionWatcher = new ReducedMotionWatcher(this.config);
         this.reducedMotionWatcher.start();
+
+        // Unconditional: a DPR flip (browser zoom, another monitor) re-backs
+        // the canvas even when no size watcher runs, and the repaint makes
+        // the static caches re-record at the new ratio on the same frame.
+        this.dprWatcher = new DprWatcher(this.viewport, [this.canvas], () => this.render());
+        this.dprWatcher.start();
 
         // The wrapper carries the accessible identity; the canvases are
         // hidden from assistive technology. Re-applied on config change
@@ -654,6 +662,8 @@ export class RendererCanvas implements IRenderer {
         this.responsiveWatcher = undefined;
         this.reducedMotionWatcher?.stop();
         this.reducedMotionWatcher = undefined;
+        this.dprWatcher?.stop();
+        this.dprWatcher = undefined;
         this.unsubscribeA11y?.();
         this.unsubscribeA11y = undefined;
         this.a11yAttributes?.destroy();

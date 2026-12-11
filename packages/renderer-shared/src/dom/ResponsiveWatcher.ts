@@ -11,8 +11,6 @@ import { Config, ICamera, ViewportState } from "@canvas-tile-engine/core";
  */
 export class ResponsiveWatcher {
     private resizeObserver?: ResizeObserver;
-    private handleWindowResize?: () => void;
-    private currentDpr: number;
 
     /** Initial visible tiles (used for preserve-viewport mode) */
     private initialVisibleTiles: { x: number; y: number };
@@ -34,8 +32,6 @@ export class ResponsiveWatcher {
         private config: Config,
         private onRender: () => void,
     ) {
-        this.currentDpr = this.viewport.dpr;
-
         // Calculate initial visible tiles from config (reference for preserve-viewport)
         const cfg = this.config.get();
         this.initialVisibleTiles = {
@@ -49,10 +45,6 @@ export class ResponsiveWatcher {
         if (!responsiveMode) {
             return;
         }
-
-        // Ensure DPR is up to date
-        this.viewport.updateDpr();
-        this.currentDpr = this.viewport.dpr;
 
         // Set wrapper dimensions based on responsive mode
         if (responsiveMode === "preserve-viewport") {
@@ -132,7 +124,6 @@ export class ResponsiveWatcher {
         });
 
         this.resizeObserver.observe(this.wrapper);
-        this.attachDprWatcher();
     }
 
     stop() {
@@ -140,11 +131,6 @@ export class ResponsiveWatcher {
             this.resizeObserver.unobserve(this.wrapper);
             this.resizeObserver.disconnect();
             this.resizeObserver = undefined;
-        }
-
-        if (this.handleWindowResize) {
-            window.removeEventListener("resize", this.handleWindowResize);
-            this.handleWindowResize = undefined;
         }
     }
 
@@ -264,35 +250,5 @@ export class ResponsiveWatcher {
         // camera must always stay inside its own limits
         minScale = Math.min(minScale, cfg.maxScale, this.camera.scale);
         this.camera.setScaleLimits(minScale, cfg.maxScale);
-    }
-
-    /**
-     * Listen for devicePixelRatio changes (e.g., monitor switch) and rescale canvas.
-     */
-    private attachDprWatcher() {
-        if (typeof window === "undefined") {
-            return;
-        }
-
-        this.handleWindowResize = () => {
-            const prevDpr = this.currentDpr;
-            this.viewport.updateDpr();
-            const nextDpr = this.viewport.dpr;
-
-            if (nextDpr === prevDpr) {
-                return;
-            }
-
-            this.currentDpr = nextDpr;
-            const { width, height } = this.viewport.getSize();
-
-            // Update canvas resolution for new DPR while keeping logical size
-            this.applyCanvasSize(width, height, nextDpr);
-
-            this.onResize?.();
-            this.onRender();
-        };
-
-        window.addEventListener("resize", this.handleWindowResize, { passive: true });
     }
 }

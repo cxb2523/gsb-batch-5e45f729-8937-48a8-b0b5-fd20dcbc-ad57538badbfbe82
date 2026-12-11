@@ -98,3 +98,13 @@ export type OffscreenCanvasFactory<TContext, TCanvas> = (
     width: number,
     height: number,
 ) => { canvas: TCanvas; ctx: TContext } | null;
+
+/**
+ * Releases an offscreen canvas the factory created. Browsers keep an
+ * `OffscreenCanvas`'s backing store (including its GPU memory) alive until
+ * the object is garbage-collected, and a churn of one-off export bitmaps can
+ * outrun that collection; platforms that own an explicit release hook
+ * (@napi-rs/canvas) use it to return the memory immediately. Optional: when
+ * omitted, dropping the reference is the only release available.
+ */
+export type OffscreenCanvasRelease<TCanvas> = (canvas: TCanvas) => void;
