@@ -7,6 +7,8 @@ import { assertNode, createWorkletNode } from "./utils";
 export type BitcrusherNode = CustomAudioWorkletNode & {
   setBits: (newBits: number) => void;
   setNormfreq: (newFreq: number) => void;
+  /** Clear the worklet's persistent sample/hold state without rebuilding. */
+  reset: () => void;
 };
 
 /**
@@ -32,7 +34,14 @@ const createBitcrusherNode = async (
     nodeRef.port.postMessage({ type: "set-normfreq", data: newFreq });
   };
 
-  // Create the node and return it
+  // Explicitly clear all per-channel sample/hold state. Node recreation also
+  // gives a fresh processor + WASM instance; this covers in-place resets.
+  const reset = () => {
+    if (!nodeRef) return;
+    nodeRef.port.postMessage({ type: "reset" });
+  };
+
+  // Create the node and wait for its WASM engine to be ready.
   nodeRef = await createWorkletNode(
     audioCtx,
     BitcrusherWasmPath,
@@ -50,6 +59,7 @@ const createBitcrusherNode = async (
     node: nodeRef,
     setBits,
     setNormfreq,
+    reset,
   } as BitcrusherNode;
 };
 

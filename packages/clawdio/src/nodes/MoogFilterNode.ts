@@ -7,6 +7,8 @@ import { assertNode, createWorkletNode } from "./utils";
 export type MoogNode = CustomAudioWorkletNode & {
   setResonance: (resonance: number) => void;
   setCutoff: (cutoff: number) => void;
+  /** Clear the worklet's filter state without rebuilding the node. */
+  reset: () => void;
 };
 
 /**
@@ -32,7 +34,14 @@ const createMoogNode = async (
     nodeRef.port.postMessage({ type: "set-cutoff", data: newCutoff });
   };
 
-  // Create the node and return it
+  // Explicitly clear all per-channel ladder state. Node recreation also gives
+  // a fresh processor + WASM instance; this covers in-place resets.
+  const reset = () => {
+    if (!nodeRef) return;
+    nodeRef.port.postMessage({ type: "reset" });
+  };
+
+  // Create the node and wait for its WASM engine to be ready.
   nodeRef = await createWorkletNode(
     audioCtx,
     MoogWasmPath,
@@ -50,6 +59,7 @@ const createMoogNode = async (
     node: nodeRef,
     setResonance,
     setCutoff,
+    reset,
   } as MoogNode;
 };
 

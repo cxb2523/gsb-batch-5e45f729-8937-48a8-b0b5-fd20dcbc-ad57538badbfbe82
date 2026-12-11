@@ -2,8 +2,9 @@ import init, { MoogModule } from "clawdio-moog";
 import type {
   AudioWorkletEventMessage,
   AudioWorkletInitWasmEvent,
+  AudioWorkletResetEvent,
 } from "./types";
-import { initWasm } from "./utils";
+import { fillOutputsSilence, initWasm, routeChannels } from "./utils";
 
 export interface MoogEventInitModule
   extends AudioWorkletEventMessage<MoogOptions> {
@@ -21,68 +22,107 @@ export interface MoogEventSetResonance
   data: number;
 }
 
+export type MoogEvent =
+  | AudioWorkletInitWasmEvent
+  | MoogEventInitModule
+  | MoogEventSetCutoff
+  | MoogEventSetResonance
+  | AudioWorkletResetEvent;
+
 export type MoogOptions = {
   cutoff: number;
   resonance: number;
 };
 
+const DEFAULT_CUTOFF = 0.065;
+const DEFAULT_RESONANCE = 3.5;
+
 class MoogWorklet extends AudioWorkletProcessor {
-  worklet: MoogModule | null = null;
-  cutoff = 0.065;
-  resonance = 3.5;
+  engine: MoogModule | null = null;
+
+  // Latest parameter mirror. Rapid messages overwrite the newest value and
+  // the next block consumes exactly that latest snapshot.
+  private latestCutoff = DEFAULT_CUTOFF;
+  private latestResonance = DEFAULT_RESONANCE;
 
   constructor() {
     super();
 
-    this.port.onmessage = (event) => this.onmessage(event.data);
+    this.port.onmessage = (event: MessageEvent) => {
+      this.handleMessage(event.data as MoogEvent);
+    };
   }
 
-  onmessage = (
-    event:
-      | AudioWorkletInitWasmEvent
-      | MoogEventInitModule
-      | MoogEventSetCutoff
-      | MoogEventSetResonance
-  ) => {
-    // Handle loading WASM module
+  private handleMessage(event: MoogEvent): void {
+    // Handle loading WASM module (async; replies `wasm-loaded`).
     initWasm(event as AudioWorkletInitWasmEvent, init, this.port);
 
-    if (event.type === "init-module") {
-      const { cutoff = 0.065, resonance = 3.5 } = event.data;
-      this.worklet = MoogModule.new(cutoff, resonance);
+    switch (event.type) {
+      case "init-module": {
+        const cutoff =
+          typeof event.data?.cutoff === "number" &&
+          Number.isFinite(event.data.cutoff)
+            ? event.data.cutoff
+            : this.latestCutoff;
+        const resonance =
+          typeof event.data?.resonance === "number" &&
+          Number.isFinite(event.data.resonance)
+            ? event.data.resonance
+            : this.latestResonance;
+
+        this.latestCutoff = cutoff;
+        this.latestResonance = resonance;
+
+        // Fresh engine => all ladder state starts at zero. Replacing the
+        // previous instance guarantees a rebuilt node cannot inherit old
+        // filter memory.
+        this.engine = MoogModule.new(cutoff, resonance);
+
+        this.port.postMessage({ type: "processor-ready" });
+        break;
+      }
+
+      case "set-cutoff": {
+        this.latestCutoff = event.data;
+        // Live update into WASM; the Rust side smooths the coefficient per
+        // sample so dragging stays click-free and the next block hears it.
+        this.engine?.set_cutoff(event.data);
+        break;
+      }
+
+      case "set-resonance": {
+        this.latestResonance = event.data;
+        this.engine?.set_resonance(event.data);
+        break;
+      }
+
+      case "reset": {
+        this.engine?.reset();
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  process(
+    inputs: Float32Array[][],
+    outputs: Float32Array[][]
+  ): boolean {
+    const engine = this.engine;
+
+    // WASM is still loading/initializing: emit deterministic silence.
+    if (engine === null) {
+      fillOutputsSilence(outputs);
+      return true;
     }
 
-    // Setters for internal properties (since we can't mutate this directly)
-    if (event.type === "set-cutoff") {
-      this.cutoff = event.data;
-      // @TODO: Update the underylinng module
-    }
-    if (event.type === "set-resonance") {
-      this.resonance = event.data;
-    }
-  };
-
-  process(inputs: Float32Array[][], outputs: Float32Array[][]) {
-    // Check if we have worklet initialized
-    if (this.worklet == null) return true;
-
-    inputs.forEach((channels, channelIndex) => {
-      channels.forEach((inputSamples, sampleIndex) => {
-        // We check again since TS insists (and maybe it changes over course of loop?)
-        if (this.worklet == null) return true;
-
-        // Process samples using Rust WASM module
-        const processing = this.worklet.process(inputSamples);
-
-        // Make sure you loop through each output value and assign it manually
-        // can't just assign a whole array
-        processing.forEach(
-          (val, index) => (outputs[channelIndex][sampleIndex][index] = val)
-        );
-      });
-    });
-
-    // outputs = inputs;
+    // Independent per-channel ladder state, written back to the matching
+    // output planes; each input plane is processed exactly once.
+    routeChannels(inputs, outputs, (channelSlot, inputSamples) =>
+      engine.process_channel(channelSlot, inputSamples)
+    );
 
     return true;
   }

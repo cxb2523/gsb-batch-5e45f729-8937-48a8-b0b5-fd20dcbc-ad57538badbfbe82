@@ -10,12 +10,23 @@ type Props = {
 
 const Moog = ({ resonance = 4, cutoff = 0.1 }: Props) => {
   const nodeRef = useRef<MoogNode | null>(null);
+  // Latest props so the async node creation initializes the engine with the
+  // current values. createMoogNode's positional order is (cutoff, resonance),
+  // matching this component's props.
+  const propsRef = useRef({ resonance, cutoff });
+  propsRef.current = { resonance, cutoff };
   const { audioCtx, addAudioNode, removeAudioNode } = useAudioStore();
 
   const createNode = useCallback(async () => {
-    nodeRef.current = await createMoogNode(audioCtx, 4, 0.1);
+    const initial = propsRef.current;
+    const node = await createMoogNode(
+      audioCtx,
+      initial.cutoff,
+      initial.resonance
+    );
+    nodeRef.current = node;
 
-    addAudioNode("moog", nodeRef.current.node);
+    addAudioNode("moog", node.node);
   }, [addAudioNode, audioCtx]);
 
   useEffect(() => {

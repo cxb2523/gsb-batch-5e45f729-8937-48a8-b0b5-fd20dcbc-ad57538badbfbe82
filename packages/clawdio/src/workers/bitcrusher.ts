@@ -2,8 +2,9 @@ import init, { BitcrusherModule } from "clawdio-bitcrusher";
 import type {
   AudioWorkletEventMessage,
   AudioWorkletInitWasmEvent,
+  AudioWorkletResetEvent,
 } from "./types";
-import { initWasm } from "./utils";
+import { fillOutputsSilence, initWasm, routeChannels } from "./utils";
 
 export interface BitcrusherEventInitModule
   extends AudioWorkletEventMessage<BitcrusherOptions> {
@@ -22,69 +23,114 @@ export interface BitcrusherEventSetNormfreq
   data: number;
 }
 
+export type BitcrusherEvent =
+  | AudioWorkletInitWasmEvent
+  | BitcrusherEventInitModule
+  | BitcrusherEventSetBits
+  | BitcrusherEventSetNormfreq
+  | AudioWorkletResetEvent;
+
 export type BitcrusherOptions = {
   bits: number;
+  /** Normalized sample-and-hold frequency (0..1). Defaults to 0.1. */
+  normfreq?: number;
 };
 
+const DEFAULT_BITS = 4;
+const DEFAULT_NORMFREQ = 0.1;
+
 class BitcrusherWorklet extends AudioWorkletProcessor {
-  worklet: BitcrusherModule | null = null;
-  bits = 4;
-  normfreq = 0.1;
+  engine: BitcrusherModule | null = null;
+
+  // Latest parameter mirror. Message events are dispatched on the worklet
+  // thread between audio quanta, so a rapid burst simply overwrites the
+  // newest value; each processed block snapshots the engine state once.
+  private latestBits = DEFAULT_BITS;
+  private latestNormfreq = DEFAULT_NORMFREQ;
 
   constructor() {
     super();
 
-    this.port.onmessage = (event) => this.onmessage(event.data);
+    this.port.onmessage = (event: MessageEvent) => {
+      this.handleMessage(event.data as BitcrusherEvent);
+    };
   }
 
-  onmessage = (
-    event:
-      | AudioWorkletInitWasmEvent
-      | BitcrusherEventInitModule
-      | BitcrusherEventSetBits
-      | BitcrusherEventSetNormfreq
-  ) => {
-    // Handle loading WASM module
+  private handleMessage(event: BitcrusherEvent): void {
+    // Handle loading WASM module (async; replies `wasm-loaded`).
     initWasm(event as AudioWorkletInitWasmEvent, init, this.port);
 
-    if (event.type === "init-module") {
-      const { bits } = event.data;
-      this.bits = bits;
-      this.worklet = BitcrusherModule.new(bits);
+    switch (event.type) {
+      case "init-module": {
+        const bits =
+          typeof event.data?.bits === "number" && Number.isFinite(event.data.bits)
+            ? event.data.bits
+            : this.latestBits;
+        const normfreq =
+          typeof event.data?.normfreq === "number" &&
+          Number.isFinite(event.data.normfreq)
+            ? event.data.normfreq
+            : this.latestNormfreq;
+
+        this.latestBits = bits;
+        this.latestNormfreq = normfreq;
+
+        // Construct a brand-new Rust engine. The previous instance is
+        // replaced (and dropped) here; node recreation creates a brand-new
+        // processor as well, so no sample/hold state can survive into the new
+        // performance.
+        this.engine = BitcrusherModule.new(bits);
+        this.engine.set_normfreq(normfreq);
+
+        this.port.postMessage({ type: "processor-ready" });
+        break;
+      }
+
+      case "set-bits": {
+        this.latestBits = event.data;
+        // Push the value into the WASM engine immediately. The next audio
+        // block reads it; the block currently being rendered is never
+        // interrupted because messages are handled between quanta.
+        this.engine?.set_bits(event.data);
+        break;
+      }
+
+      case "set-normfreq": {
+        this.latestNormfreq = event.data;
+        this.engine?.set_normfreq(event.data);
+        break;
+      }
+
+      case "reset": {
+        this.engine?.reset();
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  process(
+    inputs: Float32Array[][],
+    outputs: Float32Array[][]
+  ): boolean {
+    const engine = this.engine;
+
+    // WASM is still loading/initializing: emit deterministic silence so the
+    // graph never receives uninitialized host buffers.
+    if (engine === null) {
+      fillOutputsSilence(outputs);
+      return true;
     }
 
-    // Setters for internal properties (since we can't mutate this directly)
-    if (event.type === "set-bits") {
-      this.bits = event.data;
-      // @TODO: Update the underylinng module
-    }
-    if (event.type === "set-normfreq") {
-      this.normfreq = event.data;
-    }
-  };
+    // Route each planar channel through its own persistent Rust state slot
+    // and write the result into the matching output plane.
+    routeChannels(inputs, outputs, (channelSlot, inputSamples) =>
+      engine.process_channel(channelSlot, inputSamples)
+    );
 
-  process(inputs: Float32Array[][], outputs: Float32Array[][]) {
-    // Check if we have worklet initialized
-    if (this.worklet == null) return true;
-
-    inputs.forEach((channels, channelIndex) => {
-      channels.forEach((inputSamples, sampleIndex) => {
-        // We check again since TS insists (and maybe it changes over course of loop?)
-        if (this.worklet == null) return true;
-
-        // Process samples using Rust WASM module
-        const processing = this.worklet.process(inputSamples, this.normfreq);
-
-        // Make sure you loop through each output value and assign it manually
-        // can't just assign a whole array
-        processing.forEach(
-          (val, index) => (outputs[channelIndex][sampleIndex][index] = val)
-        );
-      });
-    });
-
-    // outputs = inputs;
-
+    // Keep the processor alive for the lifetime of the node.
     return true;
   }
 }

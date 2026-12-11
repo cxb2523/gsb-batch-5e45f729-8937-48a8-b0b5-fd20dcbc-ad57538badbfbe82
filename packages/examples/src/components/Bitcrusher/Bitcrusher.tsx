@@ -10,12 +10,22 @@ type Props = {
 
 const Bitcrusher = ({ bits = 4, normfreq = 0.1 }: Props) => {
   const nodeRef = useRef<BitcrusherNode | null>(null);
+  // Latest props so the async node creation initializes the engine with the
+  // current values (the parameter effects below cover later slider changes).
+  const propsRef = useRef({ bits, normfreq });
+  propsRef.current = { bits, normfreq };
   const { audioCtx, addAudioNode, removeAudioNode } = useAudioStore();
 
   const createNode = useCallback(async () => {
-    nodeRef.current = await createBitcrusherNode(audioCtx, 4, 0.1);
+    const initial = propsRef.current;
+    const node = await createBitcrusherNode(
+      audioCtx,
+      initial.bits,
+      initial.normfreq
+    );
+    nodeRef.current = node;
 
-    addAudioNode("bitcrusher", nodeRef.current.node);
+    addAudioNode("bitcrusher", node.node);
   }, [addAudioNode, audioCtx]);
 
   useEffect(() => {

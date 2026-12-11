@@ -56,7 +56,9 @@ const Moog = ({ resonance = 4, cutoff = 0.1 }: Props) => {
   const { audioCtx, addAudioNode, removeAudioNode } = useAudioStore();
 
   const createNode = useCallback(async () => {
-    nodeRef.current = await createMoogNode(audioCtx, 4, 0.1);
+    // createMoogNode(audioCtx, cutoff, resonance); defaults match the props
+    // below (cutoff = 0.1, resonance = 4).
+    nodeRef.current = await createMoogNode(audioCtx, 0.1, 4);
 
     addAudioNode("moog", nodeRef.current.node);
   }, [addAudioNode, audioCtx]);
