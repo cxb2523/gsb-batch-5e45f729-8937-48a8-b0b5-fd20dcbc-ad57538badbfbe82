@@ -127,6 +127,21 @@ export const useMixerStore = defineStore('mixer', () => {
     setBusCompressor(!isBusCompressorActive.value)
   }
 
+  /** Hot-updates the output limiter ceiling; applied by the worklet on the next rendered sample. */
+  function setProtectionCeilingDb(decibels: number): void {
+    getEngine()?.effectsRack.setProtectionCeilingDb(decibels)
+  }
+
+  /** Hot-updates the output limiter release time constant. */
+  function setProtectionReleaseMs(milliseconds: number): void {
+    getEngine()?.effectsRack.setProtectionReleaseMs(milliseconds)
+  }
+
+  /** Clears limiter gain-reduction and fault statistics without changing audio parameters. */
+  function resetProtectionTelemetry(): void {
+    getEngine()?.effectsRack.resetProtectionTelemetry()
+  }
+
   function setMacro(name: keyof AudioMacros, value: number): void {
     const engine = getEngine()
     switch (name) {
@@ -283,6 +298,8 @@ export const useMixerStore = defineStore('mixer', () => {
     setMacro('chordDelaySend', 0.0)
     setMacro('chordChorusSend', 0.05)
     setMacro('chordReverbSend', 0.3)
+    // Protection statistics must not survive a settings reset into the next display window.
+    resetProtectionTelemetry()
   }
 
   return {
@@ -306,6 +323,9 @@ export const useMixerStore = defineStore('mixer', () => {
     toggleSolo,
     setBusCompressor,
     toggleBusCompressor,
+    setProtectionCeilingDb,
+    setProtectionReleaseMs,
+    resetProtectionTelemetry,
     setMacro,
     applyDefaultMacros,
     applyPreviewControls,

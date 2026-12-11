@@ -147,6 +147,114 @@ describe('MasterOutput protection runtime', () => {
     output.dispose()
   })
 
+  it('hot-updates ceiling and release through the worklet and clamps the values', async () => {
+    const output = new MasterOutput()
+    await output.initialize(createContext())
+    const node = workletInstances[0]
+    node.port.postMessage.mockClear()
+
+    output.setCeilingDb(-12)
+    expect(output.getCeilingDb()).toBe(-12)
+    expect(node.port.postMessage).toHaveBeenLastCalledWith({ type: 'config', ceilingDb: -12, releaseMs: 80 })
+
+    output.setReleaseMs(250)
+    expect(node.port.postMessage).toHaveBeenLastCalledWith({ type: 'config', ceilingDb: -12, releaseMs: 250 })
+
+    // Out-of-range values are clamped before they ever reach the worklet.
+    output.setCeilingDb(-80)
+    expect(output.getCeilingDb()).toBe(-24)
+    output.setCeilingDb(6)
+    expect(output.getCeilingDb()).toBe(0)
+    output.setReleaseMs(5)
+    expect(node.port.postMessage).toHaveBeenLastCalledWith({ type: 'config', ceilingDb: 0, releaseMs: 10 })
+
+    output.dispose()
+  })
+
+  it('updates the fallback clip curve when the ceiling changes without a worklet', async () => {
+    const output = new MasterOutput()
+    const context = createContext({ failModule: true })
+    await output.initialize(context)
+    expect(output.getStatus()).toBe('fallback')
+
+    output.setCeilingDb(-12)
+    expect(output.getCeilingDb()).toBe(-12)
+    const clip = (context.createWaveShaper as ReturnType<typeof vi.fn>).mock.results[0].value as {
+      curve: Float32Array
+    }
+    for (const value of clip.curve) {
+      expect(Math.abs(value)).toBeLessThanOrEqual(decibelsToGain(-12) + 1e-9)
+    }
+
+    output.dispose()
+  })
+
+  it('sends a reset message and clears the main-thread mirror on telemetry reset', async () => {
+    const output = new MasterOutput()
+    await output.initialize(createContext())
+    const node = workletInstances[0]
+
+    node.port.onmessage?.({
+      data: {
+        type: 'telemetry',
+        gainReductionDb: 4,
+        maxGainReductionDb: 9,
+        sanitizedSamples: 2,
+        latencySamples: 96,
+        postProtection: {
+          leftPeakDb: -1,
+          rightPeakDb: -1,
+          leftRmsDb: -12,
+          rightRmsDb: -12,
+          overloadSamples: 0,
+          nonFiniteSamples: 0,
+          frames: 2048
+        }
+      }
+    } as MessageEvent<LimiterTelemetryMessage>)
+    expect(output.getSnapshot().maxGainReductionDb).toBe(9)
+
+    output.resetTelemetry()
+    expect(node.port.postMessage).toHaveBeenLastCalledWith({ type: 'reset' })
+    expect(output.getGainReductionDb()).toBe(0)
+    expect(output.getSnapshot().maxGainReductionDb).toBe(0)
+    expect(output.getSnapshot().sanitizedSamples).toBe(0)
+    expect(output.getSnapshot().postProtection).toBeNull()
+
+    output.dispose()
+  })
+
+  it('mirrors the worklet lifetime maximum instead of accumulating a never-decreasing max', async () => {
+    const output = new MasterOutput()
+    await output.initialize(createContext())
+    const node = workletInstances[0]
+
+    const telemetry = (maxGainReductionDb: number): LimiterTelemetryMessage => ({
+      type: 'telemetry',
+      gainReductionDb: 1,
+      maxGainReductionDb,
+      sanitizedSamples: 0,
+      latencySamples: 96,
+      postProtection: {
+        leftPeakDb: -1,
+        rightPeakDb: -1,
+        leftRmsDb: -12,
+        rightRmsDb: -12,
+        overloadSamples: 0,
+        nonFiniteSamples: 0,
+        frames: 2048
+      }
+    })
+
+    node.port.onmessage?.({ data: telemetry(8) } as MessageEvent<LimiterTelemetryMessage>)
+    expect(output.getSnapshot().maxGainReductionDb).toBe(8)
+    // After a worklet-side reset the lifetime counter restarts; the main thread must follow it.
+    node.port.onmessage?.({ data: telemetry(2) } as MessageEvent<LimiterTelemetryMessage>)
+    expect(output.getSnapshot().maxGainReductionDb).toBe(2)
+
+    output.dispose()
+  })
+
   it('marks a visible bounded fallback when the worklet cannot load', async () => {
     const output = new MasterOutput()
     const context = createContext({ failModule: true })
@@ -169,7 +277,6 @@ describe('MasterOutput protection runtime', () => {
 
     output.dispose()
   })
-
   it('flags failure instead of silently passing audio when even the fallback is impossible', async () => {
     const output = new MasterOutput()
     const context = createContext({ failModule: true, usableFallback: false })

@@ -29,6 +29,24 @@ export function createStereoMeterMeasurements(): StereoMeterMeasurements {
   }
 }
 
+/**
+ * Restores a measurement accumulator to its initial values in place. Hot audio paths (worklet
+ * telemetry windows) use this instead of reallocating a fresh object every report interval, so
+ * repeated parameter changes and long playback sessions do not generate per-window garbage.
+ */
+export function resetStereoMeterMeasurements(measurements: StereoMeterMeasurements): StereoMeterMeasurements {
+  measurements.left.peak = 0
+  measurements.left.rms = 0
+  measurements.left.overloadSamples = 0
+  measurements.left.nonFiniteSamples = 0
+  measurements.right.peak = 0
+  measurements.right.rms = 0
+  measurements.right.overloadSamples = 0
+  measurements.right.nonFiniteSamples = 0
+  measurements.frames = 0
+  return measurements
+}
+
 function accumulateChannel(samples: Float32Array | undefined, channel: StereoChannelMeasurements): number {
   if (!samples) return 0
   for (const sample of samples) {

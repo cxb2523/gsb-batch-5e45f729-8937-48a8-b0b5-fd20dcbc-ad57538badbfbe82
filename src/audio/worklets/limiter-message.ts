@@ -8,7 +8,16 @@ export interface LimiterConfigMessage {
   releaseMs: number
 }
 
-export type LimiterInboundMessage = LimiterConfigMessage
+/**
+ * Clears the worklet-side protection statistics and meter window without changing any audio
+ * parameter or processing state. Sent when the protection chain is reset so the next telemetry
+ * frame cannot carry gain-reduction or sanitized-sample residue from a previous run.
+ */
+export interface LimiterResetMessage {
+  type: 'reset'
+}
+
+export type LimiterInboundMessage = LimiterConfigMessage | LimiterResetMessage
 
 export interface LimiterTelemetryMessage {
   type: 'telemetry'

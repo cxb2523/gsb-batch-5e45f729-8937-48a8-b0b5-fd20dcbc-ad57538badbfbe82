@@ -1,6 +1,7 @@
 import {
   accumulateStereoSamples,
   createStereoMeterMeasurements,
+  resetStereoMeterMeasurements,
   toStereoMeterReading
 } from '../../core/audio-analysis/stereo-metering'
 import { PeakLimiter } from '../../core/audio-dsp/peak-limiter'
@@ -14,17 +15,26 @@ declare function registerProcessor(name: string, processor: typeof AudioWorkletP
 declare const sampleRate: number
 
 class PeakLimiterProcessor extends AudioWorkletProcessor {
-  private limiter = new PeakLimiter({ sampleRate })
+  private readonly limiter = new PeakLimiter({ sampleRate })
+  // Allocated once and reset in place at every report boundary: no per-window allocation.
   private measurements = createStereoMeterMeasurements()
   private framesSinceReport = 0
+  private readonly reportInterval = Math.max(1, Math.floor(sampleRate / 25))
 
   constructor() {
     super()
     this.port.onmessage = (event: MessageEvent<LimiterInboundMessage>) => {
       const message = event.data
       if (message?.type === 'config') {
+        // Both setters are plain scalar updates: they take effect on the next process() sample,
+        // with no queuing delay beyond the message hop and no per-sample allocation.
         this.limiter.setCeilingDb(message.ceilingDb)
         this.limiter.setReleaseMs(message.releaseMs)
+      } else if (message?.type === 'reset') {
+        // Drop every statistic from the previous run but keep the audio path running untouched.
+        this.limiter.resetTelemetry()
+        resetStereoMeterMeasurements(this.measurements)
+        this.framesSinceReport = 0
       }
     }
   }
@@ -46,7 +56,7 @@ class PeakLimiterProcessor extends AudioWorkletProcessor {
 
     accumulateStereoSamples(this.measurements, outputLeft, outputRight)
     this.framesSinceReport += frameCount
-    if (this.framesSinceReport >= sampleRate / 25) {
+    if (this.framesSinceReport >= this.reportInterval) {
       const report = this.limiter.getReport()
       const message: LimiterTelemetryMessage = {
         type: 'telemetry',
@@ -58,7 +68,8 @@ class PeakLimiterProcessor extends AudioWorkletProcessor {
       }
       this.port.postMessage(message)
       this.limiter.resetReport()
-      this.measurements = createStereoMeterMeasurements()
+      // Reuse the preallocated accumulator: telemetry must not allocate per report window.
+      resetStereoMeterMeasurements(this.measurements)
       this.framesSinceReport = 0
     }
     return true

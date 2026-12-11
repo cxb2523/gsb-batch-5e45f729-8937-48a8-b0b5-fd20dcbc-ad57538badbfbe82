@@ -119,6 +119,21 @@ export class MasterBus {
     return this.masterOutput.getSnapshot()
   }
 
+  /** Hot-updates the protection ceiling; a lowered ceiling is enforced from the next sample. */
+  setProtectionCeilingDb(decibels: number): void {
+    this.masterOutput.setCeilingDb(decibels)
+  }
+
+  /** Hot-updates the protection release time constant; recovery converges at the new value. */
+  setProtectionReleaseMs(milliseconds: number): void {
+    this.masterOutput.setReleaseMs(milliseconds)
+  }
+
+  /** Clears worklet- and main-thread protection statistics without altering the audio path. */
+  resetProtectionTelemetry(): void {
+    this.masterOutput.resetTelemetry()
+  }
+
   getLatencySeconds(): number {
     return this.masterOutput.getLatencySeconds()
   }

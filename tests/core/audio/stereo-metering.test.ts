@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   accumulateStereoSamples,
   createStereoMeterMeasurements,
+  resetStereoMeterMeasurements,
   toStereoMeterReading
 } from '@/core/audio-analysis/stereo-metering'
 
@@ -35,5 +36,24 @@ describe('stereo metering', () => {
     expect(reading.leftRmsDb).toBe(-Infinity)
     expect(reading.overloadSamples).toBe(1)
     expect(reading.nonFiniteSamples).toBe(1)
+  })
+
+  it('resets accumulators in place so hot telemetry windows allocate nothing', () => {
+    const measurements = createStereoMeterMeasurements()
+    accumulateStereoSamples(measurements, new Float32Array([0.5, 1.25]), new Float32Array([1, Number.NaN]))
+
+    const returned = resetStereoMeterMeasurements(measurements)
+    expect(returned).toBe(measurements)
+    const reading = toStereoMeterReading(measurements)
+    expect(reading.leftPeakDb).toBe(-Infinity)
+    expect(reading.rightPeakDb).toBe(-Infinity)
+    expect(reading.leftRmsDb).toBe(-Infinity)
+    expect(reading.overloadSamples).toBe(0)
+    expect(reading.nonFiniteSamples).toBe(0)
+    expect(reading.frames).toBe(0)
+
+    // The reused accumulator behaves like a fresh one after the reset.
+    accumulateStereoSamples(measurements, new Float32Array([0.5]), new Float32Array([0.5]))
+    expect(toStereoMeterReading(measurements).leftPeakDb).toBeCloseTo(-6.0206, 3)
   })
 })

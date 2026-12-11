@@ -79,7 +79,13 @@ export interface PeakLimiterReport {
  *   immediately, so the gain is already reduced before an overload reaches the output. There is
  *   no soft attack stage, therefore the ceiling cannot be overshot.
  * - Release: one-pole recovery toward unity with time constant `releaseMs`, clamped by the same
- *   sliding minimum so recovery never re-exposes an overload.
+ *   sliding minimum so recovery never re-exposes an overload. The coefficient is swapped on
+ *   `setReleaseMs`, so recovery converges at the newly requested time constant immediately.
+ * - Hot ceiling changes: lowering the ceiling takes effect on the next sample. In addition to the
+ *   lookahead window, every delayed sample leaving the delay line is re-checked against the
+ *   ceiling currently in force, so entries buffered under an older, higher ceiling can never
+ *   overshoot a freshly lowered one. Raising the ceiling ramps smoothly (20 ms) and can never
+ *   overshoot because the ramp only moves toward a looser bound.
  * - Latency: exactly `lookaheadMs` of preallocated delay, reported in samples and milliseconds.
  * - Faults: non-finite input samples are replaced with silence and counted.
  */
@@ -182,6 +188,18 @@ export class PeakLimiter {
     this.reportOutputPeak = 0
   }
 
+  /**
+   * Clears every telemetry accumulator (windowed and lifetime reduction, sanitized-sample
+   * counter) without touching the delay line, gain follower or parameter state. Used when the
+   * protection chain is reset so stale statistics from a previous run cannot pollute the next
+   * display window. Allocation-free: only scalar fields are overwritten.
+   */
+  resetTelemetry(): void {
+    this.resetReport()
+    this.overallMinGain = 1
+    this.sanitizedSamples = 0
+  }
+
   getReport(): PeakLimiterReport {
     return {
       gainReductionDb: Math.max(0, -gainToDecibels(this.reportMinGain)),
@@ -263,8 +281,16 @@ export class PeakLimiter {
         this.writeIndex = (this.writeIndex + 1) % this.delayCapacity
       }
 
-      let outSampleLeft = delayedLeft * this.smoothedGain
-      let outSampleRight = delayedRight * this.smoothedGain
+      // Re-guard the sample leaving the delay line against the ceiling currently in force. The
+      // lookahead window only covers gains computed after the latest parameter change; this cap
+      // bounds entries buffered under an older, higher ceiling so a lowered ceiling is enforced
+      // immediately instead of waiting up to `lookaheadMs` for the delay line to drain.
+      const delayedPeak = Math.max(Math.abs(delayedLeft), Math.abs(delayedRight))
+      const ceilingGuard = delayedPeak > ceiling && delayedPeak > 0 ? ceiling / delayedPeak : 1
+      const appliedGain = Math.min(this.smoothedGain, ceilingGuard)
+
+      let outSampleLeft = delayedLeft * appliedGain
+      let outSampleRight = delayedRight * appliedGain
       if (!Number.isFinite(outSampleLeft)) {
         outSampleLeft = 0
         this.sanitizedSamples += 1
@@ -279,8 +305,8 @@ export class PeakLimiter {
 
       const magnitude = Math.max(Math.abs(outSampleLeft), Math.abs(outSampleRight))
       if (magnitude > this.reportOutputPeak) this.reportOutputPeak = magnitude
-      if (this.smoothedGain < this.reportMinGain) this.reportMinGain = this.smoothedGain
-      if (this.smoothedGain < this.overallMinGain) this.overallMinGain = this.smoothedGain
+      if (appliedGain < this.reportMinGain) this.reportMinGain = appliedGain
+      if (appliedGain < this.overallMinGain) this.overallMinGain = appliedGain
       this.sampleIndex += 1
     }
   }

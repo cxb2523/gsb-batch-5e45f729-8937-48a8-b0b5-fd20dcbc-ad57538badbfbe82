@@ -2,6 +2,7 @@ import * as Tone from 'tone'
 import limiterProcessorUrl from '../worklets/limiter-processor.ts?worker&url'
 import {
   LIMITER_PROCESSOR_NAME,
+  type LimiterConfigMessage,
   type LimiterInboundMessage,
   type LimiterTelemetryMessage
 } from '../worklets/limiter-message'
@@ -53,7 +54,7 @@ export class MasterOutput {
   readonly input: Tone.Gain
   readonly output: Tone.Gain
 
-  private readonly ceilingDb: number
+  private ceilingDb: number
   private readonly lookaheadMs: number
   private releaseMs: number
 
@@ -103,12 +104,7 @@ export class MasterOutput {
         ? createNode(LIMITER_PROCESSOR_NAME, nodeOptions)
         : new AudioWorkletNode(context, LIMITER_PROCESSOR_NAME, nodeOptions)
       node.port.onmessage = (event: MessageEvent<LimiterTelemetryMessage>) => this.handleMessage(event.data)
-      const config: LimiterInboundMessage = {
-        type: 'config',
-        ceilingDb: this.ceilingDb,
-        releaseMs: this.releaseMs
-      }
-      node.port.postMessage(config)
+      this.sendConfig(node)
 
       this.input.disconnect(this.output)
       this.input.connect(node as unknown as Tone.ToneAudioNode)
@@ -139,16 +135,32 @@ export class MasterOutput {
     return this.ceilingDb
   }
 
+  /**
+   * Hot-updates the brickwall ceiling while audio is running. The worklet applies a lowered
+   * ceiling on the next rendered sample (including samples already buffered in its lookahead
+   * delay); a raised ceiling ramps smoothly without an overshoot. A queued config message keeps
+   * both parameters together so an out-of-order pair can never desynchronize them.
+   */
+  setCeilingDb(decibels: number): void {
+    this.ceilingDb = clampLimiterCeilingDb(decibels)
+    if (this.limiterNode) this.sendConfig(this.limiterNode)
+    if (this.fallbackClip) {
+      this.fallbackClip.curve = createCeilingClipCurve(decibelsToGain(this.ceilingDb))
+    }
+  }
+
   setReleaseMs(milliseconds: number): void {
     this.releaseMs = clampLimiterReleaseMs(milliseconds)
-    if (this.limiterNode) {
-      const config: LimiterInboundMessage = {
-        type: 'config',
-        ceilingDb: this.ceilingDb,
-        releaseMs: this.releaseMs
-      }
-      this.limiterNode.port.postMessage(config)
+    if (this.limiterNode) this.sendConfig(this.limiterNode)
+  }
+
+  private sendConfig(node: AudioWorkletNode): void {
+    const config: LimiterConfigMessage = {
+      type: 'config',
+      ceilingDb: this.ceilingDb,
+      releaseMs: this.releaseMs
     }
+    node.port.postMessage(config)
   }
 
   getLatencySeconds(): number {
@@ -174,7 +186,16 @@ export class MasterOutput {
     }
   }
 
+  /**
+   * Clears protection statistics on both sides of the message boundary. The worklet side is
+   * told to drop its windowed/lifetime gain-reduction minima, sanitized counter and meter window
+   * in place (no audio-state change), and the main-thread mirror is cleared so a previous run
+   * cannot leak into the next display frame.
+   */
   resetTelemetry(): void {
+    if (this.limiterNode) {
+      this.limiterNode.port.postMessage({ type: 'reset' } satisfies LimiterInboundMessage)
+    }
     this.gainReductionDb = 0
     this.maxGainReductionDb = 0
     this.sanitizedSamples = 0
@@ -217,7 +238,10 @@ export class MasterOutput {
   private handleMessage(message: LimiterTelemetryMessage): void {
     if (message?.type !== 'telemetry') return
     this.gainReductionDb = message.gainReductionDb
-    this.maxGainReductionDb = Math.max(this.maxGainReductionDb, message.maxGainReductionDb)
+    // Mirror the worklet's lifetime maximum verbatim. The worklet owns the accumulator and
+    // restarts it on a `reset` message; taking a main-thread max here would never decrease and
+    // would therefore keep showing stale reduction long after a chain reset.
+    this.maxGainReductionDb = message.maxGainReductionDb
     this.sanitizedSamples = message.sanitizedSamples
     this.latencySamples = message.latencySamples
     this.postProtection = message.postProtection

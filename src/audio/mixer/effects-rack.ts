@@ -120,6 +120,21 @@ export class EffectsRack {
     return this.masterBus.getProtectionSnapshot()
   }
 
+  /** Hot-updates the limiter ceiling while playback is running. */
+  setProtectionCeilingDb(decibels: number): void {
+    this.masterBus.setProtectionCeilingDb(decibels)
+  }
+
+  /** Hot-updates the limiter release time while playback is running. */
+  setProtectionReleaseMs(milliseconds: number): void {
+    this.masterBus.setProtectionReleaseMs(milliseconds)
+  }
+
+  /** Resets limiter telemetry on both thread sides without touching audio state. */
+  resetProtectionTelemetry(): void {
+    this.masterBus.resetProtectionTelemetry()
+  }
+
   getOutputLatencySeconds(): number {
     return this.masterBus.getLatencySeconds()
   }
