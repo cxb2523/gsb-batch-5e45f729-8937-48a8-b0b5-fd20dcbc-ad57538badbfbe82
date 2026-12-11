@@ -8,6 +8,7 @@ import random
 import shutil
 import subprocess
 import threading
+import time
 
 from PySide6.QtCore import QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QFontMetrics, QPainter
@@ -27,35 +28,174 @@ from .widgets import IconButton
 
 PATH_ROLE = Qt.UserRole
 DURATION_ROLE = Qt.UserRole + 1
+ENTRY_ROLE = Qt.UserRole + 2
 ROW_H = 22
 HEADER_H = 26
 FOOTER_H = 27
 
 
+class _DurationOutcome:
+    """A probe result tagged with the playlist entry it was requested for."""
+
+    __slots__ = ("entry_id", "path", "duration")
+
+    def __init__(self, entry_id: int | None, path: str, duration: float | None):
+        self.entry_id = entry_id
+        self.path = path
+        self.duration = duration
+
+
+class _TokenRegistry:
+    """Entry ids that currently belong to the list (GUI thread writes, worker reads)."""
+
+    def __init__(self):
+        self._tokens: set[int] = set()
+        self._lock = threading.Lock()
+
+    def add(self, token: int) -> None:
+        with self._lock:
+            self._tokens.add(token)
+
+    def discard(self, token: int | None) -> None:
+        if token is None:
+            return
+        with self._lock:
+            self._tokens.discard(token)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._tokens.clear()
+
+    def alive(self, token: int | None) -> bool:
+        if token is None:
+            return True  # untagged legacy jobs are always processed
+        with self._lock:
+            return token in self._tokens
+
+
 class _DurationProber(threading.Thread):
-    """Fills in durations with ffprobe in the background (skipped when ffprobe is missing)."""
+    """Serial ffprobe worker that fills durations in the background.
 
-    def __init__(self, callback):
-        super().__init__(daemon=True)
+    Jobs are ``(entry_id, path)`` tickets. Every outcome carries the entry id it
+    was requested for, so the panel can apply it only to the exact entry that is
+    still present. Tickets whose entry was removed or whose list was replaced are
+    skipped at dequeue (no ffprobe is spawned for stale work). ``stop`` drains the
+    pending queue and kills the probe in flight so the thread exits promptly when
+    the panel or the application shuts down.
+    """
+
+    PROBE_TIMEOUT = 20.0
+
+    def __init__(self, on_result, is_live=None):
+        super().__init__(daemon=True, name="samovar-duration-prober")
         self.jobs: queue.Queue = queue.Queue()
-        self.callback = callback
+        self._on_result = on_result
+        self._is_live = is_live
         self.ffprobe = shutil.which("ffprobe")
+        self._stop_event = threading.Event()
+        self._proc: subprocess.Popen | None = None
+        self._proc_lock = threading.Lock()
 
-    def run(self):
+    def request(self, entry_id: int, path: str) -> None:
+        self.jobs.put((entry_id, path))
+
+    def drain(self) -> None:
+        """Drop all queued tickets (used when the whole list is replaced)."""
+        try:
+            while True:
+                self.jobs.get_nowait()
+        except queue.Empty:
+            pass
+
+    def stop(self, timeout: float = 5.0) -> None:
+        """Ask the worker to stop and wait for it.
+
+        Pending tickets are discarded and the probe currently running is killed so the
+        worker never outlives the panel/window. The kill/join loop also covers the
+        narrow window where the worker has dequeued a ticket but not yet registered
+        its child process.
+        """
+        self._stop_event.set()
+        self.drain()
+        self.jobs.put(None)
+        deadline = time.monotonic() + timeout
+        while self.is_alive() and time.monotonic() < deadline:
+            with self._proc_lock:
+                proc = self._proc
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()  # unblock the worker's communicate() immediately
+                except OSError:
+                    pass
+            remaining = max(0.0, deadline - time.monotonic())
+            self.join(min(0.2, remaining))
+        if self.is_alive():  # last-resort kill for the registration race above
+            with self._proc_lock:
+                proc = self._proc
+            if proc is not None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            self.join(1.0)
+
+    def run(self) -> None:
         while True:
-            path = self.jobs.get()
-            if path is None:
+            job = self.jobs.get()
+            if job is None:
+                return
+            if self._stop_event.is_set():
+                return
+            if isinstance(job, str):  # back-compat with raw path jobs
+                entry_id, path = None, job
+            else:
+                entry_id, path = job
+            if self._is_live is not None and not self._is_live(entry_id):
+                continue  # entry removed/cleared/replaced: never probe stale work
+            duration = None
+            try:
+                duration = self._probe(path)
+            except Exception:
+                duration = None  # unreadable/failed files stay duration-less
+            if self._stop_event.is_set():
                 return
             try:
-                out = subprocess.run(
-                    [self.ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                ).stdout.strip()
-                self.callback(path, float(out))
+                self._on_result(_DurationOutcome(entry_id, path, duration))
             except Exception:
-                continue
+                pass
+
+    def _probe(self, path: str) -> float:
+        proc = subprocess.Popen(
+            [self.ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            text=True,
+        )
+        with self._proc_lock:
+            self._proc = proc
+        watchdog = threading.Timer(self.PROBE_TIMEOUT, self._kill_proc, args=(proc,))
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            stdout, _stderr = proc.communicate()
+        finally:
+            watchdog.cancel()
+            watchdog.join(timeout=1.0)  # reap the transient watchdog thread
+            with self._proc_lock:
+                if self._proc is proc:
+                    self._proc = None
+        if proc.returncode != 0:
+            raise RuntimeError("ffprobe failed for %s" % path)
+        return float(stdout.strip())
+
+    @staticmethod
+    def _kill_proc(proc: subprocess.Popen) -> None:
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except OSError:
+            pass
 
 
 class _Delegate(QStyledItemDelegate):
@@ -175,10 +315,13 @@ class PlaylistPanel(QWidget):
     shuffleClicked = Signal()
     changed = Signal()
     _durationReady = Signal(str, float)
+    _durationResolved = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.current_item: QListWidgetItem | None = None
+        self._entry_seq = 0
+        self._entry_tokens = _TokenRegistry()
         self.view = _List(self)
         self.view.setItemDelegate(_Delegate(self))
         self.view.setFrameShape(QListWidget.NoFrame)
@@ -209,7 +352,8 @@ class PlaylistPanel(QWidget):
         self.shuffle_btn.clicked.connect(self.shuffleClicked)
         self.repeat_mode = "off"
         self._durationReady.connect(self._set_duration)
-        self._prober = _DurationProber(self._durationReady.emit)
+        self._durationResolved.connect(self._apply_duration_outcome)
+        self._prober = _DurationProber(self._durationResolved.emit, self._entry_tokens.alive)
         if self._prober.ffprobe:
             self._prober.start()
 
@@ -269,16 +413,41 @@ class PlaylistPanel(QWidget):
     def current_row(self) -> int:
         return self.view.row(self.current_item) if self.current_item is not None else -1
 
+    def _next_entry_id(self) -> int:
+        self._entry_seq += 1
+        return self._entry_seq
+
+    def _request_duration(self, entry_id: int, path: str) -> None:
+        """Queue a probe bound to this exact entry; no-op without a prober/for URLs."""
+        if not (self._prober.ffprobe and not is_url(path)):
+            return
+        request = getattr(self._prober, "request", None)
+        if callable(request):
+            request(entry_id, path)
+        else:  # compatibility with prober doubles exposing the raw jobs queue
+            self._prober.jobs.put(path)
+
+    def _drain_prober(self) -> None:
+        drain = getattr(self._prober, "drain", None)
+        if callable(drain):
+            drain()
+
     def _make_item(self, path: str) -> QListWidgetItem:
         item = QListWidgetItem(title_of(path))
+        entry_id = self._next_entry_id()
         item.setData(PATH_ROLE, path)
+        item.setData(ENTRY_ROLE, entry_id)
         item.setToolTip(path)
-        if self._prober.ffprobe and not is_url(path):
-            self._prober.jobs.put(path)
+        self._entry_tokens.add(entry_id)
+        self._request_duration(entry_id, path)
         return item
 
     def set_items(self, paths: list[str]):
         self.view.clear()
+        # The old generation is gone: invalidate every ticket and drop queued probes so
+        # late results from the previous list can never reach the freshly built entries.
+        self._entry_tokens.clear()
+        self._drain_prober()
         self.current_item = None
         for path in paths:
             self.view.addItem(self._make_item(path))
@@ -297,6 +466,23 @@ class PlaylistPanel(QWidget):
             self.view.scrollToItem(self.current_item)
         self.view.viewport().update()
 
+    def _apply_duration_outcome(self, outcome: _DurationOutcome) -> None:
+        """Apply a tagged probe result only to the still-present entry it belongs to."""
+        entry_id, path, duration = outcome.entry_id, outcome.path, outcome.duration
+        if entry_id is None:
+            self._set_duration(path, duration)  # untagged legacy result
+            return
+        if not self._entry_tokens.alive(entry_id):
+            return  # the entry was removed/cleared/replaced before this result arrived
+        for i in range(self.view.count()):
+            item = self.view.item(i)
+            if item.data(ENTRY_ROLE) != entry_id:
+                continue
+            if duration and item.data(PATH_ROLE) == path and not item.data(DURATION_ROLE):
+                item.setData(DURATION_ROLE, float(duration))
+                self.update()  # header total converges as results land
+            return
+
     def _set_duration(self, path: str, duration: float):
         for i in range(self.view.count()):
             item = self.view.item(i)
@@ -312,39 +498,53 @@ class PlaylistPanel(QWidget):
         for item in self.view.selectedItems():
             if item is self.current_item:
                 self.current_item = None
+            entry_id = item.data(ENTRY_ROLE)
             self.view.takeItem(self.view.row(item))
+            self._entry_tokens.discard(entry_id)
         self._refresh()
 
     def clear(self):
         self.view.clear()
+        self._entry_tokens.clear()
+        self._drain_prober()
         self.current_item = None
         self._refresh()
 
     def sort_by(self, key: str):
+        # Keep the entry token across the rebuild so in-flight probe results still
+        # land on the same logical entry after reordering.
         entries = [
-            (self.view.item(i).data(PATH_ROLE), self.view.item(i).data(DURATION_ROLE)) for i in range(self.view.count())
+            (
+                self.view.item(i).data(ENTRY_ROLE),
+                self.view.item(i).data(PATH_ROLE),
+                self.view.item(i).data(DURATION_ROLE),
+            )
+            for i in range(self.view.count())
         ]
-        current = self.current_item.data(PATH_ROLE) if self.current_item is not None else None
+        current_token = self.current_item.data(ENTRY_ROLE) if self.current_item is not None else None
+        current_path = self.current_item.data(PATH_ROLE) if self.current_item is not None else None
         if key == "name":
-            entries.sort(key=lambda e: natural_key(title_of(e[0])))
+            entries.sort(key=lambda e: natural_key(title_of(e[1])))
         elif key == "path":
-            entries.sort(key=lambda e: natural_key(e[0]))
+            entries.sort(key=lambda e: natural_key(e[1]))
         elif key == "duration":
-            entries.sort(key=lambda e: e[1] or 0)
+            entries.sort(key=lambda e: e[2] or 0)
         elif key == "reverse":
             entries.reverse()
         elif key == "random":
             random.shuffle(entries)
         self.view.clear()
         self.current_item = None
-        for path, duration in entries:
+        for token, path, duration in entries:
             item = QListWidgetItem(title_of(path))
             item.setData(PATH_ROLE, path)
+            if token is not None:
+                item.setData(ENTRY_ROLE, token)
             item.setToolTip(path)
             if duration:
                 item.setData(DURATION_ROLE, duration)
             self.view.addItem(item)
-            if path == current and self.current_item is None:
+            if self.current_item is None and ((token is not None and token == current_token) or path == current_path):
                 self.current_item = item
         self._refresh()
 
@@ -411,10 +611,12 @@ class PlaylistPanel(QWidget):
 
     def _remove_missing(self):
         for i in reversed(range(self.view.count())):
-            path = self.view.item(i).data(PATH_ROLE)
+            item = self.view.item(i)
+            path = item.data(PATH_ROLE)
             if not is_url(path) and not os.path.exists(path):
-                if self.view.item(i) is self.current_item:
+                if item is self.current_item:
                     self.current_item = None
+                self._entry_tokens.discard(item.data(ENTRY_ROLE))
                 self.view.takeItem(i)
         self._refresh()
 
@@ -422,10 +624,12 @@ class PlaylistPanel(QWidget):
         seen = set()
         i = 0
         while i < self.view.count():
-            path = self.view.item(i).data(PATH_ROLE)
+            item = self.view.item(i)
+            path = item.data(PATH_ROLE)
             if path in seen:
-                if self.view.item(i) is self.current_item:
+                if item is self.current_item:
                     self.current_item = None
+                self._entry_tokens.discard(item.data(ENTRY_ROLE))
                 self.view.takeItem(i)
             else:
                 seen.add(path)
@@ -477,5 +681,15 @@ class PlaylistPanel(QWidget):
             QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(path)))
 
     def shutdown(self):
-        if self._prober.is_alive():
-            self._prober.jobs.put(None)
+        """Stop background probing and release the worker thread promptly."""
+        self._entry_tokens.clear()
+        prober = self._prober
+        stop = getattr(prober, "stop", None)
+        if callable(stop):
+            stop()
+            return
+        # Compatibility with a prober double implementing only the original contract.
+        if getattr(prober, "is_alive", lambda: False)():
+            jobs = getattr(prober, "jobs", None)
+            if jobs is not None:
+                jobs.put(None)
