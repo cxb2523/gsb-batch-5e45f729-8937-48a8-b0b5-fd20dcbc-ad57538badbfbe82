@@ -10,6 +10,7 @@ import {
   lastPosition,
   planFlight,
   route,
+  samePage,
   view,
   type Covers,
   type Direction,
@@ -264,6 +265,19 @@ function isOutside(page: PageRef | null): boolean {
   return page?.kind === "cover" && page.face === "outside";
 }
 
+/** A run of a committed turn from its current progress to flat on one side. */
+interface Settle {
+  /** 1 lands on the destination; 0 puts the sheet back where it began. */
+  target: 0 | 1;
+  /** Progress and tilt when this run home began. */
+  from: number;
+  tilt: number;
+  started: number;
+  duration: number;
+  /** The event the final `turn` notification is built from. */
+  event: TurnEvent;
+}
+
 interface Flight {
   plan: FlightPlan;
   progress: number;
@@ -274,7 +288,12 @@ interface Flight {
   source: TurnEvent["source"];
   /** Only lifted by a hovering mouse: never committed, never heard. */
   peek: boolean;
+  /** Set once the turn is let go or sent from code, until it lands or is put back. */
+  settle: Settle | null;
 }
+
+/** What a relayout did with the turn that was in the air. */
+type CarryResult = "running" | "landed" | "returned" | "idle";
 
 interface Drag {
   pointerId: number;
@@ -366,6 +385,8 @@ export class Grabfold {
   private frameRequest: number | null = null;
   private pending = false;
   private resolveTurn: ((landed: boolean) => void) | null = null;
+  /** A carried turn that was landed synchronously by a relayout, event pending. */
+  private carriedTurn: TurnEvent | null = null;
   /** Set while turnTo walks a route of several turns, so nothing cuts in. */
   private routing = false;
   /** Set when a drag happened, so the click it ends on does not reach a page. */
@@ -726,6 +747,11 @@ export class Grabfold {
       this.soft.setBinding?.(this.options.binding);
       this.cells.prepend(this.soft.root);
       this.sheet = this.soft;
+      // The holders point at the slots of whichever renderer the last turn
+      // used; hand them to the new one so a page put down before the next
+      // `begin` (or by a relayout) lands in a slot still on screen.
+      this.holders.resting.el = this.soft.restingSlot;
+      this.holders.turned.el = this.soft.turnedSlot;
     }
     this.soft.setShading(this.shading());
 
@@ -749,13 +775,10 @@ export class Grabfold {
     if (!this.options.gestures || !this.options.peek) this.endPeek();
     if (resized) {
       const from = this.position;
-      this.abandonFlight();
-      this.currentLayout = this.resolveLayout();
-      this.size = this.measure();
-      this.applyLayout();
-      this.showView(this.view);
-      this.updateCursors();
-      if (reshaped || from !== this.position) this.emitChange();
+      // The same relayout path as a viewport switch: a turn in the air is
+      // carried into the new geometry/layout or put away cleanly.
+      const carried = this.relayoutTo(this.resolveLayout());
+      if (carried !== "running" && (reshaped || from !== this.position)) this.emitChange();
     }
     this.applyChrome();
   }
@@ -980,24 +1003,201 @@ export class Grabfold {
 
   /** Lays the book out again at the size of its container. */
   private resize(): void {
+    // The media-query listener normally owns a layout switch, but the observer
+    // callback is deferred a frame and a change event can be coalesced; if the
+    // layout the media query now asks for differs, take the same switch path.
+    const nextLayout = this.resolveLayout();
+    if (nextLayout !== this.currentLayout) {
+      const carried = this.relayoutTo(nextLayout);
+      this.applyChrome();
+      this.emit("layout", nextLayout);
+      if (carried !== "running") this.emitChange();
+      return;
+    }
     const size = this.measure();
     const same =
       Math.abs(size.cellWidth - this.size.cellWidth) < 0.5 &&
       Math.abs(size.cellHeight - this.size.cellHeight) < 0.5 &&
       Math.abs(size.offset - this.size.offset) < 0.5;
     if (same && this.options.fit !== "contain") return;
+    const previousHeight = this.size.cellHeight;
     this.size = size;
     this.applyLayout();
-    const flight = this.flight;
-    if (flight) {
-      // A turn carries on at the new size rather than being dropped.
-      flight.grabY *= size.cellHeight / Math.max(1, flight.height);
-      flight.width = size.cellWidth;
-      flight.height = size.cellHeight;
-      this.sheet.place(this.cellLeft(flight.plan.cell), flight.width, flight.height);
-      this.drawFlight();
-    }
+    // A turn carries on at the new size rather than being dropped.
+    if (this.flight) this.reflightGeometry(previousHeight);
     if (!same) this.emit("resize", { ...size });
+  }
+
+  /**
+   * Re-lays the book out for `nextLayout`, carrying a turn that is under way
+   * into the new layout when that is possible.
+   *
+   * The layout fields and size are updated first, then the flight is either
+   * rebuilt in the new frame, landed at the legal target, or put back. The
+   * caller decides which events to emit.
+   */
+  private relayoutTo(nextLayout: Layout): CarryResult {
+    const previousHeight = this.size.cellHeight;
+    this.currentLayout = nextLayout;
+    this.size = this.measure();
+    const carried = this.flight ? this.carryFlight(previousHeight) : "idle";
+    this.applyLayout();
+    if (carried !== "running") this.showView(this.view);
+    this.updateCursors();
+    // Announce a synchronous carried landing only once the whole new layout
+    // is applied, so a `turn` listener reads the book in its final state.
+    const turnEvent = this.carriedTurn;
+    this.carriedTurn = null;
+    if (turnEvent) this.emit("turn", turnEvent);
+    return carried;
+  }
+
+  /** Updates the active sheet's geometry after a size-only relayout. */
+  private reflightGeometry(previousHeight: number): void {
+    const flight = this.flight;
+    if (!flight) return;
+    flight.grabY *= this.size.cellHeight / Math.max(1, previousHeight);
+    flight.width = this.size.cellWidth;
+    flight.height = this.size.cellHeight;
+    this.sheet.place(this.cellLeft(flight.plan.cell), flight.width, flight.height);
+    this.drawFlight();
+  }
+
+  /**
+   * Decides the fate of a turn caught mid-flight by a layout switch.
+   *
+   * A committed turn whose fold is the same leaf with the same two faces in
+   * the new layout is rebuilt from the progress it had reached and runs the
+   * rest home. Anything that would have to turn the fold the other way, swap
+   * a face mid-air, or change a soft fold into a swinging board is landed at
+   * the target legal in the new layout (the destination page is exactly the
+   * page the turn was carrying); a hand still holding the page, a sheet on
+   * its way back, or a hover lift is finished back where it began.
+   */
+  private carryFlight(previousHeight: number): CarryResult {
+    const flight = this.flight;
+    if (!flight) return "idle";
+    const shape = this.shape();
+
+    // A hover's lift is not a turn: let the page lie down.
+    if (flight.peek) {
+      this.abandonFlight();
+      return "returned";
+    }
+
+    const settle = flight.settle;
+    // No settle means the hand is still holding the page and driving it; its
+    // pointer coordinate frame has just changed under it. A target-0 settle is
+    // already dropping the sheet back. Either way, finish at the start.
+    if (!settle || settle.target === 0) {
+      this.abandonFlight();
+      return "returned";
+    }
+
+    const progress = flight.progress;
+    const lift = flight.lift;
+    const grabY =
+      previousHeight > 0
+        ? (flight.grabY * this.size.cellHeight) / previousHeight
+        : this.size.cellHeight / 2;
+    const from = clampPosition(this.raw, this.currentLayout, shape);
+    const target = clampPosition(flight.plan.to, this.currentLayout, shape);
+
+    // In the new layout the target is the opening the raw position already
+    // maps to (the phone's cover -2 reads as the spread's -1): land now.
+    if (target === from) {
+      this.landCarried(target, settle);
+      return "landed";
+    }
+
+    const plan = planFlight(from, target, this.currentLayout, shape);
+    const sameMotion =
+      plan !== null &&
+      plan.arriving === flight.plan.arriving &&
+      plan.hard === flight.plan.hard &&
+      plan.cell === flight.plan.cell &&
+      plan.spine === flight.plan.spine;
+    const sameFaces =
+      plan !== null &&
+      samePage(plan.resting, flight.plan.resting) &&
+      samePage(plan.turned, flight.plan.turned);
+    if (!plan || !sameMotion || !sameFaces) {
+      // The fold would run differently in the new layout. A clean landing at
+      // the legal target leaves the correct pages on show, with no cut page.
+      this.landCarried(target, settle);
+      return "landed";
+    }
+
+    // The same fold in a new frame. Rebuild the sheet around the progress the
+    // turn had reached, and run the remainder of the settle from there.
+    const elapsed = performance.now() - settle.started;
+    const left = Math.max(0, settle.duration - elapsed);
+    const event: TurnEvent = {
+      direction: settle.event.direction,
+      from: settle.event.from,
+      to: plan.to,
+      duration: left,
+      jump: plan.jump,
+      hard: plan.hard,
+      source: flight.source,
+    };
+
+    const previousSheet = this.sheet;
+    const nextSheet: SheetRenderer = plan.hard ? this.rigid : this.soft;
+    if (previousSheet !== nextSheet) previousSheet.hide();
+    this.sheet = nextSheet;
+    this.holders.resting.el = nextSheet.restingSlot;
+    this.holders.turned.el = nextSheet.turnedSlot;
+    nextSheet.setOutside(isOutside(plan.resting), isOutside(plan.turned));
+    nextSheet.setFaces?.(plan.resting, plan.turned, plan.spine);
+
+    // Moving the faces into the new sheet takes their elements out of the old
+    // sheet's slots; then empty a renderer that is no longer used so a page can
+    // never be left rendered in two places.
+    this.put(this.holders.resting, plan.resting);
+    this.put(this.holders.turned, plan.turned);
+    if (previousSheet !== nextSheet) {
+      previousSheet.restingSlot.replaceChildren();
+      previousSheet.turnedSlot.replaceChildren();
+    }
+    this.showView(plan.under);
+    nextSheet.place(this.cellLeft(plan.cell), this.size.cellWidth, this.size.cellHeight);
+
+    this.flight = {
+      plan,
+      progress,
+      lift,
+      grabY,
+      width: this.size.cellWidth,
+      height: this.size.cellHeight,
+      source: flight.source,
+      peek: false,
+      settle: null,
+    };
+    this.flight.settle = {
+      target: 1,
+      from: progress,
+      tilt: lift,
+      started: performance.now(),
+      duration: left,
+      event,
+    };
+    this.drawFlight();
+    nextSheet.show();
+    this.root.dataset.turning = "true";
+    nextSheet.restingSlot.style.pointerEvents = "";
+    this.runSettle();
+    return "running";
+  }
+
+  /** Lands a turn carried across a relayout exactly once, at `at`. */
+  private landCarried(at: number, settle: Settle): void {
+    // Cancel the settle that was running so its last frame cannot land the
+    // same turn a second time.
+    this.stopSettle();
+    this.finish(at);
+    // Delivered by `relayoutTo` once the new layout is fully applied.
+    this.carriedTurn = { ...settle.event, to: at, duration: 0 };
   }
 
   /* --------------------------------------------------------------- pages */
@@ -1148,7 +1348,17 @@ export class Grabfold {
     this.put(this.holders.turned, plan.turned);
     this.showView(plan.under);
     this.sheet.place(this.cellLeft(plan.cell), width, height);
-    this.flight = { plan, progress: 0, lift, grabY, width, height, source, peek };
+    this.flight = {
+      plan,
+      progress: 0,
+      lift,
+      grabY,
+      width,
+      height,
+      source,
+      peek,
+      settle: null,
+    };
     this.drawFlight();
     this.sheet.show();
     if (!peek) this.root.dataset.turning = "true";
@@ -1206,15 +1416,35 @@ export class Grabfold {
     const promise = new Promise<boolean>((resolve) => {
       this.resolveTurn = resolve;
     });
-    const started = performance.now();
+    flight.settle = { target, from, tilt, started: performance.now(), duration, event };
+    this.runSettle();
+    return promise;
+  }
+
+  /**
+   * Drives the current settle one frame at a time.
+   *
+   * Separated from `settle` so a relayout that carries the turn into a new
+   * frame can cancel the pending frames and restart the run home from the
+   * progress already reached, without creating a second waiting promise.
+   */
+  private runSettle(): void {
+    if (this.frameRequest !== null) {
+      this.win.cancelAnimationFrame(this.frameRequest);
+      this.frameRequest = null;
+    }
+    const flight = this.flight;
+    const settle = flight?.settle;
+    if (!flight || !settle) return;
+    if (this.reducedMotion()) settle.duration = 0;
 
     const step = (now: number) => {
-      const t = duration <= 0 ? 1 : Math.min(1, (now - started) / duration);
+      const t = settle.duration <= 0 ? 1 : Math.min(1, (now - settle.started) / settle.duration);
       const eased = easeOut(t);
-      flight.progress = from + (target - from) * eased;
+      flight.progress = settle.from + (settle.target - settle.from) * eased;
       // The tilt runs out as the sheet arrives: a page that has landed is
       // flat, and any crease left over would sit it askew.
-      flight.lift = tilt * (1 - eased);
+      flight.lift = settle.tilt * (1 - eased);
       this.drawFlight();
 
       if (t < 1) {
@@ -1222,14 +1452,22 @@ export class Grabfold {
         return;
       }
       this.frameRequest = null;
-      this.finish(target === 1 ? flight.plan.to : null);
-      if (target === 1) {
-        this.emit("turn", event);
+      this.finish(settle.target === 1 ? flight.plan.to : null);
+      if (settle.target === 1) {
+        this.emit("turn", settle.event);
         this.emitChange();
       }
     };
     this.frameRequest = this.win.requestAnimationFrame(step);
-    return promise;
+  }
+
+  /** Cancels the settle's frame loop without ending the flight. */
+  private stopSettle(): void {
+    if (this.frameRequest !== null) {
+      this.win.cancelAnimationFrame(this.frameRequest);
+      this.frameRequest = null;
+    }
+    if (this.flight) this.flight.settle = null;
   }
 
   /**
@@ -1259,10 +1497,7 @@ export class Grabfold {
 
   /** Stops a turn dead, leaving the book where it was. */
   private abandonFlight(): void {
-    if (this.frameRequest !== null) {
-      this.win.cancelAnimationFrame(this.frameRequest);
-      this.frameRequest = null;
-    }
+    this.stopSettle();
     this.stopPeekLoop();
     this.drag = null;
     delete this.root.dataset.dragging;
@@ -1481,15 +1716,13 @@ export class Grabfold {
     const onLayout = () => {
       const next = this.resolveLayout();
       if (next === this.currentLayout) return;
-      this.abandonFlight();
-      this.currentLayout = next;
-      this.size = this.measure();
-      this.applyLayout();
+      // The turn in the air is carried to the correct landing in the new
+      // layout or put away cleanly; `relayoutTo` leaves the view settled in
+      // every case except a carried run still animating.
+      const carried = this.relayoutTo(next);
       this.applyChrome();
-      this.showView(this.view);
-      this.updateCursors();
       this.emit("layout", next);
-      this.emitChange();
+      if (carried !== "running") this.emitChange();
     };
     if (this.spreadMedia) {
       this.spreadMedia.addEventListener("change", onLayout);

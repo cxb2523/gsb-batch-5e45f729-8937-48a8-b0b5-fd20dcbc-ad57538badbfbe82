@@ -272,6 +272,16 @@ class CurlSheet implements SheetRenderer {
   private last: SheetFrame | null = null;
   private tick = 0;
   private lost = false;
+  /**
+   * The paper and lift colours, resolved from the stylesheet once per turn /
+   * relayout rather than on every frame: reading computed style inside the
+   * draw loop forces a style resolution, and a resize storm is already doing
+   * layout of its own.
+   */
+  private palette = {
+    paper: [0.984, 0.973, 0.945] as [number, number, number],
+    lift: [1, 1, 1] as [number, number, number],
+  };
 
   static create(doc: Document, shading: Shading, options: WebGLFoldOptions): CurlSheet | null {
     const canvas = doc.createElement("canvas");
@@ -420,6 +430,20 @@ class CurlSheet implements SheetRenderer {
 
   setShading(shading: Shading): void {
     this.shading = shading;
+    this.readPalette();
+  }
+
+  /** Resolves the colours the page is drawn in from the inherited CSS vars. */
+  private readPalette(): void {
+    const style = this.doc.defaultView?.getComputedStyle(this.root);
+    this.palette = {
+      paper: parseColour(
+        this.doc,
+        style?.getPropertyValue("--grabfold-paper").trim() ?? "",
+        [0.984, 0.973, 0.945],
+      ),
+      lift: parseColour(this.doc, style?.getPropertyValue("--grabfold-lift").trim() ?? "", [1, 1, 1]),
+    };
   }
 
   // A soft leaf is paper, never a cover's outside.
@@ -521,6 +545,9 @@ class CurlSheet implements SheetRenderer {
     const pixelsHigh = Math.max(1, Math.round((height + pad * 2) * ratio));
     if (this.canvas.width !== pixelsWide) this.canvas.width = pixelsWide;
     if (this.canvas.height !== pixelsHigh) this.canvas.height = pixelsHigh;
+    // The sheet is laid out at its new size; resolve the inherited colours
+    // once here instead of re-reading computed style on every draw frame.
+    this.readPalette();
   }
 
   show(): void {
@@ -572,9 +599,8 @@ class CurlSheet implements SheetRenderer {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.useProgram(this.program);
 
-    const style = this.doc.defaultView?.getComputedStyle(this.root);
-    const paper = parseColour(this.doc, style?.getPropertyValue("--grabfold-paper").trim() ?? "", [0.984, 0.973, 0.945]);
-    const lift = parseColour(this.doc, style?.getPropertyValue("--grabfold-lift").trim() ?? "", [1, 1, 1]);
+    const paper = this.palette.paper;
+    const lift = this.palette.lift;
 
     gl.uniform2f(this.uniform("uSize"), width, height);
     gl.uniform2f(this.uniform("uThrough"), through.x, through.y);
