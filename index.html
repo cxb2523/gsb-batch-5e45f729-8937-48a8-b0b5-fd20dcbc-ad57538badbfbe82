@@ -4159,6 +4159,15 @@ const E_MAT = {
 };
 linearizeMats(E_MAT);
 const INVIS = new THREE.MeshBasicMaterial({visible:false});
+/* the enemy palette is shared by every rig, so restart teardown must not
+   dispose it */
+const SHARED_MATS = new Set(Object.values(E_MAT).concat([INVIS]));
+const MAT_IS_SHARED = m => SHARED_MATS.has(m);
+/* Hitbox geometries are identical on every rig, so they are built once and
+   shared across all ten soldiers (three geometries a round instead of thirty).
+   They are tagged so the restart teardown can leave them alone. */
+const HB_GEO = { head:B(0.33,0.34,0.33), body:B(0.62,0.62,0.42), legs:B(0.55,0.92,0.36) };
+for (const g of Object.values(HB_GEO)) g.__shared = true;
 
 /* capsule from cylinder + hemispheres (r128 has no CapsuleGeometry).
    Parts go straight onto the parent so collapseRig can fold them in with the
@@ -4262,9 +4271,9 @@ function buildEnemyModel(){
   const gunMuzzle = new THREE.Object3D(); gunMuzzle.position.set(0,0.006,-0.56); gun.add(gunMuzzle);
 
   /* hitboxes (material invisible → still raycastable) */
-  const hbHead = new THREE.Mesh(B(0.33,0.34,0.33), INVIS); hbHead.position.set(0,1.66,0); body.add(hbHead);
-  const hbBody = new THREE.Mesh(B(0.62,0.62,0.42), INVIS); hbBody.position.set(0,1.20,0); body.add(hbBody);
-  const hbLegs = new THREE.Mesh(B(0.55,0.92,0.36), INVIS); hbLegs.position.set(0,0.46,0); body.add(hbLegs);
+  const hbHead = new THREE.Mesh(HB_GEO.head, INVIS); hbHead.position.set(0,1.66,0); body.add(hbHead);
+  const hbBody = new THREE.Mesh(HB_GEO.body, INVIS); hbBody.position.set(0,1.20,0); body.add(hbBody);
+  const hbLegs = new THREE.Mesh(HB_GEO.legs, INVIS); hbLegs.position.set(0,0.46,0); body.add(hbLegs);
 
   model.traverse(o=>{ if (o.isMesh && o.material!==INVIS){ o.castShadow=true; o.receiveShadow=true; } });
   collapseRig(model);
@@ -4375,7 +4384,8 @@ function spawnEnemies(){
       idleT: rand(0,2), repathT:0, avoidT:0, avoidX:0, avoidZ:0,
       avoidSide:0, clearT:0, stuckT:0, stuckN:0, stuckX:0, stuckZ:0,
       tactic:'push', tacticT:0, cover:null, engage:0, rounds:30, reloadT:0,
-      suppress:0, saidLost:false, hunt:0, lastKnown:new THREE.Vector3()
+      suppress:0, saidLost:false, hunt:0, lastKnown:new THREE.Vector3(),
+      noMuzzleT:0, noMuzzleSideT:0, coverT:0, coverFailT:0, searchGoal:null, searchT:0, searchRad:2.5
     };
     parts.hbHead.userData = {enemy:e, part:'head'};
     parts.hbBody.userData = {enemy:e, part:'body'};
@@ -5021,10 +5031,24 @@ function alertToGunfire(radius){
 }
 
 function damageEnemy(e, dmg, head, dir, point){
+  /* A corpse takes no damage and, critically, no kill credit. A shotgun's
+     pellets or a burst that lands after the man is already going down used to
+     run killEnemy() again on the same body: G.kills could pass ten and the
+     round would call itself won with live soldiers still walking (the win
+     test used to be the kill counter, not the roster). */
+  if (e.dead) return false;
   e.hp -= dmg;
   e.flinch = Math.min(1, e.flinch + (head?0.9:0.55));
   e.alerted = true;
   e.lastSeen = 0;
+  /* A hit from an angle he cannot see is a reason to move, not to stand there.
+     Take the round as a fresh position fix so a soldier shot through a gap he
+     has no eyes on hunts the shooter instead of freezing. */
+  if (!e.canSee && e.state !== ST.DEAD){
+    e.lastKnown.set(player.pos.x, 0, player.pos.z);
+    e.hunt = Math.max(e.hunt, 6);
+    if (e.state === ST.COMBAT && e.tactic === 'hold'){ e.cover = null; e.tacticT = 0; }
+  }
   if (e.state===ST.PATROL){ e.state=ST.ALERT; e.reactT = rand(0.14,0.30); }
   if (e.hp<=0){
     killEnemy(e, head, dir);
@@ -5034,8 +5058,24 @@ function damageEnemy(e, dmg, head, dir, point){
   return false;
 }
 
+/* True only when every soldier in the squad is down. The round is decided on
+   this, not on G.kills: the counter is a HUD statistic, and anything that ever
+   desynchronises it from the roster would otherwise either end the round with
+   men still upright or leave a cleared yard on the clock. */
+function squadCleared(){
+  for (const e of enemies) if (!e.dead) return false;
+  return true;
+}
+
 function killEnemy(e, head, dir){
+  if (e.dead) return;
   e.dead = true; e.hp=0; e.state=ST.DEAD; e.deathT=0;
+  /* Leaving the roster is more than the flag: he stops being a shooter and a
+     target in the same tick. The director rebuilds mayFire every frame, but
+     canSee would otherwise stay latched from his last look, keeping him on the
+     minimap as a live contact and eligible for cover / hunt sweeps. */
+  e.canSee = false; e.mayFire = false; e.burst = 0; e.suppress = 0;
+  e.reloadT = 0; e.cover = null; e.avoidT = 0; e.hunt = 0;
   e.deathDir = (dir? Math.atan2(dir.x,dir.z) : 0);
   e.tag.sprite.visible = false;
   rebuildHitMeshes();
@@ -5054,7 +5094,9 @@ function killEnemy(e, head, dir){
   alertSquad(30 + G.kills*7, 5,
              ex => pick([e.name+' IS DOWN — '+bearingWord(ex), 'MAN DOWN, CONVERGE',
                          'WE LOST '+e.name+', PUSH IN']), 0.85);
-  if (G.kills>=10) endGame(true);
+  /* endGame() bails on G.over, so "once only" comes from that guard plus this
+     roster test — never from a count reaching ten. */
+  if (squadCleared()) endGame(true);
 }
 
 /* viewmodel recoil impulse */
@@ -5100,6 +5142,9 @@ const losRay = new THREE.Raycaster();
 losRay.far = 70;
 const _eDir = new THREE.Vector3(), _ePos = new THREE.Vector3(), _eEye = new THREE.Vector3();
 const _revDir = new THREE.Vector3();
+/* per-frame scratch for the state machine; these used to be allocated fresh
+   for every soldier every frame */
+const _toP = new THREE.Vector3(), _fwdE = new THREE.Vector3(), _sideE = new THREE.Vector3();
 
 function enemyEye(e, out){
   return out.set(e.obj.position.x, e.obj.position.y+1.62, e.obj.position.z);
@@ -5107,29 +5152,54 @@ function enemyEye(e, out){
 function playerChest(out){
   return out.set(player.pos.x, player.pos.y + player.height*0.62, player.pos.z);
 }
+/* Two sample points on the player: chest and, only when the player is standing
+   above the soldier, head. A single chest ray was the whole of perception, and
+   it is why a player who mantled onto a container or peeped over a parapet was
+   invisible to the soldier below him — the enemy then stood still and silent
+   while being shot at from above, which reads as a frozen AI. If the chest is
+   clear we are done; if it is occluded while the player is elevated, the head
+   is exactly what shows over the lip.
+
+   Cost control: the chest ray short-circuits the common "player standing in the
+   open / on the same deck" case at exactly one raycast per soldier per
+   perception tick, same as before. Only an elevated player (on a box top, a
+   parapet, a ramp, or mid-mantle) pays the second ray — which is precisely the
+   case the old code wrongly reported as no line of sight. */
+const _losFwd = new THREE.Vector3();
 function hasLOS(e){
   enemyEye(e,_eEye);
-  playerChest(_ePos);
-  _eDir.subVectors(_ePos,_eEye);
-  const dist = _eDir.length();
-  if (dist > 52) return false;
-  _eDir.divideScalar(dist);
-  /* field of view (skip when already alerted — they've been told where you are) */
+  const px = player.pos.x, pz = player.pos.z, base = player.pos.y;
+  const elevated = base > e.obj.position.y + 0.40;
+  const headY  = base + player.height - 0.10;
+  const chestY = base + player.height*0.62;
   if (!e.alerted){
-    const fwd = new THREE.Vector3(-Math.sin(e.yaw),0,-Math.cos(e.yaw));
-    if (fwd.dot(_eDir) < 0.20) return false;
+    _losFwd.set(-Math.sin(e.yaw),0,-Math.cos(e.yaw));
+    /* one cone test against the chest direction; the two sample points are
+       within a metre of it, so a separate test per point buys nothing */
+    _eDir.set(px-_eEye.x, chestY-_eEye.y, pz-_eEye.z);
+    const dl = _eDir.length();
+    if (dl < 1e-4 || _losFwd.dot(_eDir) / dl < 0.20) return false;
   }
-  /* Trace from the player's end, not the shooter's.
-     Materials are single-sided, so a ray that starts inside a container never
-     registers its walls — back faces are culled. A soldier who had clipped a
-     corner therefore read the yard as wide open and could shoot out through
-     steel the player's own bullets stopped dead against. Casting the same
-     segment from the player guarantees the two agree: if you can't shoot him,
-     he can't shoot you. */
-  losRay.set(_ePos, _eDir.clone().negate());
-  losRay.far = dist-0.4;
-  const hits = losRay.intersectObjects(worldSolid, false);
-  return hits.length===0;
+  const samples = elevated ? 2 : 1;
+  for (let i=0;i<samples;i++){
+    _ePos.set(px, i===0 ? chestY : headY, pz);
+    _eDir.subVectors(_ePos,_eEye);
+    const dist = _eDir.length();
+    if (dist > 52) continue;
+    _eDir.divideScalar(dist);
+    /* Trace from the player's end, not the shooter's.
+       Materials are single-sided, so a ray that starts inside a container never
+       registers its walls — back faces are culled. A soldier who had clipped a
+       corner therefore read the yard as wide open and could shoot out through
+       steel the player's own bullets stopped dead against. Casting the same
+       segment from the player guarantees the two agree: if you can't shoot him,
+       he can't shoot you. */
+    _revDir.copy(_eDir).negate();
+    losRay.set(_ePos, _revDir);
+    losRay.far = dist-0.4;
+    if (losRay.intersectObjects(worldSolid, false).length===0) return true;
+  }
+  return false;
 }
 
 /**
@@ -5245,19 +5315,32 @@ const COVER = [];
 for (const r of mapRects){
   if (r.w < 0.9 && r.d < 0.9) continue;
   const hw=r.w/2, hd=r.d/2, off=1.05;
-  COVER.push({x:r.x,        z:r.z+hd+off, ox:r.x, oz:r.z},
-             {x:r.x,        z:r.z-hd-off, ox:r.x, oz:r.z},
-             {x:r.x+hw+off, z:r.z,        ox:r.x, oz:r.z},
-             {x:r.x-hw-off, z:r.z,        ox:r.x, oz:r.z});
+  for (const [x, z] of [[r.x, r.z+hd+off], [r.x, r.z-hd-off],
+                        [r.x+hw+off, r.z], [r.x-hw-off, r.z]]){
+    if (Math.abs(x) > HALF-1.2 || Math.abs(z) > HALF-1.2) continue;
+    /* Anchors belong to a deck: ground floor or the upper yard. A spot on top
+       of a crate a ground patrol cannot climb is not cover it can ever hold, so
+       anything between the two decks is rejected, as is a spot with no standing
+       room (about a quarter of the raw candidates land inside a neighbouring
+       crate — steering a soldier at one wedges him on the spot). The survivor
+       list is fixed for the life of the page, so a long match cannot grow it. */
+    const gy = groundAt(x, z, 7);
+    const y = gy === null ? 0 : gy;
+    if (y > 0.25 && y < 4.0) continue;
+    if (blocked(x, z, y+0.30, y+1.70, 0.46)) continue;
+    COVER.push({x, z, ox:r.x, oz:r.z, y});
+  }
 }
 function pickCover(e, tx, tz){
   let best=null, bestScore=Infinity;
   const ex=e.obj.position.x, ez=e.obj.position.z;
+  /* an anchor on another deck is useless to a soldier who cannot walk to it */
+  const ey = e.obj.position.y;
   for (let i=0;i<COVER.length;i++){
     const c = COVER[i];
-    if (Math.abs(c.x)>HALF-1.5 || Math.abs(c.z)>HALF-1.5) continue;
+    if (Math.abs(c.y-ey) > 0.8) continue;
     const dp = Math.hypot(c.x-tx, c.z-tz);
-    if (dp < 7 || dp > 24) continue;                      // not on top of him, not a different postcode
+    if (dp < 5.5 || dp > 24) continue;                    // not on top of him, not a different postcode
     /* the anchor must sit on the far side of its own box from the target */
     const ax = c.x-c.ox, az = c.z-c.oz;
     const px = tx-c.ox,  pz = tz-c.oz;
@@ -5268,6 +5351,24 @@ function pickCover(e, tx, tz){
     if (score < bestScore){ bestScore=score; best=c; }
   }
   return best;
+}
+
+/* A torso that can be shot is not behind cover. Traced from the player's eye
+   at the anchor's chest height, i.e. the direction that decides whether the
+   player can hit a soldier standing there. Used to reject a hold that never
+   actually breaks the line so the soldier repositions instead of standing
+   exposed with his rifle up. */
+const _covRay = new THREE.Raycaster();
+const _covA = new THREE.Vector3(), _covB = new THREE.Vector3();
+function coverBreaksLine(cx, cz, baseY){
+  _covA.set(player.pos.x, player.pos.y + player.height*0.62, player.pos.z);
+  _covB.set(cx, (baseY||0) + 1.10, cz);
+  const dx = _covB.x-_covA.x, dy = _covB.y-_covA.y, dz = _covB.z-_covA.z;
+  const len = Math.sqrt(dx*dx+dy*dy+dz*dz);
+  if (len < 1.0) return false;
+  _covB.set(dx/len, dy/len, dz/len);
+  _covRay.set(_covA, _covB); _covRay.far = len - 0.35;
+  return _covRay.intersectObjects(worldSolid, false).length > 0;
 }
 
 /* -------------------------------------------------------------------------
@@ -5302,6 +5403,16 @@ function bearingWord(e){
  * six simultaneous shooters and an unwinnable 30 dps.
  */
 const _active = [];
+/* The endgame sweep used to fire only while ≤3 soldiers remained. That is the
+   case the clock punishes hardest, but a hunt can stall with more of the squad
+   alive too (a whole patrol out of contact while the clock bleeds). Keep the
+   endgame rule, and add a late-round rule: from the last 45 seconds, if nobody
+   on the squad has eyes on the player, re-task the survivors onto a fresh fix
+   so the round cannot end on a search with no one actually searching. */
+function anyoneSees(){
+  for (const e of enemies) if (!e.dead && e.canSee) return true;
+  return false;
+}
 function updateCombatDirector(){
   _active.length = 0;
   for (const e of enemies){
@@ -5316,11 +5427,13 @@ function updateCombatDirector(){
   if (G.running && perfNow > _sweepAt){
     let alive = 0;
     for (const e of enemies) if (!e.dead) alive++;
-    if (alive > 0 && alive <= 3){
+    const stalled = alive > 0 && (alive <= 3 || (G.time < 45 && !anyoneSees()));
+    if (stalled){
       _sweepAt = perfNow + 6000;
       for (const e of enemies){
         if (e.dead || e.canSee) continue;
         e.alerted = true; e.state = ST.COMBAT; e.saidLost = true; e.cover = null;
+        e.searchGoal = null; e.searchT = 0;
         e.hunt = Math.max(e.hunt, 9);
         const f = nearestFree(player.pos.x + rand(-4,4), player.pos.z + rand(-4,4),
                               0.5, 1.7, 6, e.obj.position.y);
@@ -5374,16 +5487,41 @@ function updateEnemy(e, dt){
     return;
   }
 
+  /* ---------- magazine clock ----------
+     A reload is a length of time, not a property of being in contact. It used
+     to be ticked only in the COMBAT branch, so a soldier who ducked behind a
+     crate to reload, lost the player's line while doing it and dropped out of
+     COMBAT stood over an empty magazine for the rest of the round: he would
+     not fire (no rounds) and would not move (his "hold" branch only leans on
+     cover). Tick it before the state machine so it finishes wherever he is;
+     on completion he is combat-ready again whether he is still engaged or has
+     to find the player. */
+  if (e.reloadT > 0){
+    e.reloadT -= dt;
+    e.burst = 0;
+    if (e.reloadT <= 0){ e.reloadT = 0; e.rounds = 30; }
+  }
+
   /* ---------- perception ---------- */
   e.losTimer -= dt;
   if (e.losTimer<=0){
     e.losTimer = 0.13 + Math.random()*0.06;
     const see = hasLOS(e);
-    if (see && !e.canSee && e.state===ST.PATROL){
-      e.state = ST.ALERT;
-      e.reactT = rand(0.30,0.80);          // human reaction delay
-      e.alerted = true;
-      e.tag.draw(e.hp,true);
+    if (see && !e.canSee){
+      /* fresh eyes: restart the search tightly around this new fix instead of
+         the wide radius a long hunt has pushed the soldier out to */
+      e.searchGoal = null; e.searchT = 0; e.searchRad = 2.5;
+      /* A patrolling soldier gets the human reaction delay before he can
+         shoot; one already reacting only has his current delay shortened. The
+         old state is captured first — assigning ST.ALERT before testing made
+         the delay branch unreachable and dropped the 300-800 ms tell. */
+      const wasPatrol = e.state === ST.PATROL;
+      if (wasPatrol || e.state === ST.ALERT){
+        e.state = ST.ALERT;
+        e.reactT = wasPatrol ? rand(0.30,0.80) : Math.min(e.reactT, 0.30);
+        e.alerted = true;
+        e.tag.draw(e.hp,true);
+      }
     }
     e.canSee = see;
     if (see) e.lastSeen = 0;
@@ -5392,13 +5530,14 @@ function updateEnemy(e, dt){
   if (e.hunt > 0) e.hunt -= dt;
   if (e.alerted && e.lastSeen > 7 && e.hunt <= 0 && e.state!==ST.PATROL){
     e.state = ST.PATROL; e.alerted=false; e.tag.draw(e.hp,false);
+    e.cover = null; e.coverFailT = 0; e.searchGoal = null; e.searchT = 0;
   }
 
   /* ---------- flinch ---------- */
   if (e.flinch>0) e.flinch = Math.max(0, e.flinch - dt*3.2);
 
   playerChest(_ePos);
-  const toP = _ePos.clone().sub(obj.position);
+  const toP = _toP.subVectors(_ePos, obj.position);
   const distToP = toP.length();
   let desiredX=0, desiredZ=0, moveSpeed=0;
 
@@ -5417,14 +5556,12 @@ function updateEnemy(e, dt){
   else if (e.state===ST.COMBAT){
     e.targetYaw = Math.atan2(toP.x, toP.z) + PI;
     e.aimPitch  = lerp(e.aimPitch, clamp(Math.atan2(toP.y-1.5, Math.hypot(toP.x,toP.z)), -0.7, 0.7), dt*8);
-    e.lastKnown.set(_ePos.x, 0, _ePos.z);
-
-    /* magazine discipline — a reload is the window the player gets to push */
-    if (e.reloadT > 0){
-      e.reloadT -= dt;
-      e.burst = 0;
-      if (e.reloadT <= 0) e.rounds = 30;
-    }
+    /* Only the player's *observed* position belongs in the combat fix.
+       Writing his live position here every frame meant an enemy who lost sight
+       kept a fresh fix on exactly where the player was standing, so "search the
+       last known position" degenerated into "home on the target through the
+       wall" and he froze on arrival instead of searching. */
+    if (e.canSee || e.lastSeen < 0.14) e.lastKnown.set(_ePos.x, 0, _ePos.z);
 
     /* re-roll intent periodically so an engagement has phases */
     e.tacticT -= dt;
@@ -5445,17 +5582,46 @@ function updateEnemy(e, dt){
       e.engage += dt;
       e.strafeT -= dt;
       if (e.strafeT<=0){ e.strafeT = rand(0.7,1.9); if (Math.random()<0.55) e.strafeDir*=-1; }
-      const fwd  = new THREE.Vector3(toP.x,0,toP.z).normalize();
-      const side = new THREE.Vector3(-fwd.z,0,fwd.x).multiplyScalar(e.strafeDir);
+      /* scratch vectors, not fresh ones: this runs for every soldier every
+         frame and the old allocations were pure garbage churn */
+      const fwd = _fwdE.set(toP.x, 0, toP.z);
+      if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, 1); else fwd.normalize();
+      const side = _sideE.set(-fwd.z, 0, fwd.x).multiplyScalar(e.strafeDir);
 
       if (e.tactic==='hold' || e.reloadT>0){
-        if (!e.cover) e.cover = pickCover(e, _ePos.x, _ePos.z);
+        /* A rejected anchor must not be re-picked the very next frame: the
+           pick is deterministic, so without this the soldier would sit on the
+           same bad spot and re-verify it forever. The cooldown makes him
+           strafe out (the no-cover branch below) before trying again. */
+        if (e.coverFailT > 0) e.coverFailT -= dt;
+        if (!e.cover && e.coverFailT <= 0) e.cover = pickCover(e, _ePos.x, _ePos.z);
+        /* Cover only counts if it actually breaks the player's line. Anchors
+           come from map footprints, and plenty of faces have a clear shot past
+           them — a soldier who settles on one of those stands with his rifle up
+           and never fires, which reads exactly like the AI froze. Verify the
+           anchor once he has reached it, on a slow clock, and drop it if the
+           line is open so the strafe branch below repositions him. */
+        if (e.cover){
+          e.coverT -= dt;
+          const onAnchor = Math.hypot(e.cover.x-obj.position.x, e.cover.z-obj.position.z) < 1.6;
+          if (onAnchor && e.coverT <= 0){
+            e.coverT = 0.4;
+            if (!coverBreaksLine(e.cover.x, e.cover.z, obj.position.y)){
+              e.cover = null; e.coverFailT = 1.2;
+            }
+          }
+        }
         if (e.cover){
           const cdx = e.cover.x-obj.position.x, cdz = e.cover.z-obj.position.z;
           const cd = Math.hypot(cdx,cdz);
           if (cd > 1.1){
             desiredX = cdx/cd; desiredZ = cdz/cd;
             moveSpeed = e.upper ? 2.0 : 3.4;
+          } else if (e.noMuzzleT > 0.6){
+            /* sitting on the anchor with the muzzle buried in the box: get off
+               the spot rather than lean in place forever */
+            desiredX = side.x; desiredZ = side.z;
+            moveSpeed = e.upper ? 1.9 : 3.3;
           } else {
             /* settled: lean out along the cover face to shoot */
             desiredX = side.x*0.55; desiredZ = side.z*0.55;
@@ -5495,13 +5661,30 @@ function updateEnemy(e, dt){
           }
         } else if (e.mayFire){
           if (muzzleClear(e)){
+            e.noMuzzleT = 0; e.noMuzzleSideT = 0;
             e.burst = randI(2,4);
             e.fireT = 0.03;
           } else {
-            /* sees you, can't shoot you: give up the spot instead of hosing
-               the crate he is standing behind */
+            /* Sees you, can't shoot you: give up the spot instead of hosing the
+               crate he is standing behind. The old reflex — clear cover and
+               re-roll the tactic every 0.3 s — meant on a bad angle an endless
+               pick-cover / muzzle-blocked / drop-cover churn with no lateral
+               movement: a man visibly stuck at the corner. First response is a
+               side-step that keeps the intent but slings the rifle out from
+               behind the steel; only if the muzzle stays blocked for about a
+               second does he abandon cover and commit to flanking. */
             e.fireT = 0.3;
-            e.cover = null; e.tacticT = 0;
+            e.noMuzzleT += 0.3;
+            if (e.noMuzzleSideT <= 0){
+              e.noMuzzleSideT = 0.9;
+              e.strafeDir = Math.random() < 0.5 ? -1 : 1;
+            }
+            if (e.noMuzzleT > 0.9){
+              e.tactic = 'flank'; e.tacticT = rand(1.8, 3.0);
+              e.cover = null;
+            } else {
+              e.tacticT = Math.min(e.tacticT, 0.9);      // re-roll intent soon
+            }
           }
         } else {
           e.fireT = 0.25;
@@ -5512,9 +5695,51 @@ function updateEnemy(e, dt){
       e.engage = Math.max(0, e.engage - dt*0.6);
       const lk = e.lastKnown;
       const dx = lk.x-obj.position.x, dz = lk.z-obj.position.z;
-      const d = Math.hypot(dx,dz) || 1;
-      desiredX = dx/d; desiredZ = dz/d;
-      moveSpeed = e.upper ? 1.8 : 3.2;
+      const d = Math.hypot(dx,dz);
+      /* Arriving is not the same as finding. Standing on a stale fix and
+         re-pathing to it every frame is the other way an enemy "freezes" while
+         hunting: he reaches the exact spot the player last stood, cannot see
+         that spot from there, and keeps walking at it — a man at full stride
+         speed going nowhere. Once on the fix, fan the search out: sample
+         reachable points around it at increasing radius. The goal is only
+         replaced once he has actually arrived, so this cannot fight the
+         stuck-recovery's own relocation. */
+      if (d < 1.4){
+        if (e.searchGoal){
+          const sdx = e.searchGoal.x-obj.position.x, sdz = e.searchGoal.z-obj.position.z;
+          const sd = Math.hypot(sdx,sdz);
+          if (sd < 1.0){ e.searchGoal = null; e.searchT = rand(0.4, 0.9); }  // arrived: rest a beat
+          else { desiredX = sdx/sd; desiredZ = sdz/sd; moveSpeed = e.upper ? 1.8 : 3.2; }
+        } else {
+          /* sample on the timer, never per frame: nearestFree walks a ring of
+             blocked() probes, and retrying it every frame in a corner would be
+             the one place this search could cost real time */
+          e.searchT -= dt;
+          if (e.searchT <= 0){
+            e.searchT = rand(1.6, 3.0);
+            e.searchRad = Math.min(14, e.searchRad + 3);
+            /* A sample that resolves to where he is already standing is no
+               goal at all; keep rolling until one actually leaves the spot
+               (nearestFree snaps to the nearest open floor, which can be his
+               own boots). */
+            for (let tries = 0; tries < 4; tries++){
+              const ang = rand(0, PI*2);
+              const f = nearestFree(lk.x + Math.cos(ang)*e.searchRad,
+                                    lk.z + Math.sin(ang)*e.searchRad,
+                                    0.5, 1.7, 6, obj.position.y);
+              if (Math.hypot(f[0]-obj.position.x, f[1]-obj.position.z) > 1.6){
+                e.searchGoal = {x:f[0], z:f[1]};
+                break;
+              }
+            }
+            if (!e.searchGoal) e.searchT = rand(0.5, 1.0);   // retry, but not next frame
+          }
+        }
+      } else {
+        e.searchGoal = null; e.searchT = 0;
+        desiredX = dx/d; desiredZ = dz/d;
+        moveSpeed = e.upper ? 1.8 : 3.2;
+      }
       /* suppressive fire into the last known spot */
       e.fireT -= dt;
       if (e.suppress > 0 && e.reloadT<=0 && e.fireT<=0 && e.mayFire && d>3){
@@ -5530,9 +5755,14 @@ function updateEnemy(e, dt){
         e.saidLost = true;
         if (Math.random()<0.5) comms(e, pick(['LOST VISUAL','WHERE IS HE','HE BROKE CONTACT']));
       }
-      if (e.lastSeen>4.5 && e.hunt<=0) e.state = ST.PATROL;
+      if (e.lastSeen>4.5 && e.hunt<=0 && !e.searchGoal) e.state = ST.PATROL;
     }
     if (e.canSee) e.saidLost = false;
+    /* blocked-muzzle counters only mean anything while he can see and is
+       failing to line up; losing contact clears them so a later fight starts
+       at zero instead of instantly side-stepping */
+    if (!e.canSee){ e.noMuzzleT = 0; e.noMuzzleSideT = 0; }
+    if (e.noMuzzleSideT > 0) e.noMuzzleSideT -= dt;
   }
   else { /* PATROL */
     e.aimPitch = lerp(e.aimPitch, 0, dt*4);
@@ -6300,10 +6530,26 @@ function resetWorldState(){
   UI.breathTag.classList.remove('on'); UI._breathTip=null;
   WEAPONS[0].vm.group.visible=true;
 
+  /* Tear down the last round's soldiers completely, not just detach them.
+     spawnEnemies() builds ten fresh rigs — merged geometries (collapseRig bakes
+     one buffer per material per bone) and nameplate sprites — every time. Only
+     removing the group left those buffers in GPU memory, so every restart added
+     ~270 geometries to renderer.info and every later frame paid for ten more
+     rigs' worth of bookkeeping. Dispose per-rig resources only: the shared
+     E_MAT palette, INVIS and the shared hitbox geometry are reused next round.
+     The dropped gun is reparented to the scene on death, so it is not under
+     e.obj and has to be torn down separately. */
   for (const e of enemies){
     scene.remove(e.obj);
-    if (e.gunDropped) scene.remove(e.p.gun);   // reparented on death
+    const roots = [e.obj];
+    if (e.gunDropped){ scene.remove(e.p.gun); roots.push(e.p.gun); }   // reparented on death
+    for (const root of roots) root.traverse(o=>{
+      if (!o.isMesh) return;
+      if (o.geometry && !o.geometry.__shared) o.geometry.dispose();
+      if (o.material && o.material !== INVIS && !MAT_IS_SHARED(o.material)) o.material.dispose();
+    });
     e.tag.tex.dispose();
+    e.tag.sprite.material.dispose();
   }
   enemies.length = 0;
   spawnEnemies();
