@@ -11,6 +11,20 @@ const SAMPLES = [
   ).flat(),
   { midi: 108, name: 'C8' },
 ];
+/** Hard ceiling on retained voice records (sounding sources, release tails and
+ *  sample-accurate notes scheduled ahead). The 88-key range plus overlap and
+ *  tail headroom stays fully musical; beyond it the oldest records are reaped so
+ *  a burst of thousands of triggers can never grow the audio graph or GC set
+ *  without bound. */
+export const MAX_VOICES = 128;
+/** A re-strike on a pitch that is still ringing fades the previous sample
+ *  quickly instead of stacking two buffers on the same string. */
+const RETRIGGER_FADE_SECONDS = 0.05;
+/** Damper fall time. Bass strings need a longer settle; MIDI >= 89 (top range)
+ *  has no physical damper in the model and uses a natural decay window. */
+export function damperReleaseSeconds(midi: number) {
+  return midi >= 89 ? 1.2 : 0.13 + Math.max(0, 60 - midi) * 0.002;
+}
 type Voice = {
   midi: number;
   source?: AudioBufferSourceNode;
@@ -19,6 +33,7 @@ type Voice = {
   pan?: StereoPannerNode;
   released: boolean;
   id: number;
+  /** Score-transport voice (sample-clock scheduled); otherwise a live performer. */
   score?: boolean;
   startAt?: number;
   releaseAt?: number;
@@ -182,15 +197,38 @@ export class GrandAudio implements PianoAudio {
     }
     this.convolver.buffer = ir;
   }
-  attack(midi: number, velocity: number, soft: boolean) {
+  /** Number of retained voice records (including release tails). */
+  get voiceCount() {
+    return this.voices.size;
+  }
+  /** All not-yet-released records for a pitch. */
+  private liveVoicesFor(midi: number) {
+    return [...this.voices.values()].filter(
+      (v) => v.midi === midi && !v.released,
+    );
+  }
+  /** Keep the voice registry and its AudioNode graph bounded. Released tails
+   *  are reaped first; if the ceiling is still reached, oldest live voices are
+   *  faded and removed FIFO. */
+  private enforceCap() {
+    // Deleting the current entry while iterating a Map is safe per the spec.
     for (const voice of this.voices.values())
-      if (!voice.score && voice.midi === midi) this.stopVoice(voice, 0.045);
-    const manualVoices = [...this.voices.values()].filter(v => !v.score);
-    while (manualVoices.length >= 80) {
-      const oldest = manualVoices.shift()!;
-      this.stopVoice(oldest, 0.025);
-      this.voices.delete(oldest.id);
+      if (voice.released) this.voices.delete(voice.id);
+    if (this.voices.size < MAX_VOICES) return;
+    const oldest = [...this.voices.values()].sort((a, b) => a.id - b.id);
+    while (this.voices.size >= MAX_VOICES && oldest.length) {
+      const voice = oldest.shift()!;
+      if (!voice.released) this.stopVoice(voice, 0.012);
+      this.voices.delete(voice.id);
     }
+  }
+  attack(midi: number, velocity: number, soft: boolean) {
+    this.enforceCap();
+    // One string cannot stack two samples. A live same-pitch voice (a rapid
+    // retrigger tail or a score voice the transport scheduled for the same
+    // pitch) is superseded by this immediate strike with a short retrigger fade.
+    for (const voice of this.liveVoicesFor(midi))
+      this.stopVoice(voice, RETRIGGER_FADE_SECONDS);
     const voice: Voice = { midi, released: false, id: ++this.nextId };
     this.voices.set(voice.id, voice);
     const start = () => {
@@ -244,31 +282,47 @@ export class GrandAudio implements PianoAudio {
     voice.startAt = at;
     voice.releaseAt = releaseAt;
     if (releaseAt !== undefined) {
-      const tail = midi >= 89 ? 1.2 : 0.13 + Math.max(0, 60 - midi) * 0.002;
+      const tail = damperReleaseSeconds(midi);
       gain.gain.setValueAtTime(gain.gain.value, releaseAt);
       gain.gain.exponentialRampToValueAtTime(0.0001, releaseAt + tail);
     }
     source.onended = () => {
-      this.voices.delete(voice.id);
+      if (this.voices.get(voice.id) === voice) this.voices.delete(voice.id);
       source.disconnect();
       gain.disconnect();
       filter.disconnect();
       pan.disconnect();
+      // Notify the state only when this pitch has no other live voice left, so
+      // a superseded retrigger tail never clears a still-ringing new strike.
       if (
-        !voice.score &&
-        ![...this.voices.values()].some((v) => v.midi === midi && !v.released)
+        ![...this.voices.values()].some(
+          (v) => v.midi === midi && !v.released,
+        )
       )
         this.onEnd?.(midi);
     };
     source.start(at, sampleOffset * source.playbackRate.value);
     if (releaseAt !== undefined) {
-      const tail = midi >= 89 ? 1.2 : 0.13 + Math.max(0, 60 - midi) * 0.002;
+      const tail = damperReleaseSeconds(midi);
       source.stop(releaseAt + tail + 0.02);
     }
   }
   scheduleNote(note: ScoreVoice, origin: number, resumeFrom = 0) {
     if (!this.context || this.status !== 'ready')
       throw Error('Audio not ready');
+    this.enforceCap();
+    // A live performer voice already owns this pitch (the unified PianoState
+    // keeps its damper open until every source releases). Joining it avoids a
+    // second stacked sample; the state-driven release closes it at the right
+    // time. Released tails do not count, so a freshly keyed repeat still gets
+    // its own scheduled note.
+    if (
+      this.voices.size &&
+      [...this.voices.values()].some(
+        (v) => v.midi === note.midi && !v.score && !v.released,
+      )
+    )
+      return;
     const voice: Voice = {
       midi: note.midi,
       id: ++this.nextId,
@@ -287,7 +341,7 @@ export class GrandAudio implements PianoAudio {
   }
   cancelScore() {
     for (const voice of this.voices.values())
-      if (voice.score) this.stopVoice(voice, 0.025);
+      if (voice.score && !voice.released) this.stopVoice(voice, 0.025);
   }
   capture() {
     if (!this.context || !this.analyser) throw Error('Audio not ready');
@@ -301,13 +355,16 @@ export class GrandAudio implements PianoAudio {
       },
     };
   }
+  /** The authoritative damper-close command from PianoState, fired only once
+   *  every source (manual keys, UI pointers, score events) has released the
+   *  pitch and neither sustain nor sostenuto keeps its damper off. It closes
+   *  whichever controlled voice currently rings for the pitch, including a
+   *  sample-clock score voice whose own release automation is now reconciled
+   *  with the visible damper. */
   release(midi: number) {
     for (const v of this.voices.values())
-      if (!v.score && v.midi === midi)
-        this.stopVoice(
-          v,
-          midi >= 89 ? 1.2 : 0.13 + Math.max(0, 60 - midi) * 0.002,
-        );
+      if (v.midi === midi && !v.released)
+        this.stopVoice(v, damperReleaseSeconds(midi));
   }
   private stopVoice(voice: Voice, seconds: number) {
     if (voice.released) return;
@@ -320,7 +377,11 @@ export class GrandAudio implements PianoAudio {
     voice.gain.gain.cancelScheduledValues(t);
     voice.gain.gain.setValueAtTime(voice.gain.gain.value, t);
     voice.gain.gain.exponentialRampToValueAtTime(0.0001, t + seconds);
-    voice.source.stop(t + seconds + 0.02);
+    try {
+      voice.source.stop(t + seconds + 0.02);
+    } catch {
+      // The source may already have been stopped by a scheduled release.
+    }
   }
   silence() {
     for (const v of this.voices.values()) this.stopVoice(v, 0.025);
@@ -333,6 +394,8 @@ export class GrandAudio implements PianoAudio {
       status: this.status,
       context: this.context?.state ?? 'none',
       samples: this.buffers.size,
+      records: this.voices.size,
+      limit: MAX_VOICES,
       voices: [...this.voices.values()].filter(
         (v) =>
           !v.released &&

@@ -10,6 +10,19 @@ export type PianoSnapshot = {
   captured: number[];
   lastNote: number | null;
 };
+/** MIDI range of the 88-key instrument. The logical registries are pitch-keyed,
+ *  so they can never hold more than 88 distinct notes. */
+export const PIANO_MIN_MIDI = 21;
+export const PIANO_MAX_MIDI = 108;
+/** Sources owned by the score transport (`demo:0`, `demo:note:12`,
+ *  `demo:pedal:0:2`, ...). Their audio is scheduled on the sample clock by
+ *  PianoTransport/GrandAudio.scheduleNote; PianoState tracks them for ownership,
+ *  damper decisions and the visible mechanism but must not fire the live
+ *  `attack` adapter a second time. */
+export const SCORE_SOURCE_PREFIX = 'demo:';
+export function isScoreSource(source: string) {
+  return source.startsWith(SCORE_SOURCE_PREFIX);
+}
 /** Source ownership prevents a mouse release from stopping a keyboard-held note. */
 export class PianoState {
   held = new Map<number, Set<string>>();
@@ -37,7 +50,12 @@ export class PianoState {
     this.onChange?.(this.snapshot());
   }
   noteOn(midi: number, source: string, velocity = 0.78, retrigger = false) {
-    if (!Number.isInteger(midi) || midi < 21 || midi > 108) return;
+    if (
+      !Number.isInteger(midi) ||
+      midi < PIANO_MIN_MIDI ||
+      midi > PIANO_MAX_MIDI
+    )
+      return;
     const sources = this.held.get(midi) ?? new Set<string>();
     if (sources.has(source)) return;
     const alreadyHeld = sources.size > 0;
@@ -46,7 +64,10 @@ export class PianoState {
     this.lastNote = midi;
     if (!alreadyHeld || retrigger) {
       this.sounding.add(midi);
-      if (!this.visualOnly)
+      // Score sources already have sample-accurate scheduled voices; only live
+      // performers drive the immediate attack adapter. `visualOnly` remains as
+      // a global mute for purely visual embeddings.
+      if (!this.visualOnly && !isScoreSource(source))
         this.audio.attack(
           midi,
           Math.max(0.1, Math.min(1, velocity)),

@@ -193,6 +193,8 @@ export default function Home() {
     const o = Math.max(1, Math.min(6, n));
     player.current?.releaseSource('key:');
     player.current?.releaseSource('ui:');
+    player.current?.releaseSource('pedal-ui:');
+    world.current?.releasePointers();
     keysDown.current.clear();
     activePointers.current.clear();
     octaveRef.current = o;
@@ -247,21 +249,20 @@ export default function Home() {
       release: m => sound.release(m),
       silence: () => sound.silenceManual(),
     });
-    const demoState = new PianoState({ attack() {}, release() {}, silence() {} });
     player.current = state;
-    transport.current = new PianoTransport(sound, demoState);
+    // Manual playing, on-screen/3D pointers and the score transport all drive
+    // this one authoritative state. The transport uses `demo:` source ids, so
+    // source refcounts, damper eligibility and the visible mechanism reconcile
+    // across every input source instead of merging two parallel state trees.
+    transport.current = new PianoTransport(sound, state);
     sound.onEnd = (m) => state.ended(m);
     const refresh = () => {
       if (disposed) return;
-      const manual = state.snapshot(), demo = demoState.snapshot();
-      if (!demoRef.current) world.current?.sheet.syncManual(manual.held, manual.pedals, performance.now() / 1000);
-      const s = {
-        held: [...new Set([...manual.held, ...demo.held])],
-        sounding: [...new Set([...manual.sounding, ...demo.sounding])],
-        captured: [...new Set([...manual.captured, ...demo.captured])],
-        pedals: manual.pedals.map((down, i) => down || demo.pedals[i]),
-        lastNote: manual.held.length ? manual.lastNote : demo.lastNote,
-      };
+      const s = state.snapshot();
+      // Live notation transcription follows manual playing only; while the
+      // score transport is active the sheet presents the chosen score.
+      if (!demoRef.current)
+        world.current?.sheet.syncManual(s.held, s.pedals, performance.now() / 1000);
       setSnapshot(s);
       if (world.current) {
         world.current.held = new Set(s.held);
@@ -271,9 +272,7 @@ export default function Home() {
       }
     };
     state.onChange = refresh;
-    demoState.onChange = refresh;
     state.onStrike = (m) => world.current?.model.strike(m);
-    demoState.onStrike = state.onStrike;
     import('@/lib/piano-world')
       .then(({ PianoWorld }) => {
         if (!disposed && host.current) {
@@ -364,8 +363,13 @@ export default function Home() {
       }
     };
     const blur = () => {
-      // Only release physical input; the independent score clock keeps running.
-      state.allOff();
+      // Release only physical input sources. The score transport's `demo:`
+      // ownership and its sample clock keep running (and the transport's own
+      // visibilitychange handler keeps queuing audio), so clearing the whole
+      // state here would lift the visible keys while the score still sounds.
+      state.releaseSource('key:');
+      state.releaseSource('ui:');
+      state.releaseSource('pedal-ui:');
       world.current?.releasePointers();
       activePointers.current.clear();
       keysDown.current.clear();

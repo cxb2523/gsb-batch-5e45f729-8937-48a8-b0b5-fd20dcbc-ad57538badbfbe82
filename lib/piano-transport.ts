@@ -25,8 +25,11 @@ export class PianoTransport {
     startPosition = 0,
   ) {
     this.stop();
-    this.state.allOff();
-    this.state.visualOnly = true;
+    // Only the transport's own score sources are reset. The state may be shared
+    // with live manual playing, whose sources (key:/ui:/3d:) must survive a
+    // play/seek; PianoState itself routes `demo:` sources away from the live
+    // attack adapter because their audio is scheduled below.
+    this.state.releaseSource('demo:');
     const offset = Math.max(0, Math.min(score.duration, startPosition));
     const origin = this.audio.context!.currentTime + leadIn - offset;
     this.origin = origin;
@@ -97,6 +100,5 @@ export class PianoTransport {
     cancelAnimationFrame(this.frame);
     if (cancelAudio) this.audio.cancelScore();
     this.state.releaseSource('demo:');
-    this.state.visualOnly = false;
   }
 }
