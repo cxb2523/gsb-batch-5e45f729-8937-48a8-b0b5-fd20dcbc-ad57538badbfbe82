@@ -58,6 +58,13 @@ interface PendingPlay {
 }
 
 /**
+ * Upper bound on the pre-unlock queue. Without a cap, sounds requested on
+ * every frame while the game sits on a locked loading screen accumulate
+ * unbounded and would all fire (or be TTL-dropped) in one burst at unlock.
+ */
+const MAX_PENDING = 128;
+
+/**
  * Top-level audio API. Composes ChannelManager + VoicePool + BgmController
  * behind one façade and adds:
  *
@@ -84,6 +91,14 @@ export class AudioService {
     private unlockHandlersInstalled = false;
     private unlockListener: ((e: Event) => void) | null = null;
     private unlockTarget: WindowEventHandlers | null;
+    /** Guards the unlock path so the queued sounds are flushed exactly once. */
+    private flushInFlight = false;
+    private flushedOnce = false;
+    private destroyed = false;
+    /** Last applied scene state — makes applyScenePolicy a true no-op on repeats. */
+    private lastSceneState: SceneState | null = null;
+    /** Whole-context suspend (master policy); tracked so repeats don't thrash the context. */
+    private contextSuspendedByPolicy = false;
 
     constructor(cfg: AudioServiceConfig) {
         this.backend = cfg.backend;
@@ -99,7 +114,9 @@ export class AudioService {
         this.voicePool = new VoicePool(this.backend, cfg.voicePool);
 
         if (this.backend.isUnlocked()) {
-            this.flushPending();
+            // Already unlocked at construction — nothing queued yet, just
+            // mark the milestone so later unlock() calls can't double-flush.
+            this.flushedOnce = true;
         } else {
             this.installUnlockListener();
         }
@@ -129,8 +146,13 @@ export class AudioService {
     // ── SFX / UI / 3D Spatial ─────────────────────────────────────────
 
     playSfx(key: string, opts: SfxOptions = {}): VoiceHandle | null {
-        if (!this.backend.isUnlocked()) {
-            this.pending.push({
+        if (this.destroyed) return null;
+        // Only sounds requested BEFORE the first-ever unlock are queued.
+        // Post-unlock, a transiently re-suspended context still accepts
+        // sources and starts them when it resumes, so we never re-queue —
+        // a re-queue could never be flushed again (unlock is one-shot).
+        if (!this.flushedOnce) {
+            this.enqueuePending({
                 kind: 'sfx',
                 enqueuedAt: this.backend.now(),
                 replay: () => this.playSfx(key, opts),
@@ -172,8 +194,9 @@ export class AudioService {
     // ── BGM ───────────────────────────────────────────────────────────
 
     playBgm(key: string, opts: BgmOptions = {}): void {
-        if (!this.backend.isUnlocked()) {
-            this.pending.push({
+        if (this.destroyed) return;
+        if (!this.flushedOnce) {
+            this.enqueuePending({
                 kind: 'bgm',
                 enqueuedAt: this.backend.now(),
                 replay: () => this.playBgm(key, opts),
@@ -223,23 +246,37 @@ export class AudioService {
     // ── Scene state ───────────────────────────────────────────────────
 
     /**
-     * Apply a scene state's channel policy. Idempotent — calling with the
-     * same state twice does no extra work in steady-state, but the duck
-     * accumulates if BACKGROUND is re-applied without the prior duck being
-     * canceled. AudioService keeps a tracking handle per channel mode so
-     * repeat calls don't pile up.
+     * Apply a scene state's channel policy. Fully idempotent:
+     *
+     *   - Re-applying the same state is a no-op (no restarted ramps, no
+     *     re-created ducks, no context suspend/resume thrash).
+     *   - Per-channel policy ducks are tracked in `policyDucks`; an existing
+     *     one is canceled before a new mode is applied, so BACKGROUND
+     *     re-application can never stack duck entries or leave a channel
+     *     stuck below the user's volume.
+     *   - Returning to ACTIVE restores every channel to the user-configured
+     *     volume/mute — policy ducks are canceled and suspension is lifted
+     *     without touching the user-facing ChannelManager values.
      */
     applyScenePolicy(state: SceneState): void {
+        if (this.destroyed) return;
+        if (this.lastSceneState === state) return;
+        this.lastSceneState = state;
+
         const policy = SCENE_POLICIES[state];
         for (const ch of SUB_CHANNEL_KEYS) {
             this.applyChannelMode(ch, policy[ch]);
         }
-        // Master is special — only suspend/play, never duck30 (BACKGROUND
-        // doesn't duck master). Apply directly.
-        if (policy.master === 'suspend') {
-            this.backend.suspend();
+        // Master is special — only whole-context suspend/play, never duck30
+        // (BACKGROUND doesn't duck master). Track the desired state so
+        // repeat policies don't keep calling ctx.suspend()/resume().
+        const shouldSuspend = policy.master === 'suspend';
+        if (shouldSuspend === this.contextSuspendedByPolicy) return;
+        this.contextSuspendedByPolicy = shouldSuspend;
+        if (shouldSuspend) {
+            void this.backend.suspend();
         } else {
-            this.backend.resume();
+            void this.backend.resume();
         }
     }
 
@@ -315,21 +352,54 @@ export class AudioService {
 
     /** Manually trigger an unlock attempt — used by sandbox "Click here" button. */
     async unlock(): Promise<boolean> {
-        const ok = await this.backend.unlock();
-        if (ok) this.flushPending();
-        return ok;
+        // Once the queue has been flushed (or the backend was born unlocked),
+        // further gestures/retries must not replay anything.
+        if (this.flushedOnce) return this.backend.isUnlocked();
+        // Coalesce overlapping unlock attempts (two gestures in the same tick
+        // both await backend.unlock) — only the first flushes.
+        if (this.flushInFlight) return false;
+        this.flushInFlight = true;
+        try {
+            const ok = await this.backend.unlock();
+            if (ok) {
+                this.flushedOnce = true;
+                this.removeUnlockListener();
+                this.flushPending();
+            }
+            return ok;
+        } finally {
+            this.flushInFlight = false;
+        }
     }
 
     // ── Cleanup ───────────────────────────────────────────────────────
 
     destroy(): void {
+        this.destroyed = true;
         this.removeUnlockListener();
+        // Drop anything still queued — replays must never fire against a
+        // torn-down backend after destroy().
+        this.pending = [];
+        for (const h of this.policyDucks.values()) h.cancel();
+        this.policyDucks.clear();
+        this.lastSceneState = null;
         this.voicePool.stopAll(0);
         this.bgm.stop(0);
         this.backend.dispose();
     }
 
     // ── Private ───────────────────────────────────────────────────────
+
+    private enqueuePending(entry: PendingPlay): void {
+        if (this.pending.length >= MAX_PENDING) {
+            // Drop the OLDEST entry first; prefer keeping recent requests.
+            // BGM is never evicted by SFX pressure — only evict SFX entries.
+            const idx = this.pending.findIndex((p) => p.kind === 'sfx');
+            if (idx >= 0) this.pending.splice(idx, 1);
+            else return; // queue is all BGM (at most a handful) — refuse new ones
+        }
+        this.pending.push(entry);
+    }
 
     private flushPending(): void {
         const now = this.backend.now();
@@ -344,6 +414,8 @@ export class AudioService {
         this.unlockHandlersInstalled = true;
 
         this.unlockListener = () => {
+            // Fire-and-forget; unlock() itself is idempotent and single-flush,
+            // so repeated keydown/pointerdown gestures are harmless.
             void this.unlock();
         };
         // Attach to keydown + pointerdown — first of either wins.

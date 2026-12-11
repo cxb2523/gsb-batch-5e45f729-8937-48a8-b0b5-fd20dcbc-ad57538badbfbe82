@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Audio scene-state / autoplay-unlock / user-volume coordination (`audio/`)**:
+  - `ChannelManager` now treats channel suspension as an orthogonal gain factor recomputed together with the duck stack instead of overwriting the backend duck gain. Suspend → duck → resume sequences no longer leave channels stuck silent (background-return bug) or stuck loud while paused; user volume/mute values are never touched by scene policy.
+  - `AudioService.applyScenePolicy()` is now fully idempotent: re-applying the same scene state is a no-op (no re-created ducks, no restarted ramps, no context suspend/resume thrash). Policy ducks are canceled per channel before a new mode is applied, so repeated BACKGROUND transitions can no longer stack duck entries and drive a channel's volume toward zero.
+  - Autoplay unlock is single-shot: the pre-unlock queue is flushed at most once, overlapping gesture-driven unlock attempts coalesce, gesture listeners are removed after the first successful unlock, and failed unlock attempts keep the queue intact for a later retry. Repeated gestures can no longer replay queued sounds or stack voices.
+  - Sounds requested after the first unlock are never re-queued by a transiently re-suspended context (the one-shot queue could never be flushed again); they go straight to the backend and start when the context resumes.
+  - The pre-unlock queue is capped (128 entries, oldest SFX evicted first; BGM never evicted) so loading-screen spam cannot grow it unbounded.
+  - `AudioService.destroy()` now drops the pending queue and cancels policy ducks in addition to removing gesture listeners, stopping all voices/BGM, and disposing the backend — no listeners or callbacks survive teardown.
+  - `ChannelManager` persistence registers the `audio.volume` SharedState key explicitly (the old throw/catch lazy-register path was dead code because `SharedState.set` never throws) and validates loaded snapshots, ignoring malformed/non-finite entries instead of poisoning channel volume into permanent silence.
+
 ## [0.3.1] - 2026-12-08
 
 ### Fixed

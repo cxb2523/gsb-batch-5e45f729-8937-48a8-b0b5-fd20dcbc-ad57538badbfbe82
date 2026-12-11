@@ -108,17 +108,27 @@ export class ChannelManager {
     }
 
     // ── Suspend / resume (scene state hooks) ──────────────────────────
+    //
+    // Suspension is an ORTHOGONAL gain factor on top of user volume and the
+    // duck stack — it is recomputed together with the duck multiplier
+    // (`recomputeDuck`) rather than written straight to the backend. Writing
+    // it directly used to clobber whatever duck gain was active (and vice
+    // versa), so e.g. suspend → duck → resume left the channel stuck muted
+    // or stuck ducked. Both flags are idempotent: re-applying the same state
+    // never touches the backend.
 
     suspend(channel: SubChannelKey): void {
         const s = this.channels.get(channel)!;
+        if (s.suspended) return;
         s.suspended = true;
-        this.backend.suspendChannel(channel);
+        this.recomputeDuck(channel);
     }
 
     resume(channel: SubChannelKey): void {
         const s = this.channels.get(channel)!;
+        if (!s.suspended) return;
         s.suspended = false;
-        this.backend.resumeChannel(channel);
+        this.recomputeDuck(channel);
     }
 
     isSuspended(channel: SubChannelKey): boolean {
@@ -182,10 +192,18 @@ export class ChannelManager {
 
     /**
      * Effective duck = min(toMultiplier) over the active stack; default 1.
+     * A suspended channel forces the multiplier to 0 — suspension and ducking
+     * compose instead of overwriting each other, so resuming simply restores
+     * whatever the active duck stack (or no duck) prescribes.
      * Ramp is the latest entry's attackMs (going down) — the entries that
      * already settled don't fight for ramp duration.
      */
     private recomputeDuck(channel: ChannelKey): void {
+        const state = this.channels.get(channel)!;
+        if (state.suspended) {
+            this.backend.setChannelDuck(channel, 0, 30);
+            return;
+        }
         const stack = this.duckStacks.get(channel)!;
         const minMul = stack.reduce((m, e) => Math.min(m, e.toMultiplier), 1);
         const rampMs = stack.length > 0 ? stack[stack.length - 1].attackMs : 400;
@@ -206,27 +224,32 @@ export class ChannelManager {
         for (const [ch, s] of this.channels) {
             snapshot[ch] = { volume: s.volume, muted: s.muted };
         }
-        try {
-            this.shared.set(STORAGE_KEY, snapshot);
-        } catch {
-            // Key not yet registered — register lazily.
+        // Register explicitly the first time. The old code relied on set()
+        // throwing for an unknown key — SharedState.set never throws, which
+        // meant the catch/register branch was dead code.
+        if (!this.shared.has(STORAGE_KEY)) {
             this.shared.register(STORAGE_KEY, snapshot);
+        } else {
+            this.shared.set(STORAGE_KEY, snapshot);
         }
     }
 
     private loadFromShared(): void {
-        if (!this.shared) return;
+        if (!this.shared || !this.shared.has(STORAGE_KEY)) return;
         let snap: PersistedSnapshot | undefined;
         try {
             snap = this.shared.get<PersistedSnapshot>(STORAGE_KEY);
         } catch {
-            // Not registered yet — nothing to load.
             return;
         }
-        if (!snap) return;
+        if (!snap || typeof snap !== 'object') return;
         for (const ch of CHANNEL_KEYS) {
             const s = snap[ch];
-            if (!s) continue;
+            // Ignore malformed entries instead of poisoning channel state —
+            // a half-written snapshot used to turn volumes into NaN, which
+            // the backend then rendered as silent forever.
+            if (!s || typeof s !== 'object') continue;
+            if (typeof s.volume !== 'number' || !Number.isFinite(s.volume)) continue;
             const state = this.channels.get(ch)!;
             state.volume = clamp01(s.volume);
             state.muted = !!s.muted;
