@@ -37,6 +37,9 @@ interface MediaJob {
 const CACHE_LIMIT=1024*1024*1024;
 const FILE_LIMIT=150*1024*1024;
 const SPACE_RESERVE=1024*1024*1024;
+// Written into a target directory before copying so an interrupted migration can be
+// recognized and cleaned on a later retry. Absent means the folder was not ours.
+const MIGRATION_MANIFEST='.migration-manifest.json';
 const cancelled=()=>new AppError('CANCELLED','播放准备已取消');
 function check(signal:AbortSignal){if(signal.aborted)throw cancelled()}
 // Resource lookups may finish late; cancellation must prevent them starting a download.
@@ -54,7 +57,9 @@ export class MediaCache {
  private activeJobs=new Set<MediaJob>();
  private groups:BackgroundGroup[]=[];
  private groupCursor=0;
- private suspended=false;
+ private deleting=false;
+ private migrating=false;
+ private migrationRequested=false;
  private window:string[]=[];
  private protectedIds=new Set<string>();
  private pausedMessage='';
@@ -73,6 +78,8 @@ export class MediaCache {
   if(/^[a-f0-9]{32}\.partial\.mp4$/.test(name)){const info=await stat(path.join(this.directory,name));if(info.size<=FILE_LIMIT&&Date.now()-info.mtimeMs<7*86400000)this.partialBytes.set(name,info.size);else{await unlink(path.join(this.directory,name)).catch(()=>{});await unlink(path.join(this.directory,name.replace('.mp4','.json'))).catch(()=>{})}}
  }
   const liveKeys=new Set([...this.entries.values()].map(e=>e.key));for(const name of await readdir(this.directory)){if(/^[a-f0-9]{32}\.(?:mp4|json)$/.test(name)&&!liveKeys.has(name.split('.')[0]))await unlink(path.join(this.directory,name)).catch(()=>{})}
+  // A manifest here means a migration committed but exit raced the cleanup; the directory is already authoritative.
+  await unlink(path.join(this.directory,MIGRATION_MANIFEST)).catch(()=>{});
   // Defer size/age eviction until a work is opened so a completed series survives restart.
  }
  setBufferWindow(ids:string[]):BufferState{
@@ -107,14 +114,17 @@ export class MediaCache {
   this.pump();
  }
  retryBuffer(ids?:string[]){
-  if(this.closing)return this.bufferState();this.pausedMessage='';if(ids)for(const id of ids)this.failed.delete(id);else this.failed.clear();
+  if(this.closing)return this.bufferState();
+  if(this.migrating||this.migrationRequested)throw new AppError('CACHE_MOVING','正在迁移缓存，请等待完成后再重试缓存');
+  this.pausedMessage='';if(ids)for(const id of ids)this.failed.delete(id);else this.failed.clear();
   if(!ids&&this.window[0]&&!this.entries.has(this.window[0])&&!this.jobs.has(this.window[0]))this.enqueue(this.window[0],false,true);
   this.pump();return this.bufferState();
  }
  prepare(id:string,force=false):Promise<Playback>{
   if(!validId(id))return Promise.reject(new AppError('INVALID_INPUT','剧集编号无效'));
   if(this.closing)return Promise.reject(cancelled());
-  if(this.suspended)return Promise.reject(new AppError('CACHE_MOVING','正在迁移缓存，请稍后再播放'));
+  if(this.migrating||this.migrationRequested)return Promise.reject(new AppError('CACHE_MOVING','正在迁移缓存，请等待完成后再播放'));
+  if(this.deleting)return Promise.reject(new AppError('CACHE_BUSY','正在删除缓存，请稍后再播放'));
   const cached=this.cached(id);if(cached&&!force){cached.touched=Date.now();return Promise.resolve(this.result(cached))}
   const existing=this.jobs.get(id);
   if(existing&&!existing.controller.signal.aborted){if(force&&existing.everReady)this.cancel(existing);else{existing.foreground=true;if(existing.progressivePlayback)existing.resolve(existing.progressivePlayback);if(existing.progress?.stage==='waiting')this.prioritizeProcessing(existing.controller.signal);return existing.promise}}
@@ -179,9 +189,9 @@ export class MediaCache {
  }
  async deleteEpisodes(ids:string[]):Promise<{freedBytes:number}>{
   if(!Array.isArray(ids)||ids.length>5000||ids.some(id=>!validId(id))||new Set(ids).size!==ids.length)throw new AppError('INVALID_INPUT','删除缓存的分集列表无效');
-  if(this.suspended||this.closing)throw new AppError('CACHE_BUSY','缓存正在迁移或退出，请稍后再删除');
+  if(this.migrating||this.migrationRequested||this.deleting||this.closing)throw new AppError('CACHE_BUSY','缓存正在迁移或退出，请稍后再删除');
   if(ids.some(id=>this.window.includes(id)))throw new AppError('CACHE_IN_USE','作品仍在播放页打开，请先返回缓存中心再删除');
-  this.suspended=true;let freedBytes=0,failed=false;
+  this.deleting=true;let freedBytes=0,failed=false;
   try{
    const selected=new Set(ids),pending=[...new Set([...this.jobs.values(),...this.activeJobs])].filter(job=>selected.has(job.id));
    for(const job of pending)this.cancel(job);await Promise.allSettled(pending.map(job=>job.completion??job.promise));
@@ -194,7 +204,7 @@ export class MediaCache {
    }
    if(failed)throw new AppError('CACHE_DELETE','部分缓存文件无法删除，任务已暂停；请关闭占用文件的程序或检查目录权限后重试删除');
    return {freedBytes};
-  }finally{this.suspended=false;this.pump()}
+  }finally{this.deleting=false;this.pump()}
  }
  get location(){return this.directory}
  get usedBytes(){return [...this.entries.values()].reduce((sum,entry)=>sum+(entry.bytes||0),0)+[...this.partialBytes.values()].reduce((sum,bytes)=>sum+bytes,0)}
@@ -204,34 +214,80 @@ export class MediaCache {
  private projectedBytes(){let bytes=this.usedBytes;for(const job of this.activeJobs){if(job.controller.signal.aborted||job.capacityBytes===undefined)continue;bytes-=this.partialBytes.get(this.partialName(job.id,job.quality)+'.mp4')||0;if(!job.capacityCommitted)bytes+=job.capacityBytes-(this.entries.get(job.id)?.bytes||0)}return bytes}
  private checkBudget(job:MediaJob){if(this.maxBytes&&this.projectedBytes()>this.maxBytes){job.capacityBytes=undefined;throw new AppError('CACHE_BUDGET','缓存额度不足，已暂停新任务；请清理缓存或提高缓存额度后重试')}}
  async freeBytes(){const info=await statfs(this.directory);return info.bavail*info.bsize}
- async relocate(destination:string,commit:()=>Promise<void>){
-  if(this.suspended||this.closing)throw new AppError('CACHE_BUSY','缓存正在迁移或退出，请稍后重试');
+ // Called synchronously by the owner before it queues any migration work. New preparation,
+ // deletion and further migrations are rejected from this point until releaseMigration().
+ beginMigration():void{
+  if(this.closing)throw new AppError('CACHE_BUSY','应用正在退出，请稍后重试');
+  if(this.migrating||this.migrationRequested||this.deleting)throw new AppError('CACHE_BUSY','缓存正在迁移或正在删除缓存，请稍后重试');
+  this.migrationRequested=true
+ }
+ releaseMigration():void{this.migrationRequested=false;this.pump()}
+ async relocate(destination:string,commit:()=>Promise<void>):Promise<void>{
+  this.beginMigration();
+  try{await this.relocateReserved(destination,commit)}finally{this.releaseMigration()}
+ }
+ // Runs a migration while the caller already holds the reservation from beginMigration().
+ // Used by the cache manager so a queued migration keeps new work rejected from the moment
+ // the user requests it, not only when the copy actually starts. The caller releases it.
+ async relocateReserved(destination:string,commit:()=>Promise<void>):Promise<void>{
   const source=path.resolve(this.directory),target=path.resolve(destination);
   if(source.toLowerCase()===target.toLowerCase())return;
   const nested=(a:string,b:string)=>{const relative=path.relative(a,b);return relative===''||(!relative.startsWith('..')&&!path.isAbsolute(relative))};
   if(nested(source,target)||nested(target,source))throw new AppError('CACHE_PATH','新旧缓存目录不能相互包含');
-  this.suspended=true;const copied:string[]=[];
+  const files:string[]=[];let manifestWritten=false;
   try{
    const pending=[...new Set([...this.jobs.values(),...this.activeJobs])];for(const job of pending)this.cancel(job);await Promise.allSettled(pending.map(job=>job.completion??job.promise));
-   await mkdir(target,{recursive:true});if((await readdir(target)).length)throw new AppError('CACHE_PATH','目标专用缓存文件夹不是空文件夹，请选择其他位置');
+   // Only start the point of no return once every in-flight download has truly stopped.
+   this.migrating=true;
+   if(this.closing)throw cancelled();
+   await mkdir(target,{recursive:true});await this.clearStaleTarget(target);
    const info=await statfs(target);if(info.bavail*info.bsize<this.usedBytes+SPACE_RESERVE+2*FILE_LIMIT*this.concurrency)throw new AppError('DISK_SPACE','目标磁盘空间不足，原缓存及目录设置未更改');
-   const hash=async(file:string)=>{const digest=createHash('sha256');for await(const chunk of createReadStream(file))digest.update(chunk);return digest.digest('hex')};
-   for(const entry of this.entries.values())for(const suffix of ['.mp4','.json']){
-    if(this.closing)throw cancelled();const from=path.join(source,entry.key+suffix),to=path.join(target,entry.key+suffix);
-    await copyFile(from,to,constants.COPYFILE_EXCL);copied.push(to);
-    if(await hash(from)!==await hash(to))throw new AppError('CACHE_VERIFY','迁移文件校验失败，已保留原缓存');
-   }
-   for(const name of this.partialBytes.keys())for(const file of [name,name.replace('.mp4','.json')]){
-    if(this.closing)throw cancelled();const from=path.join(source,file),to=path.join(target,file);const exists=await stat(from).catch(()=>null);if(!exists)continue;
-    await copyFile(from,to,constants.COPYFILE_EXCL);copied.push(to);if(await hash(from)!==await hash(to))throw new AppError('CACHE_VERIFY','断点文件校验失败，继续使用原目录');
-   }
-   if(this.closing)throw cancelled();await commit();this.directory=target;
+   for(const entry of this.entries.values())for(const suffix of ['.mp4','.json'])files.push(entry.key+suffix);
+   for(const name of this.partialBytes.keys()){files.push(name);const checkpoint=name.replace('.mp4','.json');if(await stat(path.join(source,checkpoint)).catch(()=>null))files.push(checkpoint)}
+   // Record the intended contents before copying so an interrupted migration can be recognized and cleaned on retry.
+   const manifest=path.join(target,MIGRATION_MANIFEST);await writeFile(manifest,JSON.stringify({version:1,files}));manifestWritten=true;
+   // Stream-copy and hash each file one at a time; never hold more than one file in memory.
+   for(const file of files){if(this.closing)throw cancelled();await this.copyVerified(path.join(source,file),path.join(target,file))}
+   if(this.closing)throw cancelled();
+   // The settings commit decides which directory is authoritative. If it fails, roll back the copies and keep the source.
+   try{await commit()}catch(error){throw error instanceof AppError?error:new AppError('CACHE_MOVE','缓存目录设置未能保存，已完整保留原目录，请检查应用数据目录权限后重试')}
+   await unlink(manifest).catch(()=>{});manifestWritten=false;
+   this.directory=target;
    for(const entry of this.entries.values())entry.file=path.join(target,entry.key+'.mp4');
-  }catch(error){for(const file of copied)await unlink(file).catch(()=>{});if(error instanceof AppError)throw error;throw new AppError('CACHE_MOVE','缓存迁移失败，原缓存及目录设置未更改，请检查目标目录权限和空间')}
-  finally{this.suspended=false;this.pump()}
+  }catch(error){
+   await this.removeCopied(target,source,files);
+   // Never delete a manifest we did not write: that folder belongs to the user.
+   if(manifestWritten)await unlink(path.join(target,MIGRATION_MANIFEST)).catch(()=>{});
+   throw error instanceof AppError?error:new AppError('CACHE_MOVE','缓存迁移失败，原缓存及目录设置未更改，请检查目标目录权限和空间')
+  }finally{
+   this.migrating=false;this.pump()
+  }
+ }
+ private async copyVerified(from:string,to:string){
+  try{await copyFile(from,to,constants.COPYFILE_EXCL)}catch{throw new AppError('CACHE_MOVE','缓存迁移失败，原缓存及目录设置未更改，请检查目标目录权限和空间')}
+  // Hash both sides through the same streaming helper so verification never loads a whole file.
+  if(await this.sha256(from)!==await this.sha256(to))throw new AppError('CACHE_VERIFY','迁移文件校验失败，已完整保留原缓存并清理本次复制的目标文件')
+ }
+ // A target is usable when it is empty. If a previous run was interrupted, only files
+ // listed in its own migration manifest may be removed; anything else is a user folder.
+ private async clearStaleTarget(target:string){
+  const names=await readdir(target);if(!names.length)return;
+  if(!names.includes(MIGRATION_MANIFEST))throw new AppError('CACHE_PATH','目标专用缓存文件夹不是空文件夹，请选择其他位置');
+  const record=await readFile(path.join(target,MIGRATION_MANIFEST),'utf8').then(source=>JSON.parse(source)).catch(()=>null);
+  const allowed=record&&record.version===1&&Array.isArray(record.files)&&record.files.length<=100000&&record.files.every((name:unknown)=>typeof name==='string'&&!/[/\\]/.test(name)&&!name.startsWith('..'));
+  if(!allowed)throw new AppError('CACHE_PATH','目标专用缓存文件夹不是空文件夹，请选择其他位置');
+  const expected=new Set(record.files);
+  if(names.some(name=>name!==MIGRATION_MANIFEST&&!expected.has(name)))throw new AppError('CACHE_PATH','目标专用缓存文件夹不是空文件夹，请选择其他位置');
+  for(const name of names)await unlink(path.join(target,name)).catch(()=>{})
+ }
+ private async sha256(file:string){
+  const digest=createHash('sha256');for await(const chunk of createReadStream(file)){digest.update(chunk)}return digest.digest('hex')
+ }
+ private async removeCopied(target:string,source:string,files:string[]){
+  for(const file of files){const targetFile=path.join(target,file);if(targetFile!==path.join(source,file))await unlink(targetFile).catch(()=>{})}
  }
  private pump(){
-  if(this.closing||this.suspended)return;
+  if(this.closing||this.migrating||this.migrationRequested)return;
   while(this.activeJobs.size<this.concurrency){
   let job=[...this.jobs.values()].find(job=>job.foreground&&!job.controller.signal.aborted&&!this.activeJobs.has(job)&&![...this.activeJobs].some(other=>other.id===job.id));
   if(!job&&!this.pausedMessage){

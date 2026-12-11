@@ -44,26 +44,36 @@ export class CacheManager {
  get closeToTray(){return this.value.closeToTray}
  private sync(){this.media.setLimits({maxBytes:toBytes(this.value.limits.maxGiB,1024**3),bytesPerSecond:toBytes(this.value.limits.bandwidthMiB,1024**2)});this.media.setBackgroundGroups(this.value.tasks.map(task=>({id:task.series.id,ids:task.series.episodes.map(e=>e.id),paused:task.paused,priority:task.priority})));this.media.setConcurrency(this.value.concurrency)}
  private async save(value:Settings){const file=path.join(this.profile,'cache-settings.json');try{await writeFile(file+'.tmp',JSON.stringify(value),'utf8');await rename(file+'.tmp',file)}catch{throw new AppError('CACHE_SETTINGS','缓存任务保存失败，请检查磁盘空间及目录权限')}}
- private mutate(fn:(draft:Settings)=>void){const operation=this.pending.then(async()=>{const draft=structuredClone(this.value);fn(draft);await this.save(draft);this.value=draft;this.sync();return this.snapshot()});this.pending=operation.catch(()=>{});return operation}
+ private migrateError(){return new AppError('CACHE_BUSY','缓存正在迁移，请等待完成后再操作')}
+ private mutate(fn:(draft:Settings)=>void,allowDuringMigration=false){
+  // Reject at call time: an operation requested during a migration must not queue and then
+  // run against whichever directory the migration leaves behind. Operations queued before
+  // the migration keep their original order and complete first.
+  if(this.migrating&&!allowDuringMigration)return Promise.reject(this.migrateError())
+  const operation=this.pending.then(async()=>{const draft=structuredClone(this.value);fn(draft);await this.save(draft);this.value=draft;this.sync();return this.snapshot()});this.pending=operation.catch(()=>{});return operation
+ }
  async snapshot():Promise<CacheOverview>{
   let freeBytes=0;try{freeBytes=await this.media.freeBytes()}catch{}
   const history=new Map(this.history().map(item=>[item.seriesId,item]));
   return {directory:this.media.location,freeBytes,usedBytes:this.media.usedBytes,migrating:this.migrating,closeToTray:this.closeToTray,message:this.message,concurrency:this.value.concurrency,limits:{...this.value.limits},bytesPerSecond:this.media.downloadBytesPerSecond,tasks:this.listedTasks().map(task=>({...structuredClone(task),watched:this.watched(task,history),state:this.media.stateFor(task.series.episodes.map(e=>e.id))}))};
  }
  private listedTasks(){return [...this.value.tasks.map(task=>({...task,registered:true})),...this.value.knownSeries.filter(series=>{if(this.value.tasks.some(task=>task.series.id===series.id))return false;const ids=series.episodes.map(e=>e.id),state=this.media.stateFor(ids);return state.ready>0||(state.cachedBytes||0)>0||this.media.hasDeletionPending?.(ids)}).map(series=>({series,paused:true,createdAt:0,registered:false}))]}
- remember(series:Series){const clean=cleanSeries(series);return this.mutate(draft=>{draft.knownSeries=[...draft.knownSeries.filter(item=>item.id!==clean.id),clean].slice(-100)})}
+ remember(series:Series){const clean=cleanSeries(series);return this.mutate(draft=>{draft.knownSeries=[...draft.knownSeries.filter(item=>item.id!==clean.id),clean].slice(-100)},true)}
  add(series:Series){const clean=cleanSeries(series);return this.mutate(draft=>{const task=draft.tasks.find(task=>task.series.id===clean.id);if(task){task.series=clean;return}if(draft.tasks.length>=100)throw new AppError('CACHE_LIMIT','最多添加 100 部缓存作品，请先移除已不需要的任务');draft.tasks.push({series:clean,paused:false,createdAt:Date.now(),priority:'normal'})})}
  private watched(task:{series:Series},history:Map<string,Progress>){const last=task.series.episodes.at(-1),progress=history.get(task.series.id);return !!(last&&progress&&progress.episodeId===last.id&&progress.order===last.order&&progress.duration>0&&progress.time/progress.duration>=.95)}
  async action(id:string,action:'pause'|'resume'|'retry'|'remove'|'delete'){
   if(!validId(id)||!['pause','resume','retry','remove','delete'].includes(action))throw new AppError('INVALID_INPUT','缓存操作无效');
+  // Pause/resume/delete start or stop real downloads; during a migration they must be rejected
+  // explicitly instead of queueing until after the directory has changed.
+  if(this.migrating&&action!=='remove')throw this.migrateError();
   if(action==='delete')return this.deleteTask(id);
-  const result=await this.mutate(draft=>{let task=draft.tasks.find(task=>task.series.id===id);if(!task&&action!=='remove'){const series=draft.knownSeries.find(item=>item.id===id);if(series){if(draft.tasks.length>=100)throw new AppError('CACHE_LIMIT','最多添加 100 部后台缓存作品，请先移除不需要的任务');task={series,paused:true,createdAt:Date.now(),priority:'normal'};draft.tasks.push(task)}}if(!task)throw new AppError('CACHE_TASK','缓存任务不存在');if(action==='remove'){draft.knownSeries=[...draft.knownSeries.filter(series=>series.id!==id),task.series].slice(-100);draft.tasks=draft.tasks.filter(item=>item.series.id!==id)}else task.paused=action==='pause'});
+  const result=await this.mutate(draft=>{let task=draft.tasks.find(task=>task.series.id===id);if(!task&&action!=='remove'){const series=draft.knownSeries.find(item=>item.id===id);if(series){if(draft.tasks.length>=100)throw new AppError('CACHE_LIMIT','最多添加 100 部后台缓存作品，请先移除不需要的任务');task={series,paused:true,createdAt:Date.now(),priority:'normal'};draft.tasks.push(task)}}if(!task)throw new AppError('CACHE_TASK','缓存任务不存在');if(action==='remove'){draft.knownSeries=[...draft.knownSeries.filter(series=>series.id!==id),task.series].slice(-100);draft.tasks=draft.tasks.filter(item=>item.series.id!==id)}else task.paused=action==='pause'},action==='remove');
   if(action==='retry'||action==='resume'){const task=this.value.tasks.find(task=>task.series.id===id);this.media.retryBuffer(task?.series.episodes.map(e=>e.id));return this.snapshot()}
   return result;
  }
  private deleteTask(id:string){
+  if(this.migrating)return Promise.reject(this.migrateError());
   const operation=this.pending.then(async()=>{
-   if(this.migrating)throw new AppError('CACHE_BUSY','缓存正在迁移，请等待完成再删除');
    const draft=structuredClone(this.value);let task=draft.tasks.find(item=>item.series.id===id);if(!task){const series=draft.knownSeries.find(item=>item.id===id);if(series)task={series,paused:true,createdAt:Date.now(),priority:'normal'}}if(!task)throw new AppError('CACHE_TASK','缓存任务不存在');
    task.paused=true;await this.save(draft);this.value=draft;this.sync();
    // Persist the pause first. A failed unlink must never restart the download on relaunch.
@@ -74,6 +84,7 @@ export class CacheManager {
   });this.pending=operation.catch(()=>{});return operation;
  }
  async deleteWatched(confirmedIds?:string[]){
+  if(this.migrating)throw this.migrateError();
   const history=new Map(this.history().map(item=>[item.seriesId,item]));const selected=this.listedTasks().filter(task=>this.watched(task,history)&&(!confirmedIds||confirmedIds.includes(task.series.id))).map(task=>task.series.id);
   let count=0;for(const id of selected){await this.action(id,'delete');count++}
   this.message=count?`已清理 ${count} 部已看完作品的缓存，收藏和观看记录保留。`:'暂无可清理的已看完作品缓存。';return this.snapshot();
@@ -81,14 +92,22 @@ export class CacheManager {
  async setConcurrency(value:number){if(![2,4,6].includes(value))throw new AppError('INVALID_INPUT','请选择 2、4 或 6 路并行准备');return this.mutate(draft=>{draft.concurrency=value})}
  async setLimits(value:CacheLimits){const limits=cleanLimits(value);return this.mutate(draft=>{draft.limits=limits})}
  async setPriority(id:string,priority:CachePriority){if(!validId(id)||!validPriority(priority))throw new AppError('INVALID_INPUT','缓存任务优先级无效');return this.mutate(draft=>{const task=draft.tasks.find(item=>item.series.id===id);if(!task)throw new AppError('CACHE_TASK','缓存任务不存在');task.priority=priority})}
- setCloseToTray(enabled:boolean){if(typeof enabled!=='boolean')throw new AppError('INVALID_INPUT','关闭窗口设置无效');return this.mutate(draft=>{draft.closeToTray=enabled})}
+ setCloseToTray(enabled:boolean){if(typeof enabled!=='boolean')throw new AppError('INVALID_INPUT','关闭窗口设置无效');return this.mutate(draft=>{draft.closeToTray=enabled},true)}
  migrate(destination:string){
-  if(this.migrating)return Promise.reject(new AppError('CACHE_BUSY','缓存正在迁移，请等待完成'));this.migrating=true;
+  if(this.migrating)return Promise.reject(new AppError('CACHE_BUSY','缓存正在迁移，请等待完成'));
+  const target=path.resolve(destination);
+  if(path.basename(target)!=='HongguoManjuCache')return Promise.reject(new AppError('CACHE_PATH','请选择应用专用缓存文件夹'));
+  if(target.toLowerCase()===path.resolve(this.value.directory).toLowerCase())return this.snapshot();
+  // Reserve both the manager flag and the media reservation synchronously. Preparation, deletion
+  // and a second migration are rejected from this instant instead of queueing behind the copy.
+  this.migrating=true;
+  try{this.media.beginMigration()}catch(error){this.migrating=false;return Promise.reject(error)}
   const operation=this.pending.then(async()=>{
-   const draft={...this.value,directory:path.resolve(destination)};
-   if(path.basename(draft.directory)!=='HongguoManjuCache')throw new AppError('CACHE_PATH','请选择应用专用缓存文件夹');
-   await this.media.relocate(draft.directory,()=>this.save(draft));this.value=draft;this.message='缓存目录已切换。原目录文件已保留，可确认新目录播放正常后自行清理。';return this.snapshot();
-  }).finally(()=>{this.migrating=false});this.pending=operation.catch(()=>{});return operation;
+   // Capture the settings as they stand when the migration actually starts; edits made before
+   // this queued point must survive. Only the directory changes.
+   const draft={...this.value,directory:target};
+   await this.media.relocateReserved(target,()=>this.save(draft));this.value=draft;this.message='缓存目录已切换。原目录文件已保留，可确认新目录播放正常后自行清理。';return this.snapshot();
+  }).finally(()=>{this.media.releaseMigration();this.migrating=false});this.pending=operation.catch(()=>{});return operation;
  }
  async flush(){await this.pending}
 }
