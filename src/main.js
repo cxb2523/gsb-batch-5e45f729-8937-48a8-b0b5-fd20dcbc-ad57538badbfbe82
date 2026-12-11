@@ -1,5 +1,5 @@
 import { analyzeTrack } from "./analyzer.js";
-import { AutoDjPlayer } from "./player.js?v=20260605-1";
+import { AutoDjPlayer } from "./player.js?v=20261211-1";
 import {
   saveTrackRecord,
   deleteTrackRecord,
@@ -9,49 +9,15 @@ import {
   getMeta
 } from "./db.js";
 import { initMidi, describeMessage } from "./midi.js";
-
-const KEY_TO_CAMELOT = {
-  "C":   { n: 8,  w: "B" }, "Am":  { n: 8,  w: "A" },
-  "G":   { n: 9,  w: "B" }, "Em":  { n: 9,  w: "A" },
-  "D":   { n: 10, w: "B" }, "Bm":  { n: 10, w: "A" },
-  "A":   { n: 11, w: "B" }, "F#m": { n: 11, w: "A" }, "Gbm": { n: 11, w: "A" },
-  "E":   { n: 12, w: "B" }, "C#m": { n: 12, w: "A" }, "Dbm": { n: 12, w: "A" },
-  "B":   { n: 1,  w: "B" }, "G#m": { n: 1,  w: "A" }, "Abm": { n: 1,  w: "A" },
-  "F#":  { n: 2,  w: "B" }, "Gb":  { n: 2,  w: "B" }, "D#m": { n: 2,  w: "A" }, "Ebm": { n: 2,  w: "A" },
-  "Db":  { n: 3,  w: "B" }, "C#":  { n: 3,  w: "B" }, "A#m": { n: 3,  w: "A" }, "Bbm": { n: 3,  w: "A" },
-  "Ab":  { n: 4,  w: "B" }, "G#":  { n: 4,  w: "B" }, "Fm":  { n: 4,  w: "A" },
-  "Eb":  { n: 5,  w: "B" }, "D#":  { n: 5,  w: "B" }, "Cm":  { n: 5,  w: "A" },
-  "Bb":  { n: 6,  w: "B" }, "A#":  { n: 6,  w: "B" }, "Gm":  { n: 6,  w: "A" },
-  "F":   { n: 7,  w: "B" }, "Dm":  { n: 7,  w: "A" },
-};
-
-function toCamelot(key) {
-  const c = KEY_TO_CAMELOT[key];
-  return c ? `${c.n}${c.w}` : null;
-}
-
-function keyCompatibility(keyA, keyB) {
-  if (!keyA || !keyB) return 0.5;
-  const a = KEY_TO_CAMELOT[keyA];
-  const b = KEY_TO_CAMELOT[keyB];
-  if (!a || !b) return 0.5;
-  if (a.n === b.n && a.w === b.w) return 1.0;
-  if (a.n === b.n) return 0.8;
-  const diff = Math.min(Math.abs(a.n - b.n), 12 - Math.abs(a.n - b.n));
-  if (diff === 1 && a.w === b.w) return 0.85;
-  if (diff === 1) return 0.6;
-  return 0.1;
-}
-
-function bpmCompatibility(bpmA, bpmB) {
-  if (!bpmA || !bpmB) return 0.35;
-  const diff = Math.min(
-    Math.abs(bpmA - bpmB),
-    Math.abs(bpmA - bpmB * 2),
-    Math.abs(bpmA * 2 - bpmB)
-  );
-  return 1 - Math.min(1, diff / 14);
-}
+import {
+  buildMixDecision,
+  clamp,
+  isAnalysisReady,
+  planMarkersFor,
+  scoreTransition as scoreTransitionShared,
+  snapToBeat,
+  toCamelot
+} from "./mixplan.js";
 
 const state = {
   tracks: [],
@@ -203,71 +169,25 @@ function bindPlatter(platter, displayDeck) {
 }
 
 // Snap a time to the nearest beat of a track's grid (the chosen snap mode).
-function snapToBeat(seconds, analysis) {
-  const interval = analysis?.beatInterval;
-  if (!interval) return seconds;
-  const first = analysis.firstBeat ?? 0;
-  return first + Math.round((seconds - first) / interval) * interval;
+// (snapToBeat is imported from mixplan.js so UI and player share one grid.)
+
+// Live engine settings in the shape the shared decision module expects.
+function mixSettings() {
+  const cap = Number(elements.crossfadeInput?.value);
+  return {
+    radioEdit: !!elements.radioEditInput?.checked,
+    autoCrossfade: !!elements.crossfadeAutoInput?.checked,
+    crossfadeCap: Number.isFinite(cap) && cap > 0 ? cap : 24,
+    beatmatch: !!elements.beatmatchInput?.checked,
+    tempoTolerance: Number(elements.tempoTolInput?.value) || 0.06,
+    curve: elements.crossfadeCurveInput?.value ?? "power"
+  };
 }
 
-// Estimate the crossfade length for one track, mirroring the player's logic so
-// the mix marker matches what will actually happen.
-function estimateFade(analysis) {
-  const cap = Math.max(4, Number(elements.crossfadeInput.value) || 24);
-  let fade = cap;
-  if (elements.crossfadeAutoInput.checked && analysis?.bpm) {
-    const beatSec = 60 / analysis.bpm;
-    const energy = analysis.energy ?? 0.5;
-    const beats = energy > 0.66 ? 16 : energy > 0.4 ? 32 : 48;
-    fade = Math.min(Math.max(beats * beatSec, 8), Math.max(8, cap));
-  }
-  if (Number.isFinite(analysis?.mixableOutro) && analysis.mixableOutro > 0) {
-    fade = Math.min(fade, analysis.mixableOutro);
-  }
-  return Math.max(2, fade);
-}
-
-// Where the auto crossfade starts, mirroring the player's logic, for the marker.
-function autoMixPoint(analysis, duration) {
-  if (!analysis) return NaN;
-  if (elements.radioEditInput?.checked) {
-    const radio = radioMixPoint(analysis, duration);
-    if (Number.isFinite(radio)) return radio;
-  }
-  return standardMixPoint(analysis, duration);
-}
-
-function standardMixPoint(analysis, duration) {
-  const fade = estimateFade(analysis);
-  const cueIn = analysis.cueIn ?? 0;
-  const cueOut = analysis.cueOut ?? duration;
-  const conservativeCueOut = duration
-    ? Math.min(duration, Math.max(cueOut, cueIn + (duration - cueIn) * 0.78))
-    : cueOut;
-  return Math.max(cueIn, conservativeCueOut - fade);
-}
-
-// Best automatic entry point for an incoming track: the first phrase boundary at
-// or after the (vocal-free) cue-in, snapped to the beat grid. Mirrors the player.
-function autoEntry(analysis) {
-  if (!analysis) return 0;
-  if (elements.radioEditInput?.checked) {
-    const radio = radioEntryPoint(analysis);
-    if (Number.isFinite(radio)) return radio;
-  }
-  return standardEntryPoint(analysis);
-}
-
-function standardEntryPoint(analysis) {
-  const cue = analysis.cueIn ?? 0;
-  const anchor = analysis.phraseAnchor ?? analysis.downbeat ?? analysis.firstBeat;
-  const interval = analysis.phraseInterval ?? analysis.barInterval ?? analysis.beatInterval;
-  if (anchor == null || !interval) return cue;
-  const k = Math.max(0, Math.round((cue - anchor) / interval));
-  let entry = anchor + k * interval;
-  if (entry < cue) entry += interval;
-  if (entry - cue > interval) entry -= interval;
-  return Math.max(0, entry);
+// The one decision consumed by markers, debug panel and player. Exposed to the
+// engine via player.planBuilder so what is shown is exactly what plays.
+function planForPair(outgoing, incoming) {
+  return buildMixDecision(outgoing, incoming, mixSettings());
 }
 
 // A scrubber bound to one deck. `getTrack` returns the track it should display;
@@ -292,10 +212,6 @@ function createScrubber(suffix, getDeckTrack, seekable, entryMode = false) {
   let duration = 0;
   let renderedWaveformSignature = null;
 
-  const hideMarker = (node) => {
-    if (node) node.style.display = "none";
-  };
-
   const fractionFromEvent = (event) => {
     const rect = el.bar.getBoundingClientRect();
     return Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
@@ -303,6 +219,8 @@ function createScrubber(suffix, getDeckTrack, seekable, entryMode = false) {
   const pct = (seconds) =>
     duration ? `${Math.min(100, Math.max(0, (seconds / duration) * 100)).toFixed(3)}%` : "0%";
 
+  // Size/state changes (resize, new track) redraw the waveform. A drag only moves
+  // markers, so it skips this and stays cheap.
   function draw() {
     const track = getDeckTrack();
     const analysis = track?.analysis;
@@ -330,12 +248,14 @@ function createScrubber(suffix, getDeckTrack, seekable, entryMode = false) {
       node.style.display = "block";
       node.style.left = pct(seconds);
     };
-    // On Deck B the green marker is the auto-chosen entry/mix-in point (editable);
-    // on Deck A it is the track's own cue-in.
-    const inSeconds = entryMode ? (analysis?.entryPoint ?? autoEntry(analysis)) : analysis?.cueIn;
+    // On Deck B the green marker is the auto-chosen entry point (editable); on
+    // Deck A it is the track's own cue-in. Both markers read the shared decision
+    // so they match what the player will do.
+    const markers = markerPlanFor(track);
+    const inSeconds = entryMode ? markers.entryPoint : analysis?.cueIn;
     place(el.markIn, inSeconds);
     place(el.markOut, analysis?.cueOut);
-    place(el.markMix, analysis?.mixPoint ?? autoMixPoint(analysis, duration));
+    place(el.markMix, markers.mixPoint);
 
     if (analysis?.beatInterval && duration) {
       const beat = (analysis.beatInterval / duration) * 100;
@@ -392,10 +312,14 @@ function createScrubber(suffix, getDeckTrack, seekable, entryMode = false) {
     } else if (dragging === "mix") {
       analysis.mixPoint = Math.min(Math.max(seconds, analysis.cueIn ?? 0), analysis.cueOut ?? analysis.duration);
     }
+    // While dragging, only the deck being edited is redrawn: a full render() on
+    // every pointermove would rebuild both playlists and freeze the UI.
     draw();
     if (commit) {
       persistTrack(track);
       log(`Cue ${dragging} (${track.name}) -> ${formatSeconds(seconds)}`);
+      // The drag is a real decision now: render() recomputes the plan, the debug
+      // panel and BOTH decks so the manual override is what plays.
       render(); // refresh library/queue meta and both decks
     }
   }
@@ -419,19 +343,30 @@ function createScrubber(suffix, getDeckTrack, seekable, entryMode = false) {
     });
   }
 
-  // Double-click the entry marker on Deck B to drop the manual override and let
-  // the app pick the best entry point again.
+  // Double-click a marker to drop the manual override and let the app pick the
+  // automatic point again. The entry marker only exists on Deck B; the mix point
+  // is editable on both decks, so its reset is available on both.
+  const restoreAutomatic = (kind, label) => {
+    const track = getDeckTrack();
+    if (!track?.analysis || !Number.isFinite(track.analysis[kind])) return;
+    delete track.analysis[kind];
+    persistTrack(track);
+    draw();
+    // render() rebuilds the plan, debug panel and both decks from the restored
+    // automatic choice.
+    render();
+    log(`${label} (${track.name}): tornato automatico`);
+  };
   if (entryMode) {
-    el.markIn?.addEventListener("dblclick", () => {
-      const track = getDeckTrack();
-      if (!track?.analysis) return;
-      delete track.analysis.entryPoint;
-      persistTrack(track);
-      draw();
-      render();
-      log(`Entry point (${track.name}): tornato automatico`);
+    el.markIn?.addEventListener("dblclick", (event) => {
+      event.preventDefault();
+      restoreAutomatic("entryPoint", "Entry point");
     });
   }
+  el.markMix?.addEventListener("dblclick", (event) => {
+    event.preventDefault();
+    restoreAutomatic("mixPoint", "Punto di mix");
+  });
 
   const seekFromEvent = (event) => {
     const fraction = fractionFromEvent(event);
@@ -725,8 +660,12 @@ function deckATrack() {
   return getTrack(state.focusedTrackId) ?? getTrack(state.playingTrackId);
 }
 
+// Deck B shows the track about to be mixed in — or the one already entering
+// while a fade is running, so the markers never jump to a not-yet-playing track
+// the moment the crossfade starts.
 function deckBTrack() {
-  return getTrack(selectNextTrackId(selectionAnchorTrack()));
+  return player.manualNext
+    ?? getTrack(selectNextTrackId(selectionAnchorTrack()));
 }
 
 const deckScrubbers = [
@@ -799,7 +738,7 @@ elements.startBtn.addEventListener("click", async () => {
       .map((track) => track.id);
   }
 
-  const first = popNextTrack(null, { allowUnanalyzed: true });
+  const first = popNextTrack(null, { allowUnanalyzed: true, forStart: true });
   if (!first) {
     log("Playlist vuota: importa o aggiungi brani alla coda.");
     return;
@@ -818,10 +757,7 @@ elements.startBtn.addEventListener("click", async () => {
 });
 
 elements.stopBtn.addEventListener("click", () => {
-  player.stop();
-  state.playingTrackId = null;
-  renderScrubber();
-  render();
+  stopPlayback();
 });
 
 elements.skipBtn.addEventListener("click", () => {
@@ -830,7 +766,10 @@ elements.skipBtn.addEventListener("click", () => {
 
 elements.crossfadeInput.addEventListener("change", () => {
   player.setCrossfade(Number(elements.crossfadeInput.value));
+  // Marker duration and debug panel both come from the shared plan; render()
+  // refreshes them and the decks in one place.
   renderScrubber();
+  refreshMixDebugPanel();
 });
 
 elements.crossfadeAutoInput.addEventListener("change", () => {
@@ -838,24 +777,35 @@ elements.crossfadeAutoInput.addEventListener("change", () => {
   player.setAutoCrossfade(auto);
   elements.crossfadeInput.title = auto ? "Durata massima del crossfade automatico" : "Durata fissa del crossfade";
   renderScrubber();
+  refreshMixDebugPanel();
 });
 
 elements.crossfadeCurveInput?.addEventListener("change", () => {
   player.setCrossfadeCurve(elements.crossfadeCurveInput.value);
+  refreshMixDebugPanel();
+});
+
+elements.smartModeInput.addEventListener("change", () => {
+  // The next track (and therefore the whole planned mix) may change immediately.
+  render();
 });
 
 player.setAutoCrossfade(elements.crossfadeAutoInput.checked);
 player.setCrossfadeCurve(elements.crossfadeCurveInput?.value ?? "power");
 player.setRadioEditMode(elements.radioEditInput?.checked ?? true);
+player.setCrossfade(Number(elements.crossfadeInput.value));
+// The engine asks the UI for the one shared decision, so the markers, the debug
+// panel and playback always agree.
+player.planBuilder = planForPair;
 
 elements.radioEditInput?.addEventListener("change", () => {
   player.setRadioEditMode(elements.radioEditInput.checked);
-  renderScrubber();
   render();
 });
 
 elements.beatmatchInput.addEventListener("change", () => {
   player.setBeatmatch(elements.beatmatchInput.checked);
+  refreshMixDebugPanel();
 });
 
 elements.bassSwapInput.addEventListener("change", () => {
@@ -870,6 +820,9 @@ elements.tempoTolInput.addEventListener("input", () => {
   const value = Number(elements.tempoTolInput.value);
   player.setTempoTolerance(value);
   elements.tempoTolVal.textContent = `±${Math.round(value * 100)}%`;
+  // The tolerance decides whether the decks beatmatch, which changes the rates
+  // and therefore the wall-clock fade duration: refresh the decision.
+  refreshMixDebugPanel();
 });
 
 player.setBeatmatch(elements.beatmatchInput.checked);
@@ -979,16 +932,23 @@ async function analyzePendingTracks() {
       const track = pool.shift();
       if (!track) break;
       try {
-        track.analysis = await analyzeTrack(track.file);
-        track.status = "ready";
-        log(`Analizzato: ${track.name} | ${formatTrackAnalysis(track.analysis)}`);
+        const analysis = await analyzeTrack(track.file);
+        // A deleted track must not resurface: only apply the result if it is
+        // still in the library.
+        if (getTrack(track.id)) {
+          track.analysis = analysis;
+          track.status = "ready";
+          log(`Analizzato: ${track.name} | ${formatTrackAnalysis(track.analysis)}`);
+        }
       } catch (error) {
         track.status = "error";
         track.error = error instanceof Error ? error.message : String(error);
         log(`Errore analisi: ${track.name} | ${track.error}`);
       } finally {
-        state.analyzingCount -= 1;
-        persistTrack(track);
+        state.analyzingCount = Math.max(0, state.analyzingCount - 1);
+        if (getTrack(track.id)) persistTrack(track);
+        // The freshly analyzed track can now be the planned next one; render()
+        // refreshes selection, plan, debug panel and both decks.
         render();
       }
     }
@@ -1023,7 +983,8 @@ function readyQueueIds(options = {}) {
   return state.queue.filter((id) => {
     const track = getTrack(id);
     if (!track || id === state.playingTrackId) return false;
-    return options.allowUnanalyzed || track.status === "ready";
+    if (options.allowUnanalyzed) return track.status !== "analyzing";
+    return track.status === "ready" && isAnalysisReady(track.analysis);
   });
 }
 
@@ -1031,13 +992,23 @@ function selectionAnchorTrack() {
   return player.currentTrack ?? getTrack(state.playingTrackId) ?? null;
 }
 
+// Tracks that may become the next one: analyzed, still in the queue, not on air.
+// A track whose analysis is not finished can never be selected for planning.
+function validNextIds() {
+  return readyQueueIds();
+}
+
 // Single source of truth for "what comes next". Deck B preview, queue highlight,
 // auto transition and manual MIDI crossfade all use this exact selector.
 function selectNextTrackId(currentTrack, options = {}) {
-  let readyIds = readyQueueIds(options);
+  let readyIds = validNextIds();
   if (!readyIds.length && options.allowUnanalyzed) {
+    // Explicit unanalyzed starts (the very first track) may use pending tracks.
+    // A track mid-analysis is only acceptable when it IS the first start; it must
+    // never be chosen as the next track for a planned mix.
     readyIds = state.tracks
-      .filter((track) => track.id !== state.playingTrackId)
+      .filter((track) => track.id !== state.playingTrackId
+        && (options.forStart || track.status !== "analyzing"))
       .map((track) => track.id);
   }
   if (!readyIds.length) return null;
@@ -1046,257 +1017,38 @@ function selectNextTrackId(currentTrack, options = {}) {
     return readyIds[0];
   }
 
-  const scored = readyIds
-    .filter((id) => getTrack(id)?.analysis)
+  const scoredIds = readyIds.filter((id) => getTrack(id)?.analysis);
+  if (!scoredIds.length) return readyIds[0];
+  const scored = scoredIds
     .map((id) => ({ id, score: scoreTransition(currentTrack, getTrack(id)) }))
     .sort((a, b) => b.score - a.score)[0]?.id ?? readyIds[0];
-  // Build the shared plannedTransition for the chosen next track and hand it to
-  // the player + debug panel. Recomputed each time the selection is evaluated.
-  const chosen = getTrack(scored);
-  if (chosen) {
-    const plan = planTransition(currentTrack, chosen);
-    player.plannedTransition = plan;
-    updateDebugPanel(currentTrack, chosen, plan);
-  }
   return scored;
 }
 
+// Refresh the debug panel from the shared decision for the current pair. Called
+// whenever the selection or any mix setting changes, so the panel can never show
+// stale entry/mix/duration after a mode switch or crossfade edit. An unanalyzed
+// next track yields no plan and the panel hides instead of guessing. While a
+// fade is running, the panel shows the pair actually playing (manualNext), not
+// the selection for the transition after it.
+function refreshMixDebugPanel() {
+  const current = selectionAnchorTrack();
+  const next = player.manualNext ?? getTrack(selectNextTrackId(current));
+  if (current?.analysis && next?.analysis) {
+    updateDebugPanel(current, next, planForPair(current, next));
+  } else {
+    updateDebugPanel(current, null, null);
+  }
+}
+
+// Smart score shared with the set ordering; settings come from the live UI.
 function scoreTransition(current, candidate) {
-  const a = current.analysis;
-  const b = candidate.analysis;
-  if (!a || !b) return 0;
-
-  const bpmScore = bpmCompatibility(a.bpm, b.bpm);
-  const keyScore = keyCompatibility(a.key, b.key);
-  // Weight key by confidence: uncertain key means score relies more on BPM/energy
-  const keyConf = Math.max(0.5, a.keyConfidence ?? 0.5) * Math.max(0.5, b.keyConfidence ?? 0.5);
-  // Penalize energy drops more than rises — DJ sets should build, not collapse
-  const energyDelta = b.energy - a.energy;
-  const energyScore = energyDelta >= 0
-    ? 1 - Math.min(1, energyDelta / 0.6)
-    : 1 - Math.min(1, Math.abs(energyDelta) / 0.35);
-
-  // Need enough crossfade room: both the outgoing outro and the incoming intro
-  // must offer a usable mix window (vocal-free when Demucs analyzed them).
-  const fade = Math.max(4, Number(elements.crossfadeInput.value) || 24);
-  const introScore = Math.min(1, (b.mixableIntro ?? 0) / fade);
-  const outroScore = Math.min(1, (a.mixableOutro ?? 0) / fade);
-  const radioEdit = !!elements.radioEditInput?.checked;
-  // Prefer the backend's scored candidates (version>=2); fall back to the
-  // section-based radio points for older analyses.
-  const entryPoint = radioEdit
-    ? (bestCandidate(b, "entryPoint", NaN)?.t ?? radioEntryPoint(b))
-    : NaN;
-  const mixPoint = radioEdit
-    ? (bestCandidate(a, "mixPoint", NaN)?.t ?? radioMixPoint(a, a.duration ?? b.duration ?? 0))
-    : NaN;
-  const entryScore = Number.isFinite(entryPoint)
-    ? Math.min(1, Math.max(0, (entryPoint - (b.cueIn ?? 0)) / Math.max(1, fade)))
-    : 0;
-  const mixScore = Number.isFinite(mixPoint)
-    ? Math.min(1, Math.max(0, ((a.cueOut ?? a.duration ?? 0) - mixPoint) / Math.max(1, fade)))
-    : 0;
-
-  // Vocal-clash guard: when stem data exists, heavily reward instrumental
-  // intro/outro so we never fade a vocal over another vocal.
-  let vocalScore = 0.5;
-  if (a.vocals?.available && b.vocals?.available) {
-    const outroSafe = clamp01((a.vocals.vocalOutro ?? 0) / fade);
-    const introSafe = clamp01((b.vocals.vocalIntro ?? 0) / fade);
-    const clashPenalty = (a.vocals.vocalDensityOutro ?? 0) * (b.vocals.vocalDensityIntro ?? 0);
-    vocalScore = clamp01((outroSafe + introSafe) / 2 - clashPenalty);
-  }
-
-  return (
-    bpmScore * 32 +
-    keyScore * keyConf * 20 +
-    energyScore * 16 +
-    introScore * 10 +
-    outroScore * 7 +
-    vocalScore * 15 +
-    entryScore * (radioEdit ? 10 : 0) +
-    mixScore * (radioEdit ? 10 : 0)
-  );
+  return scoreTransitionShared(current, candidate, mixSettings());
 }
 
-// Pick the best candidate time of a kind from the backend, falling back to the
-// legacy single field, then to a supplied default. Works with version<2 analyses.
-function bestCandidate(analysis, kind, fallback) {
-  const list = analysis?.candidates?.[kind];
-  // The single field (analysis.entryPoint/mixPoint/cueIn/cueOut) is BOTH the
-  // back-compat default (= top candidate) and the target of manual marker drags.
-  // Prefer it, so dragging a point actually changes the planned mix. When it
-  // matches a candidate we keep that candidate's reasons, otherwise label manual.
-  const manual = analysis?.[kind];
-  if (Number.isFinite(manual)) {
-    const match = Array.isArray(list) ? list.find((c) => Math.abs(c.t - manual) < 0.05) : null;
-    return { t: manual, reasons: match ? (match.reasons ?? []) : ["punto impostato manualmente"] };
-  }
-  if (Array.isArray(list) && list.length && Number.isFinite(list[0].t)) {
-    return { t: list[0].t, reasons: list[0].reasons ?? [] };
-  }
-  if (Number.isFinite(fallback)) return { t: fallback, reasons: [] };
-  return null;
-}
-
-// Assemble the shared mix decision from BOTH tracks' candidates. This single
-// object is consumed by the player (entry/mix points, duration, curve, EQ) and
-// shown in the debug panel with its Italian reasons.
-function planTransition(current, candidate) {
-  const a = current?.analysis;
-  const b = candidate?.analysis;
-  if (!a || !b) return null;
-  const radioEdit = !!elements.radioEditInput?.checked;
-
-  const fromMix = bestCandidate(a, "mixPoint", autoMixPoint(a, a.duration ?? 0));
-  const toEntry = bestCandidate(b, "entryPoint", autoEntry(b));
-  if (!fromMix || !toEntry) return null;
-
-  const reasons = [];
-  // Crossfade duration: in radio-edit mode it is short and precise, independent
-  // from the club crossfade slider; otherwise mirror the player's auto/club fade.
-  const beat = a.beatInterval ?? (a.bpm ? 60 / a.bpm : 0.5);
-  const energy = ((a.energy ?? 0.5) + (b.energy ?? 0.5)) / 2;
-  let durationBeats;
-  if (radioEdit) {
-    durationBeats = 16; // one clean phrase: precise but still musical, not a chop
-    reasons.push("radio edit: transizione di una frase, precisa ma musicale");
-  } else {
-    durationBeats = energy > 0.66 ? 16 : energy > 0.4 ? 32 : 48;
-    reasons.push(`durata ${durationBeats} beat in base all'energia`);
-  }
-
-  // Vocal-clash risk at the two mix zones (from the always-on timeline VAD).
-  const fromVocal = vocalRiskAt(a, fromMix.t);
-  const toVocal = vocalRiskAt(b, toEntry.t);
-  const bothVocal = fromVocal > 0.45 && toVocal > 0.45;
-
-  // Curve: power with mid-duck on vocal clash (no brutal cut); smooth for long
-  // harmonic mixes; power as the safe default.
-  let curve = "power";
-  if (bothVocal) {
-    // Voci su entrambi i lati: niente taglio brutale. Crossfade equal-power piu
-    // corto + EQ mid-duck per togliere lo scontro tra le voci, restando melodico.
-    durationBeats = Math.max(8, Math.min(durationBeats, 16));
-    reasons.push("voce su entrambi i brani: power breve con mid-duck (niente taglio)");
-  } else if (durationBeats >= 24 && keyCompatibility(a.key, b.key) > 0.6) {
-    curve = "smooth";
-    reasons.push("smooth: mix armonico lungo");
-  } else {
-    reasons.push("power: curva di default equal-power");
-  }
-  if (fromVocal < 0.35) reasons.push("uscita su zona poco vocale");
-
-  // The mix MUST complete by the end of the incoming track's intro, otherwise it
-  // would play over the body and the song is lost. Cap the duration to the intro
-  // window of the entering track (measured in its own beats).
-  const beatB = b.beatInterval ?? (b.bpm ? 60 / b.bpm : beat);
-  if (Number.isFinite(b.introEnd) && b.introEnd > toEntry.t) {
-    const introBeats = Math.floor((b.introEnd - toEntry.t) / beatB);
-    if (introBeats >= 4 && introBeats < durationBeats) {
-      durationBeats = introBeats;
-      reasons.push("durata limitata alla fine dell'intro entrante (canzone non persa)");
-    }
-  }
-  // The crossfade must finish by the OUTGOING track's end, so the song is heard
-  // almost to the end instead of being cut at 2/3.
-  const outEnd = a.cueOut ?? a.duration;
-  if (Number.isFinite(outEnd) && outEnd > fromMix.t) {
-    const outBeats = Math.floor((outEnd - fromMix.t) / beat);
-    if (outBeats >= 4 && outBeats < durationBeats) {
-      durationBeats = outBeats;
-      reasons.push("durata limitata alla fine del brano uscente (suona fino in fondo)");
-    }
-  }
-
-  // Beatmatch only when BPMs are close enough (octave-folded) to time-stretch.
-  const beatmatch = !!elements.beatmatchInput?.checked && bpmCompatibility(a.bpm, b.bpm) > 0.4;
-  reasons.push(beatmatch ? "beatmatch attivo" : "nessun beatmatch (BPM distanti)");
-
-  // EQ strategy from the spectral band overlap of the two tracks.
-  const eqStrategy = bothVocal ? "bass-swap-mid-duck" : "bass-swap";
-
-  return {
-    fromMixPoint: fromMix.t,
-    toEntryPoint: toEntry.t,
-    durationBeats,
-    durationSeconds: Math.max(2, durationBeats * beat),
-    curve,
-    beatmatch,
-    eqStrategy,
-    reasons: [...reasons, ...fromMix.reasons.slice(0, 1).map((r) => `uscita: ${r}`),
-      ...toEntry.reasons.slice(0, 1).map((r) => `ingresso: ${r}`)]
-  };
-}
-
-// Heuristic vocal risk (0..1) at an absolute time, read from the per-second
-// timeline. Returns 0 for version<1 analyses without a timeline.
-function vocalRiskAt(analysis, seconds) {
-  const tl = analysis?.timeline;
-  if (!tl?.vocalRisk?.length || !Number.isFinite(seconds)) return 0;
-  const step = tl.step || 1;
-  const i = Math.max(0, Math.min(tl.vocalRisk.length - 1, Math.round(seconds / step)));
-  return tl.vocalRisk[i] ?? 0;
-}
-
-function sectionWeight(type) {
-  if (type === "intro" || type === "outro") return 1;
-  if (type === "break") return 0.85;
-  if (type === "build") return 0.65;
-  if (type === "body") return 0.5;
-  if (type === "drop") return 0.2;
-  return 0.4;
-}
-
-function radioEntryPoint(analysis) {
-  if (!analysis) return NaN;
-  const cue = analysis.cueIn ?? 0;
-  const beat = analysis.beatInterval ?? 0;
-  const sections = Array.isArray(analysis.sections) ? analysis.sections : [];
-  const candidates = [];
-  for (const section of sections) {
-    if (!section || section.end <= cue) continue;
-    const boundary = snapToBeat(Math.max(cue, section.start ?? cue), analysis);
-    const vocalPenalty = analysis.vocals?.available
-      ? clamp01(((analysis.vocals.vocalDensityIntro ?? 0) + (analysis.vocals.vocalIntro ?? 0)) / 2)
-      : 0.35;
-    const distancePenalty = Math.max(0, boundary - cue) / Math.max(1, beat || 8);
-    const score = sectionWeight(section.type) * 2 - vocalPenalty - distancePenalty * 0.4;
-    candidates.push({ boundary, score });
-  }
-  if (!candidates.length) return standardEntryPoint(analysis);
-  candidates.sort((a, b) => b.score - a.score);
-  return candidates[0].boundary;
-}
-
-function radioMixPoint(analysis, duration) {
-  if (!analysis) return NaN;
-  const cueIn = analysis.cueIn ?? 0;
-  const cueOut = analysis.cueOut ?? duration ?? 0;
-  const beat = analysis.beatInterval ?? 0;
-  const sections = Array.isArray(analysis.sections) ? analysis.sections : [];
-  const candidates = [];
-  for (const section of sections) {
-    if (!section || section.start < cueIn || section.end > cueOut) continue;
-    const boundary = snapToBeat(section.end ?? cueOut, analysis);
-    const vocalSafe = analysis.vocals?.available
-      ? 1 - clamp01((analysis.vocals.vocalDensityOutro ?? 0) * 0.9)
-      : 0.5;
-    const distancePenalty = Math.max(0, cueOut - boundary) / Math.max(1, beat || 8);
-    const score = sectionWeight(section.type) * 2 + vocalSafe - distancePenalty * 0.4;
-    candidates.push({ boundary, score });
-  }
-  if (!candidates.length) return standardMixPoint(analysis, duration);
-  candidates.sort((a, b) => b.score - a.score);
-  return candidates[0].boundary;
-}
-
-function clamp01(value) {
-  return Math.min(1, Math.max(0, value));
-}
-
-function clamp(value, min, max) {
-  return Math.min(max, Math.max(min, value));
+// Where the markers should point when no outgoing/incoming pair exists yet.
+function markerPlanFor(track) {
+  return planMarkersFor(track, mixSettings());
 }
 
 // Reorder the playlist into a coherent set: greedy nearest-neighbour on the same
@@ -1384,6 +1136,9 @@ function render() {
   renderQueue();
   updateStartButton();
   elements.addAllBtn.disabled = state.tracks.length === 0;
+  // The debug decision shown always matches the current selection/settings, so
+  // every render refreshes it (mode switches, marker edits, queue changes).
+  refreshMixDebugPanel();
   renderScrubber();
   persistQueue();
 }
@@ -1520,7 +1275,16 @@ function setNowPlaying(track) {
   elements.nowMeta.textContent = track?.analysis
     ? formatTrackAnalysis(track.analysis)
     : "Carica una playlist per iniziare.";
-  renderScrubber();
+  // New track on air: the next selection (and its plan) is recomputed before the
+  // decks are drawn, and nothing from the previous pair is left scheduled.
+  render();
+}
+
+// Stop playback and drop every piece of scheduled state: no half-planned next
+// track, no stale debug plan, no marker from the previous pair.
+function stopPlayback() {
+  player.stop();
+  state.playingTrackId = null;
   render();
 }
 
@@ -1533,8 +1297,8 @@ function log(message) {
   elements.log.textContent = `[${timestamp}] ${message}\n${elements.log.textContent}`;
 }
 
-// Lightweight inspectable view of the chosen candidates and the plannedTransition
-// reasons. Hidden until there is something to show.
+// Lightweight inspectable view of the decision in use (mix/entry/duration/curve/
+// EQ + reasons) plus the alternative candidates. Hidden until there is a pair.
 function updateDebugPanel(current, next, plan) {
   const panel = elements.mixDebugPanel;
   const out = elements.mixDebug;
@@ -1556,22 +1320,29 @@ function updateDebugPanel(current, next, plan) {
     return `<div class="dbg-row"><b>${label}</b><ol>${items}</ol></div>`;
   };
 
-  const planBlock = plan
-    ? `<div class="dbg-row"><b>plannedTransition</b><ul>
-        <li>mix ${formatSeconds(plan.fromMixPoint)} → entry ${formatSeconds(plan.toEntryPoint)}</li>
-        <li>durata ${plan.durationBeats} beat (${formatSeconds(plan.durationSeconds)}) · curva ${plan.curve} · beatmatch ${plan.beatmatch ? "sì" : "no"} · EQ ${plan.eqStrategy}</li>
+  // The first block is the decision actually used; the candidates below are the
+  // alternatives for context. Manual overrides are marked explicitly, and the
+  // reasons explain the automatic choices.
+  const chosenBlock = () => {
+    if (!plan) return `<div class="dbg-row"><b>Decisione in uso</b> n/d</div>`;
+    const from = plan.manualMix ? "manuale" : "automatico";
+    const to = plan.manualEntry ? "manuale" : "automatico";
+    return `<div class="dbg-row"><b>Decisione in uso</b><ul>
+        <li>mix ${formatSeconds(plan.fromMixPoint)} (${from}) → entry ${formatSeconds(plan.toEntryPoint)} (${to})</li>
+        <li>durata ${formatSeconds(plan.durationSeconds)} (${plan.durationBeats} beat, cap ${formatSeconds(plan.crossfadeCap)})</li>
+        <li>curva ${plan.curve} · beatmatch ${plan.beatmatch ? "sì" : "no"} · EQ ${plan.eqStrategy}</li>
         <li>${escapeHtml(plan.reasons.join(" · "))}</li>
-      </ul></div>`
-    : `<div class="dbg-row"><b>plannedTransition</b> n/d</div>`;
+      </ul></div>`;
+  };
 
   out.innerHTML = `
+    ${chosenBlock()}
     <div class="dbg-track">Uscente: ${escapeHtml(current.name)}</div>
     ${candBlock(a, "mixPoint", "Mix point (uscente)")}
     ${candBlock(a, "cueOut", "Cue out (uscente)")}
     <div class="dbg-track">Entrante: ${escapeHtml(next.name)}</div>
     ${candBlock(b, "entryPoint", "Entry point (entrante)")}
     ${candBlock(b, "cueIn", "Cue in (entrante)")}
-    ${planBlock}
   `;
 }
 
@@ -1733,3 +1504,17 @@ initMidi({
 
 render();
 restoreLibrary();
+
+// Minimal inspection handle for debugging and automated UI tests: the same
+// player/state the app uses, plus the decision builder so a test can assert the
+// markers and the engine read one and the same plan.
+window.__par8dj = {
+  player,
+  state,
+  elements,
+  planForPair,
+  mixSettings,
+  render,
+  selectNextTrackId: (track, options) => selectNextTrackId(track ?? selectionAnchorTrack(), options),
+  refreshMixDebugPanel
+};

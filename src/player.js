@@ -10,6 +10,13 @@
 // time-stretch at constant pitch (key preserved), start on a phrase boundary, and
 // swap EQ bands to avoid clashes, then glide the new deck back to native tempo.
 
+import { MAX_FADE_SECONDS, MIN_FADE_SECONDS, buildMixDecision, clamp, planMarkersFor } from "./mixplan.js";
+
+function resolveMixPointFor(track, settings) {
+  const markers = planMarkersFor(track, settings);
+  return Number.isFinite(markers.mixPoint) ? markers.mixPoint : NaN;
+}
+
 const CURVE_POINTS = 64;
 // 3-band EQ corners.
 const LOW_FREQ = 150;           // lowshelf  — kick/bass
@@ -22,7 +29,6 @@ const TEMPO_TOLERANCE = 0.06;   // max ±6% time-stretch before we give up beatm
 const RESYNC_SECONDS = 12;      // glide new deck back to native tempo over this long
 const PLAYBACK_TARGET_LUFS = -14; // every track is trimmed toward this loudness
 const MAX_BOOST_DB = 12;        // how far a quiet track may be raised (limiter catches peaks)
-const MIN_AUTO_PLAY_FRACTION = 0.78; // automix will not start before this much has played
 
 export class AutoDjPlayer {
   constructor({ onLog, onNowPlaying, onMeter, onProgress }) {
@@ -54,10 +60,14 @@ export class AutoDjPlayer {
     this.radioEditMode = true;
     this.noNextNoticeTrackId = null;
     this.heldDecks = new WeakMap();
-    // Shared mix decision assembled by the frontend (scoreTransition). When set
-    // for the upcoming pair, the player follows its entry/mix/duration/curve/EQ;
-    // otherwise it falls back to its own per-track heuristics.
-    this.plannedTransition = null;
+    // Incremented whenever a transition is superseded (stop, restart). An async
+    // transition that resumes after its await checks the token so a ghost mix
+    // can never commit a track after playback was stopped or replaced.
+    this.transitionToken = 0;
+    // Factory that builds the shared mix decision for a (current, next) pair. The
+    // UI installs it so markers, debug and playback all read the same object;
+    // when absent the player assembles an equivalent decision itself.
+    this.planBuilder = null;
   }
 
   async start(firstTrack, getNextTrack, crossfadeSeconds) {
@@ -82,6 +92,8 @@ export class AutoDjPlayer {
       window.clearTimeout(this.transitionTimer);
       this.transitionTimer = null;
     }
+    // Supersede any transition still awaiting play(): it must not commit later.
+    this.transitionToken += 1;
     window.clearTimeout(this.nudgeTimer);
     this.manualTransition = false;
     this.manualLoading = false;
@@ -99,6 +111,7 @@ export class AutoDjPlayer {
     }
     this.currentTrack = null;
     this.isTransitioning = false;
+    this.noNextNoticeTrackId = null;
     this.onNowPlaying?.(null);
     this.log("Stop");
   }
@@ -109,7 +122,8 @@ export class AutoDjPlayer {
   }
 
   setCrossfade(seconds) {
-    this.crossfadeSeconds = seconds;
+    const value = Number(seconds);
+    this.crossfadeSeconds = Number.isFinite(value) && value > 0 ? value : 24;
   }
 
   setCrossfadeCurve(curve) {
@@ -227,12 +241,28 @@ export class AutoDjPlayer {
 
   handleDeckEnded(deck) {
     if (!this.currentTrack || deck !== this.decks[this.activeDeckIndex] || this.isTransitioning) return;
-    const nextTrack = this.getNextTrack?.(this.currentTrack, { peek: true });
+    const endedTrack = this.currentTrack;
+    const nextTrack = this.getNextTrack?.(endedTrack, { peek: true });
     if (nextTrack) {
       void this.transitionNow();
       return;
     }
+    // Nothing queued: the deck stops for good. Clear every scheduled state so
+    // the finished track does not linger as "next" or as a pending mix.
+    this.stopMonitor();
+    if (this.transitionTimer) {
+      window.clearTimeout(this.transitionTimer);
+      this.transitionTimer = null;
+    }
+    this.transitionToken += 1;
+    this.clearGlide(deck);
+    deck.gain.gain.cancelScheduledValues(this.context.currentTime);
+    deck.gain.gain.value = 0;
     this.currentTrack = null;
+    this.isTransitioning = false;
+    this.manualTransition = false;
+    this.manualLoading = false;
+    this.manualNext = null;
     this.noNextNoticeTrackId = null;
     this.onNowPlaying?.(null);
     this.log("Fine riproduzione: nessun prossimo brano disponibile.");
@@ -298,26 +328,24 @@ export class AutoDjPlayer {
       if (!analysis) return;
 
       const duration = deck.audio.duration || analysis.duration || 0;
+      // The transition trigger is EXACTLY the decision shown in the markers and
+      // debug panel: the plan's fromMixPoint when a next track exists, otherwise
+      // the current track's resolved mix point (automatic or dragged). No extra
+      // clamping here — the plan already guarantees the fade fits both windows.
+      const nextPeek = this.getNextTrack?.(this.currentTrack, { peek: true });
+      const plan = this.planFor(nextPeek);
+      const resolvedMix = plan
+        ? plan.fromMixPoint
+        : resolveMixPointFor(this.currentTrack, this.settings());
       const cueIn = analysis.cueIn ?? 0;
       const cueOut = analysis.cueOut || duration;
-      const conservativeCueOut = duration
-        ? Math.min(duration, Math.max(cueOut, cueIn + (duration - cueIn) * MIN_AUTO_PLAY_FRACTION))
-        : cueOut;
-      // Crossfade length is capped to the vocal-free outro so we never fade over vocals.
-      const fade = this.transitionLength(this.currentTrack, null);
-      // currentTime advances in real seconds; convert the fade lead-in by playback rate.
-      const latest = Math.max(cueIn, conservativeCueOut - fade * deck.rate);
-      // Where to begin the fade. Priority: shared plan mix point, then a user
-      // mix point, then the outgoing track's last phrase boundary before `latest`.
-      const nextPeek = this.getNextTrack?.(this.currentTrack, { peek: true });
-      const planMix = this.planFor(nextPeek)?.fromMixPoint;
-      const mixPoint = Number.isFinite(planMix) ? planMix : analysis.mixPoint;
-      const transitionAt = this.radioEditMode && this.isUsableMixPoint(analysis, mixPoint, latest, duration)
-        ? Math.max(cueIn, mixPoint)
-        : this.phraseBoundaryBefore(analysis, latest);
+      const fallbackAt = Math.max(cueIn, cueOut - this.transitionLength(this.currentTrack, nextPeek));
+      const transitionAt = Number.isFinite(resolvedMix)
+        ? clamp(resolvedMix, cueIn, Math.max(cueIn, Math.min(duration || cueOut, cueOut)))
+        : this.phraseBoundaryBefore(analysis, fallbackAt);
 
       if (deck.audio.currentTime >= transitionAt) {
-        this.transitionNow();
+        void this.transitionNow();
       }
     }, 160);
   }
@@ -375,23 +403,34 @@ export class AutoDjPlayer {
     }, 100);
   }
 
-  // Crossfade length, clamped so it fits inside both the outgoing vocal-free outro
-  // and (when known) the incoming vocal-free intro. In auto mode the base length
-  // adapts to the track; otherwise it is the user's fixed setting.
+  // Current engine settings, in the shape `buildMixDecision` expects.
+  settings() {
+    return {
+      radioEdit: this.radioEditMode,
+      autoCrossfade: this.autoCrossfade,
+      crossfadeCap: this.crossfadeSeconds,
+      beatmatch: this.beatmatch,
+      tempoTolerance: this.tempoTolerance,
+      curve: this.crossfadeCurve
+    };
+  }
+
+  // Crossfade length. A shared plan's duration already fits both mix windows
+  // (measured at the beatmatched rates), so it is authoritative and is NOT
+  // re-clamped to the minimum (a tiny real window must stay tiny); without a
+  // plan the same guards are applied here as a fallback.
   transitionLength(fromTrack, toTrack) {
-    // A shared plan's duration (radio-edit crossfade, independent from the club
-    // crossfade slider) wins when present and we have an incoming track to match.
     const plan = toTrack ? this.planFor(toTrack) : null;
-    let fade = Number.isFinite(plan?.durationSeconds)
-      ? plan.durationSeconds
-      : this.autoCrossfade
-      ? this.autoFade(fromTrack, toTrack)
-      : Math.max(2, this.crossfadeSeconds);
+    if (Number.isFinite(plan?.durationSeconds) && plan.durationSeconds > 0) {
+      return clamp(plan.durationSeconds, 0.05, MAX_FADE_SECONDS);
+    }
+    let fade = this.autoCrossfade ? this.autoFade(fromTrack, toTrack) : Math.max(2, this.crossfadeSeconds);
     const outro = fromTrack?.analysis?.mixableOutro;
     if (Number.isFinite(outro) && outro > 0) fade = Math.min(fade, outro);
     const intro = toTrack?.analysis?.mixableIntro;
     if (Number.isFinite(intro) && intro > 0) fade = Math.min(fade, intro);
-    return Math.max(2, fade);
+    if (!Number.isFinite(fade) || fade <= 0) fade = Math.max(2, this.crossfadeSeconds);
+    return clamp(fade, MIN_FADE_SECONDS, MAX_FADE_SECONDS);
   }
 
   // Auto crossfade: a whole number of phrases/bars, chosen by energy, in seconds
@@ -410,15 +449,19 @@ export class AutoDjPlayer {
     return clamp(beats * beatSec, 8, Math.max(8, cap));
   }
 
-  // Symmetric beatmatch: the two tracks meet at the geometric-mean tempo, each
-  // bending half the (octave-folded) difference. Returns the outgoing deck's new
-  // rate and the incoming deck's rate. Outside tolerance, neither is stretched.
+  // Symmetric beatmatch: the rates the shared plan computed for this pair. The
+  // plan is the single decision, so the outgoing rate it predicts is exactly the
+  // one applied here; a plan without beatmatch leaves both decks native.
   matchRatesSymmetric(fromTrack, toTrack) {
     const fromDeck = this.decks[this.activeDeckIndex];
     const noChange = { fromRate: fromDeck.rate, toRate: 1 };
-    // The shared plan can explicitly disable beatmatch (e.g. far-apart BPMs).
     const plan = this.planFor(toTrack);
-    if (plan && plan.beatmatch === false) return noChange;
+    if (plan) {
+      if (plan.beatmatch === false) return noChange;
+      const fromRate = Number.isFinite(plan.fromRate) ? plan.fromRate * fromDeck.rate : fromDeck.rate;
+      const toRate = Number.isFinite(plan.toRate) ? plan.toRate : 1;
+      return { fromRate, toRate };
+    }
     if (!this.beatmatch) return noChange;
 
     const fromBpm = fromTrack?.analysis?.bpm;
@@ -450,15 +493,6 @@ export class AutoDjPlayer {
     return boundary >= floor ? boundary : t;
   }
 
-  isUsableMixPoint(analysis, point, latest, duration) {
-    if (!Number.isFinite(point) || !analysis) return false;
-    const cueIn = analysis.cueIn ?? 0;
-    const cueOut = analysis.cueOut ?? duration ?? 0;
-    const playable = Math.max(1, cueOut - cueIn);
-    const earliest = cueIn + playable * 0.5;
-    return point >= earliest && point <= latest + 0.5 && point < cueOut;
-  }
-
   // Choose the incoming track's start so it begins on a phrase boundary near its
   // cue-in. Combined with tempo matching this keeps the two tracks phrase-locked.
   phraseAlignedStart(fromTrack, toTrack, startAt) {
@@ -476,19 +510,33 @@ export class AutoDjPlayer {
     return aligned >= 0 ? aligned : startAt;
   }
 
-  // The shared plan, if it was assembled for this exact incoming track.
+  // The shared plan for this exact pair. Built by the UI's factory when present
+  // (so markers/playback agree), otherwise assembled here from the same module.
+  // Returning null when there is no incoming track keeps the single-track path.
   planFor(nextTrack) {
-    const plan = this.plannedTransition;
-    if (!plan || !nextTrack?.analysis) return null;
-    return plan;
+    if (!nextTrack?.analysis || !this.currentTrack?.analysis) return null;
+    if (this.planBuilder) {
+      try {
+        const plan = this.planBuilder(this.currentTrack, nextTrack);
+        if (plan) return plan;
+      } catch (error) {
+        this.log(`Piano mix non calcolato: ${error?.message ?? error}`);
+      }
+    }
+    try {
+      return buildMixDecision(this.currentTrack, nextTrack, this.settings());
+    } catch (error) {
+      this.log(`Piano mix non calcolato: ${error?.message ?? error}`);
+      return null;
+    }
   }
 
-  // Entry point for an incoming track: the manual override if the user set one,
-  // then the shared plannedTransition entry, then the phrase-aligned auto start.
+  // Entry point for an incoming track: the shared plan (manual override included)
+  // is authoritative, then a phrase-aligned auto start as last resort.
   entryFor(nextTrack) {
-    const manual = nextTrack.analysis?.entryPoint;
     const plan = this.planFor(nextTrack);
-    if (this.radioEditMode && Number.isFinite(plan?.toEntryPoint)) return plan.toEntryPoint;
+    if (Number.isFinite(plan?.toEntryPoint)) return plan.toEntryPoint;
+    const manual = nextTrack.analysis?.entryPoint;
     if (this.radioEditMode && Number.isFinite(manual)) return manual;
     return this.phraseAlignedStart(this.currentTrack, nextTrack, nextTrack.analysis?.cueIn ?? 0);
   }
@@ -506,24 +554,26 @@ export class AutoDjPlayer {
     this.noNextNoticeTrackId = null;
     this.isTransitioning = true;
     this.manualNext = nextTrack; // remembered so a manual takeover can finalize
+    const token = this.transitionToken;
 
     const fromIndex = this.activeDeckIndex;
     const toIndex = fromIndex === 0 ? 1 : 0;
     const fromDeck = this.decks[fromIndex];
     const toDeck = this.decks[toIndex];
-    const duration = this.transitionLength(this.currentTrack, nextTrack);
+    // Snapshot the pair: the plan is built from the same tracks that will play.
+    const fromTrack = this.currentTrack;
+    const duration = this.transitionLength(fromTrack, nextTrack);
     const now = this.context.currentTime;
 
     // Symmetric beatmatch: incoming starts at its meeting rate; outgoing bends
     // toward the same meeting tempo across its outro (the crossfade window).
     this.clearGlide(fromDeck);
     this.clearGlide(toDeck);
-    const { fromRate, toRate } = this.matchRatesSymmetric(this.currentTrack, nextTrack);
+    const { fromRate, toRate } = this.matchRatesSymmetric(fromTrack, nextTrack);
     const startAt = this.entryFor(nextTrack);
 
     try {
       await this.playOnDeck(toIndex, nextTrack, startAt, 0, toRate);
-      this.getNextTrack?.(this.currentTrack, { commitId: nextTrack.id });
     } catch (error) {
       this.clearGlide(fromDeck);
       this.clearGlide(toDeck);
@@ -539,6 +589,25 @@ export class AutoDjPlayer {
       return;
     }
 
+    // Stop() (or a newer transition) superseded us while play() was pending:
+    // tear the incoming deck down instead of committing a ghost mix.
+    if (token !== this.transitionToken || !this.currentTrack) {
+      this.clearGlide(toDeck);
+      toDeck.audio.pause();
+      toDeck.audio.src = "";
+      toDeck.rate = 1;
+      this.resetEq(toDeck, this.context.currentTime);
+      toDeck.gain.gain.cancelScheduledValues(this.context.currentTime);
+      toDeck.gain.gain.value = 0;
+      if (token === this.transitionToken) {
+        this.isTransitioning = false;
+        this.manualNext = null;
+      }
+      return;
+    }
+
+    // Commit the queue only once the incoming deck actually started.
+    this.getNextTrack?.(fromTrack, { commitId: nextTrack.id });
     if (Math.abs(fromRate - fromDeck.rate) > 0.0005) {
       this.glideRate(fromDeck, fromRate, duration);
     }
@@ -557,10 +626,11 @@ export class AutoDjPlayer {
       fadeOut[i] = outGain * startGain;
       fadeIn[i] = inGain;
     }
-    fromDeck.gain.gain.cancelScheduledValues(now);
-    toDeck.gain.gain.cancelScheduledValues(now);
-    fromDeck.gain.gain.setValueCurveAtTime(fadeOut, now, duration);
-    toDeck.gain.gain.setValueCurveAtTime(fadeIn, now, duration);
+    const fadeStart = this.context.currentTime;
+    fromDeck.gain.gain.cancelScheduledValues(fadeStart);
+    toDeck.gain.gain.cancelScheduledValues(fadeStart);
+    fromDeck.gain.gain.setValueCurveAtTime(fadeOut, fadeStart, duration);
+    toDeck.gain.gain.setValueCurveAtTime(fadeIn, fadeStart, duration);
 
     // 3-band EQ swap, driven by how much each band of the two tracks overlaps.
     // Low band always swaps (two basslines must never coexist); mid/high are cut
@@ -571,41 +641,44 @@ export class AutoDjPlayer {
       const highCut = -HIGH_MAX_DB * clash.high;
 
       // Low: deep swap.
-      toDeck.eq.low.gain.cancelScheduledValues(now);
-      toDeck.eq.low.gain.setValueAtTime(BASS_CUT_DB, now);
-      toDeck.eq.low.gain.setValueAtTime(BASS_CUT_DB, now + duration * 0.45);
-      toDeck.eq.low.gain.linearRampToValueAtTime(0, now + duration);
-      fromDeck.eq.low.gain.cancelScheduledValues(now);
-      fromDeck.eq.low.gain.setValueAtTime(0, now);
-      fromDeck.eq.low.gain.linearRampToValueAtTime(BASS_CUT_DB, now + duration * 0.55);
+      toDeck.eq.low.gain.cancelScheduledValues(fadeStart);
+      toDeck.eq.low.gain.setValueAtTime(BASS_CUT_DB, fadeStart);
+      toDeck.eq.low.gain.setValueAtTime(BASS_CUT_DB, fadeStart + duration * 0.45);
+      toDeck.eq.low.gain.linearRampToValueAtTime(0, fadeStart + duration);
+      fromDeck.eq.low.gain.cancelScheduledValues(fadeStart);
+      fromDeck.eq.low.gain.setValueAtTime(0, fadeStart);
+      fromDeck.eq.low.gain.linearRampToValueAtTime(BASS_CUT_DB, fadeStart + duration * 0.55);
 
       // Mid: duck the incoming mids while the outgoing lead/vocal is still present.
       if (midCut < -0.5) {
-        toDeck.eq.mid.gain.cancelScheduledValues(now);
-        toDeck.eq.mid.gain.setValueAtTime(midCut, now);
-        toDeck.eq.mid.gain.setValueAtTime(midCut, now + duration * 0.4);
-        toDeck.eq.mid.gain.linearRampToValueAtTime(0, now + duration);
+        toDeck.eq.mid.gain.cancelScheduledValues(fadeStart);
+        toDeck.eq.mid.gain.setValueAtTime(midCut, fadeStart);
+        toDeck.eq.mid.gain.setValueAtTime(midCut, fadeStart + duration * 0.4);
+        toDeck.eq.mid.gain.linearRampToValueAtTime(0, fadeStart + duration);
       }
 
       // High: gentle early dip on the incoming highs to avoid harsh hat clash.
       if (highCut < -0.5) {
-        toDeck.eq.high.gain.cancelScheduledValues(now);
-        toDeck.eq.high.gain.setValueAtTime(highCut, now);
-        toDeck.eq.high.gain.linearRampToValueAtTime(0, now + duration * 0.6);
+        toDeck.eq.high.gain.cancelScheduledValues(fadeStart);
+        toDeck.eq.high.gain.setValueAtTime(highCut, fadeStart);
+        toDeck.eq.high.gain.linearRampToValueAtTime(0, fadeStart + duration * 0.6);
       }
     }
 
     const rateNote = toRate !== 1 ? ` | beatmatch ×${toRate.toFixed(3)}` : "";
-    this.log(`Mix: ${this.currentTrack.name} -> ${nextTrack.name} (${duration.toFixed(1)}s${rateNote})`);
+    this.log(`Mix: ${fromTrack.name} -> ${nextTrack.name} (${duration.toFixed(1)}s${rateNote})`);
 
     this.transitionTimer = window.setTimeout(() => {
       this.transitionTimer = null;
+      // A stop()/newer mix since scheduling drops this timer's effect.
+      if (token !== this.transitionToken) return;
       this.finalizeTransition(fromIndex, toIndex, nextTrack);
     }, duration * 1000);
   }
 
   // Swap decks once a transition (auto or manual) reaches the incoming track.
   finalizeTransition(fromIndex, toIndex, nextTrack) {
+    if (!nextTrack) return;
     const fromDeck = this.decks[fromIndex];
     const toDeck = this.decks[toIndex];
     this.clearGlide(fromDeck);
@@ -613,7 +686,10 @@ export class AutoDjPlayer {
     fromDeck.audio.currentTime = 0;
     fromDeck.audio.playbackRate = 1;
     fromDeck.rate = 1;
+    // Fully restore the outgoing deck so it carries no state into its next use.
     this.resetEq(fromDeck, this.context.currentTime);
+    fromDeck.gain.gain.cancelScheduledValues(this.context.currentTime);
+    fromDeck.gain.gain.value = 0;
     toDeck.gain.gain.cancelScheduledValues(this.context.currentTime);
     toDeck.gain.gain.value = 1;
     this.activeDeckIndex = toIndex;
@@ -621,6 +697,8 @@ export class AutoDjPlayer {
     this.isTransitioning = false;
     this.manualTransition = false;
     this.manualLoading = false;
+    this.manualNext = null;
+    this.faderRaw = null;
     this.onNowPlaying?.(nextTrack);
     // Body of the track plays native: ease the new deck from its meeting rate
     // back to 1.0 over the resync window.
@@ -692,13 +770,29 @@ export class AutoDjPlayer {
     this.manualLoading = true;
     this.isTransitioning = true;
     this.manualNext = nextTrack;
-    const { toRate } = this.matchRatesSymmetric(this.currentTrack, nextTrack);
+    const token = this.transitionToken;
+    const fromTrack = this.currentTrack;
+    const { toRate } = this.matchRatesSymmetric(fromTrack, nextTrack);
     const startAt = this.entryFor(nextTrack);
     try {
       await this.playOnDeck(toIndex, nextTrack, startAt, 0, toRate);
-      this.getNextTrack?.(this.currentTrack, { commitId: nextTrack.id });
+      if (token !== this.transitionToken || !this.currentTrack) {
+        const deck = this.decks[toIndex];
+        deck.audio.pause();
+        deck.audio.src = "";
+        deck.rate = 1;
+        this.resetEq(deck, this.context.currentTime);
+        deck.gain.gain.cancelScheduledValues(this.context.currentTime);
+        deck.gain.gain.value = 0;
+        if (token === this.transitionToken) {
+          this.isTransitioning = false;
+          this.manualNext = null;
+        }
+        return;
+      }
+      this.getNextTrack?.(fromTrack, { commitId: nextTrack.id });
       this.manualTransition = true;
-      this.log(`Mix manuale: ${this.currentTrack.name} -> ${nextTrack.name}`);
+      this.log(`Mix manuale: ${fromTrack.name} -> ${nextTrack.name}`);
     } catch (error) {
       const deck = this.decks[toIndex];
       const now = this.context.currentTime;
@@ -801,10 +895,6 @@ export class AutoDjPlayer {
   log(message) {
     this.onLog?.(message);
   }
-}
-
-function clamp(value, min, max) {
-  return Math.min(max, Math.max(min, value));
 }
 
 function smoothstep(value) {

@@ -27,3 +27,17 @@ su cantato / override non risponde"). Vedi [[current-status]], [[analysis-mix-en
 Introdotta la pipeline v2 (`par8dj-mixengine-v2`): timeline 1s, candidati con
 punteggio+motivazioni, phrase grid 16/32/64, loudness truePeak/lra/crest,
 `plannedTransition` condivisa, pannello debug. Vedi [[analysis-mix-engine]].
+
+## [2026-12-11] fix | Decisione mix unica marker/debug/player
+
+Segnalazione: "piano una cosa, suono un'altra" (marker e debug diversi dal fade
+reale, soprattutto dopo drag manuale). Estratta `src/mixplan.js` come unica fonte
+(`buildMixDecision`), consumata da marker, pannello debug e player via
+`player.planBuilder`. Il fade parte dal mix point (manuale o automatico) e
+l'entrante dall'entry point; durata accorciata per stare in entrambe le finestre
+(uscente `cueOut`, entrante `introEnd`) e convertita con i rate di beatmatch.
+Doppio clic sul marker = override rimosso, marker+playback tornano automatici.
+Trigger automatico = `fromMixPoint` (rimosso il clamp 0.78 separato). Analisi non
+pronta mai selezionabile come prossima; `stop`/fine brano invalidano il token di
+transizione (niente mix fantasma). Test: `npm run test:ui` (unit + UI + engine).
+Vedi [[analysis-mix-engine]].

@@ -85,6 +85,41 @@ Pipeline spiegabile implementata (analysis `version=2`, analyzer
   ended/error invariate.
 - Pannello debug UI con candidati (punteggio+motivazioni) e motivazioni del piano.
 
+### Decisione unica (2026-12-11)
+
+Problema segnalato: "piano una cosa, suono un'altra" — i marker di entry/mix e il
+pannello debug non coincidevano con il fade reale, soprattutto dopo un trascinamento
+manuale. Causa: la decisione era calcolata in due punti diversi (UI e player) con
+cloni delle stesse euristiche.
+
+Ora `src/mixplan.js` è l'unica fonte (`buildMixDecision`), consumata da:
+
+- marker Deck A (mix) e Deck B (entry) — `planMarkersFor`;
+- pannello debug — mostra "Decisione in uso" con manuale/automatico per punto;
+- player — `player.planBuilder = planForPair`; l'engine chiede la stessa decisione
+  alla UI, e quando non c'è la ricostruisce dallo stesso modulo.
+
+Regole codificate nel modulo:
+
+- il fade parte da `fromMixPoint` e l'entrante parte da `toEntryPoint` anche con
+  override manuali (i marker scrivono `analysis.mixPoint`/`entryPoint`);
+- `clear` dell'override (doppio clic sul marker, su entrambi i deck) riporta marker
+  e playback al candidato automatico;
+- la durata si accorcia per stare nella finestra uscente (`cueOut`) e nella finestra
+  entrante (`introEnd`), mai allunga; resta sempre positiva e ≤ `MAX_FADE_SECONDS`;
+- le finestre sono convertite in secondi d'orologio con i rate di beatmatch
+  previsti (`fromRate`/`toRate`), così durata mostrata = durata udibile;
+- il trigger automatico nel monitor è esattamente `fromMixPoint` (niente più clamp
+  `0.78` diverso dalla UI);
+- un brano con analisi non completata non è mai selezionabile come prossimo
+  (`isAnalysisReady` + `status === "ready"`);
+- `stop()`/fine brano invalidano il token di transizione: nessun mix fantasma,
+  nessun `finalize` in ritardo.
+
+Test automatici: `npm run test:ui` (unit su `mixplan` + UI Puppeteer + engine con
+audio reale).
+
+
 ### Precisione inizio/fine brano (priorità primaria)
 
 Iterazione su feedback reale "parte a metà / esce a 2/3 / cantato su cantato":

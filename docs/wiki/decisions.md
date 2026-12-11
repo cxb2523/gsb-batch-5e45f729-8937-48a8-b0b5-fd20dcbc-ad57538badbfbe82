@@ -64,6 +64,18 @@ Principio operativo:
 - `plannedTransition` unica condivisa da scoring, UI e player;
 - test set reale per verificare miglioramenti.
 
+## Decisione Unica Marker/Debug/Player
+
+Decisione (2026-12-11): la decisione di mix vive in `src/mixplan.js`
+(`buildMixDecision`) ed è l'unica fonte per marker, pannello debug e player
+(`player.planBuilder`). L'engine non ricalcola più le euristiche per conto suo:
+quando il piano manca lo ricostruisce dallo stesso modulo.
+
+Motivo: due copie delle stesse euristiche divergevano ("piano una cosa, suono
+un'altra"), soprattutto dopo il trascinamento manuale dei marker. Un solo oggetto
+rende verificabile che il fade parta dal mix point mostrato, l'entrante dall'entry
+mostrato, e la durata rispetti entrambe le finestre.
+
 ## Platter/Scratch
 
 Decisione: implementare uno scratch browser base.

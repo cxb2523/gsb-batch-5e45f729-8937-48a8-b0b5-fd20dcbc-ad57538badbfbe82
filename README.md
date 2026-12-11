@@ -95,6 +95,8 @@ Implementato:
 - player a due deck con curve crossfader selezionabili, beatmatch a pitch costante, bass-swap EQ, normalizzazione loudness;
 - scelta smart armonica con guardia anti-clash vocale.
 - prima passata Radio edit: toggle UI, `entryPoint` e `mixPoint` in analisi.
+- decisione di mix unica (`src/mixplan.js`): marker, debug e player leggono lo
+  stesso piano, con override manuali che valgono anche in riproduzione.
 
 Non ancora implementato:
 
@@ -103,6 +105,18 @@ Non ancora implementato:
 - phrase detection a 32/64 battute (ora fissa a 16);
 - time-stretch di alta qualità con Rubber Band (ora si usa il time-stretch del browser);
 - modalità batch "punta una cartella e parte" e persistenza/cache SQLite dell'analisi.
+
+## Test
+
+UI e motore hanno una suite automatica (unit sul piano di mix + UI Puppeteer +
+engine audio su WAV generati al volo):
+
+```bash
+npm install       # solo la prima volta (puppeteer-core)
+npm run test:ui
+```
+
+La suite serve una copia locale dell'app e non richiede backend né file musicali.
 
 ## Evoluzione consigliata
 

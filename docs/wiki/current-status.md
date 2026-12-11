@@ -37,6 +37,12 @@ vocal risk sempre attivo e `plannedTransition` condivisa tra scoring, UI e playe
   EQ/beatmatch), con fallback al comportamento precedente.
 - Pannello debug nella UI che elenca candidati con punteggio+motivazioni e le
   motivazioni della `plannedTransition`.
+- **Decisione unica** (`src/mixplan.js`, 2026-12-11): marker Deck A/B, pannello
+  debug e player leggono lo stesso `buildMixDecision` via `player.planBuilder`.
+  Il fade parte da `fromMixPoint` e l'entrante da `toEntryPoint` (override manuali
+  inclusi), la durata si accorcia per stare in entrambe le finestre, il trigger
+  automatico coincide con il marker, e l'override si annulla con doppio clic.
+- Test automatici: `npm run test:ui` (unit `mixplan`, UI Puppeteer, engine audio).
 - La coda live ora viene aggiornata solo dopo che il deck entrante e partito:
   le transizioni fallite non rimuovono piu brani dalla playlist.
 - Il player gestisce `ended`/`error` sui deck e non lascia la UI in stato live
