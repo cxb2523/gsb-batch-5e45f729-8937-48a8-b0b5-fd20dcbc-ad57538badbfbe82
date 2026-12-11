@@ -77,6 +77,84 @@ test('HLS bounds subtitle cues and prunes expired live cues', async ({ page }) =
   expect(state).toEqual({ count: 20000, first: '0', last: '19999', hasExpired: false });
 });
 
+test('switching live sources resets subtitles and ignores late data from the previous program', async ({ page }) => {
+  await loadPlayer(page, video('https://example.test/media/live-a.m3u8', 'application/x-mpegURL'));
+
+  await page.evaluate(() =>
+    window.fluidPlayer('player', {
+      hls: { url: '/static/mock-hls.js' },
+      layoutControls: { menu: { subtitles: true } },
+    }),
+  );
+  await expect.poll(() => page.evaluate(() => window.mockHlsInstances?.length)).toBe(1);
+
+  // first program exposes a subtitle track
+  await page.evaluate(() => {
+    window.mockHlsInstances[0].emit(window.Hls.Events.NON_NATIVE_TEXT_TRACKS_FOUND, {
+      tracks: [{ _id: 'subtitles0', kind: 'subtitles', label: 'English A', default: true }],
+    });
+  });
+
+  // switch to another live channel
+  await page.evaluate(() =>
+    window.fluidPlayerDebug
+      .at(-1)
+      .instance.src({ src: 'https://example.test/media/live-b.m3u8', type: 'application/x-mpegURL' }),
+  );
+  await expect.poll(() => page.evaluate(() => window.mockHlsInstances?.length)).toBe(2);
+
+  const state = await page.evaluate(() => {
+    const player = window.fluidPlayerDebug.at(-1).internals;
+    const [oldHls, newHls] = window.mockHlsInstances;
+
+    // late cues from the previous program must be ignored
+    oldHls.emit(window.Hls.Events.CUES_PARSED, {
+      track: 'subtitles0',
+      cues: [{ startTime: 0, endTime: 10, text: 'stale' }],
+    });
+
+    // the new program exposes its own track and cues
+    newHls.emit(window.Hls.Events.NON_NATIVE_TEXT_TRACKS_FOUND, {
+      tracks: [{ _id: 'subtitles0', kind: 'subtitles', label: 'English B', default: true }],
+    });
+    newHls.emit(window.Hls.Events.CUES_PARSED, {
+      track: 'subtitles0',
+      cues: [{ startTime: 0, endTime: 10, text: 'fresh' }],
+    });
+
+    return {
+      labels: Array.from(player.subtitles.page.querySelectorAll('li')).map((item) => item.textContent),
+      trackCount: player.subtitles.getTracks().length,
+      cueTexts: player.subtitles.getTracks().flatMap((track) => track.cues.map((cue) => cue.text)),
+    };
+  });
+
+  expect(state).toEqual({ labels: ['Off', 'English B'], trackCount: 1, cueTexts: ['fresh'] });
+
+  // repeated switches must not accumulate tracks or menu entries
+  await page.evaluate(() => {
+    window.fluidPlayerDebug
+      .at(-1)
+      .instance.src({ src: 'https://example.test/media/live-c.m3u8', type: 'application/x-mpegURL' });
+  });
+  await expect.poll(() => page.evaluate(() => window.mockHlsInstances?.length)).toBe(3);
+
+  const repeated = await page.evaluate(() => {
+    const player = window.fluidPlayerDebug.at(-1).internals;
+
+    window.mockHlsInstances[2].emit(window.Hls.Events.NON_NATIVE_TEXT_TRACKS_FOUND, {
+      tracks: [{ _id: 'subtitles0', kind: 'subtitles', label: 'English C', default: true }],
+    });
+
+    return {
+      labels: Array.from(player.subtitles.page.querySelectorAll('li')).map((item) => item.textContent),
+      trackCount: player.subtitles.getTracks().length,
+    };
+  });
+
+  expect(repeated).toEqual({ labels: ['Off', 'English C'], trackCount: 1 });
+});
+
 test('DASH initializes local adapter and detaches cleanly', async ({ page }) => {
   await loadPlayer(page, video('https://example.test/media/dash', 'application/dash+xml'));
 

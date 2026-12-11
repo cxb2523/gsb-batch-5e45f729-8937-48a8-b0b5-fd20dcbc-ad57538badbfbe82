@@ -438,6 +438,7 @@ class CVP {
       this.isSwitchingSource = false;
       this.autoPlay.applied = false;
       this.quality.reset();
+      this.subtitles.reset();
       this.progressBar.update();
       this.listeners.time();
       this.listeners.duration();
@@ -568,6 +569,7 @@ class CVP {
     this.pendingStreamPlay = pendingStreamPlay;
 
     this.streaming.detach();
+    this.subtitles.reset();
 
     if (isHLS(src, source.type) || isDASH(src, source.type)) {
       this.streaming.init();

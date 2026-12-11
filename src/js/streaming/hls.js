@@ -1,12 +1,11 @@
 import { supportsHLS } from '../utils/media';
 import { formatTime } from '../utils/time';
 import { once } from '../utils/events';
+import { MAX_SUBTITLE_CUES, LIVE_CUE_RETENTION_SECONDS } from '../utils/vtt';
 import is from '../utils/is';
 import loadScript from './load-script';
 
 const MAX_FATAL_RECOVERIES = 2;
-const MAX_SUBTITLE_CUES = 20000;
-const LIVE_CUE_RETENTION_SECONDS = 300;
 
 class Hlsjs {
   constructor(player) {
@@ -227,7 +226,7 @@ class Hlsjs {
       const tracks = player.subtitles.getTracks();
 
       for (const track of tracks) {
-        const id = track.id.toString();
+        const id = is.nullOrUndefined(track.id) ? '' : track.id.toString();
         if (
           id === data.track ||
           id === data.track.replace(/subtitles/, '') ||

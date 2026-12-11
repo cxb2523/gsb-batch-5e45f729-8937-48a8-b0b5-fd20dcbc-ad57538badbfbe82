@@ -4,7 +4,7 @@ import { selector } from './menu-item';
 import WebVTT from 'videojs-vtt.js/lib/vtt';
 import fetch from '../utils/fetch';
 import is from '../utils/is';
-import { addVttCue, MAX_VTT_BYTES } from '../utils/vtt';
+import { addVttCue, pruneExpiredCues, MAX_VTT_BYTES, LIVE_CUE_RETENTION_SECONDS } from '../utils/vtt';
 
 class Subtitles {
   constructor(player) {
@@ -63,6 +63,10 @@ class Subtitles {
     this.request = null;
     this.setupTimer = null;
     this.destroyed = false;
+
+    // invalidated on every source change so that late callbacks
+    // from the previous program are ignored
+    this.generation = 0;
   }
 
   init = () => {
@@ -318,11 +322,51 @@ class Subtitles {
       });
   };
 
+  // called when the source changes (channel / program switch, quality
+  // switch to another file, source cleared) so that nothing from the
+  // previous program leaks into the new one
+  reset = () => {
+    if (!this.enabled) {
+      return;
+    }
+
+    // ignore late callbacks from the previous program
+    this.generation++;
+
+    // abort a subtitle download still in flight
+    this.request?.abort();
+    this.request = null;
+
+    // drop the tracks provided by the previous stream,
+    // tag tracks come from the video element and are kept
+    this.tracks = this.tracks.filter((track) => track.type === 'tag');
+    this.externalTracks = 0;
+
+    // clear the current playback state
+    this.currentTrack = -1;
+    this.internalTrack = false;
+    this.active = false;
+
+    if (this.subtitles) {
+      toggleClass(this.subtitles, 'hide', true);
+      emptyEl(this.subtitles);
+    }
+
+    // rebuild the menu so it only reflects the current program,
+    // external tracks are registered again when the new stream reports them
+    if (this.isMenuReady) {
+      this.update('intern');
+    }
+  };
+
   destroy = () => {
     this.destroyed = true;
+    this.generation++;
     clearTimeout(this.setupTimer);
     this.setupTimer = null;
     this.request?.abort();
+    this.request = null;
+    this.active = false;
   };
 
   setupMenu = () => {
@@ -548,8 +592,16 @@ class Subtitles {
 
       if (is.empty(track.cues)) {
         const selectedTrack = this.currentTrack;
+        const generation = this.generation;
+
         this.downloadTrack(track.src)
           .then((cues) => {
+            // the source changed or the player was destroyed while
+            // the subtitle was being downloaded, discard the result
+            if (this.destroyed || generation !== this.generation) {
+              return;
+            }
+
             track.cues = cues;
             track.activeCues = this.getActiveCues(cues);
 
@@ -558,7 +610,7 @@ class Subtitles {
             }
           })
           .catch((error) => {
-            if (error.name === 'AbortError') {
+            if (error.name === 'AbortError' || this.destroyed || generation !== this.generation) {
               return;
             }
 
@@ -612,9 +664,19 @@ class Subtitles {
   };
 
   updateActiveCues = () => {
+    const { player } = this;
+
+    // while watching live, only the cues that can still be used are kept,
+    // this also releases the cues that expired while the player was paused
+    const liveCutoff = player.streaming?.live?.active ? player.media.currentTime - LIVE_CUE_RETENTION_SECONDS : null;
+
     for (const track of this.getTracks()) {
       if (!track.cues || (track.type !== 'tag' && this.native)) {
         continue;
+      }
+
+      if (liveCutoff !== null && track.type === 'hls' && track.cues.length) {
+        pruneExpiredCues(track.cues, liveCutoff);
       }
 
       track.activeCues = this.getActiveCues(track.cues);
