@@ -7,6 +7,7 @@ import { abs, clamp, cos, float, floor, fract, mat3, max, mix, mx_noise_float, r
 import { createCorners } from '../lib/filter-osd.js';
 import { groundOf, handOn } from '../lib/filter-ground.js';
 import { onsetOf, toDisplay, toLinear } from '../lib/filter-kit.js';
+import { createTape } from '../lib/vhs-tape.js';
 
 // Colour to the brightness and two colour-difference signals of analogue video, and back.
 // Given plain numbers, `mat3` reads them a row at a time, as matrices are written.
@@ -25,8 +26,8 @@ const CHROMA_GAIN = 1.7;
 const LIFT = 0.055;
 // The share of the screen's height at the bottom where the heads switch.
 const HEAD = 0.02;
-// A seek: how long it lasts, in seconds, and how many bars of noise run through the picture.
-const SEEK_SECONDS = 1.15;
+// How many bars of noise run through the picture during a seek; the seek's length lives in
+// lib/vhs-tape.js (SEEK_SECONDS), where the per-frame state is worked out.
 const BARS = 3;
 
 const MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
@@ -39,10 +40,6 @@ const counterOf = (seconds) => {
 // The camcorder's stamp: `2:05 PM` over `NOV.27 2026`.
 const clockOf = (d) => `${d.getHours() % 12 || 12}:${two(d.getMinutes())} ${d.getHours() < 12 ? 'AM' : 'PM'}`;
 const dateOf = (d) => `${MONTHS[d.getMonth()]}.${two(d.getDate())} ${d.getFullYear()}`;
-const ease = (from, to, x) => {
-  const t = Math.min(Math.max((x - from) / (to - from), 0), 1);
-  return t * t * (3 - 2 * t);
-};
 
 export default {
   name: 'vhs',
@@ -138,10 +135,9 @@ export default {
     const ground = groundOf(context);
     const output = handOn(vec4(play(recorded((p) => colour.sample(p).rgb), uv, true), 1), (at) => play(recorded(ground), at, false));
 
-    // The counter starts at the page's own time, then runs with the tape.
-    let tape = null;
-    let seekFor = -1;
-    let forward = false;
+    // One tape for this build. Putting the look on again builds it afresh, so the counter,
+    // seeks, tears and noise all start from nothing, as with a new cassette.
+    const tapeMachine = createTape();
     let shown = '';
     const beaten = onsetOf('beat');
     const dropped = onsetOf('drop');
@@ -149,37 +145,21 @@ export default {
     function frame({ seconds, dt, shared }) {
       const signals = shared.signals;
       const still = (shared.still?.value ?? 0) > 0.5;
-      if (tape === null) tape = seconds;
-      if (beaten(signals) && !still) {
-        nudge.value = 1;
-        bandAt.value = 0.12 + Math.random() * 0.72;
-      }
-      nudge.value *= Math.exp(-dt / 0.2);
+      if (beaten(signals) && !still) tapeMachine.beat(0.12 + Math.random() * 0.72);
+      // A drop is taken even while frozen: the seek runs in lettering only.
+      if (dropped(signals)) tapeMachine.drop();
+      tapeMachine.step({ dt, seconds, still });
 
-      // Each drop winds the other way from the last.
-      if (dropped(signals) && seekFor < 0) {
-        seekFor = 0;
-        forward = !forward;
-        way.value = forward ? 1 : -1;
-      }
-      let speed = 1;
-      if (seekFor >= 0) {
-        seekFor += dt;
-        seekClock.value = seekFor;
-        // The bars flash through the picture, so with less motion asked for the tape
-        // winds with only its lettering to show it.
-        seek.value = still ? 0 : ease(0, 0.08, seekFor) * (1 - ease(SEEK_SECONDS - 0.3, SEEK_SECONDS, seekFor));
-        speed = forward ? 30 : -30;
-        if (seekFor >= SEEK_SECONDS) {
-          seekFor = -1;
-          seek.value = 0;
-        }
-      }
-      tape = Math.max(0, tape + dt * speed);
+      // Push the tape's state into the shader.
+      nudge.value = tapeMachine.tear;
+      bandAt.value = tapeMachine.bandAt;
+      seek.value = tapeMachine.seek;
+      way.value = tapeMachine.way;
+      seekClock.value = tapeMachine.seekClock;
 
       const now = new Date();
-      const mode = seekFor < 0 ? 'PLAY ▶' : forward ? 'FF ▶▶' : 'REW ◀◀';
-      const lines = [mode, counterOf(tape), clockOf(now), dateOf(now)];
+      const mode = tapeMachine.seeking ? (tapeMachine.way > 0 ? 'FF ▶▶' : 'REW ◀◀') : 'PLAY ▶';
+      const lines = [mode, counterOf(tapeMachine.tape), clockOf(now), dateOf(now)];
       const key = lines.join('|');
       if (key === shown) return;
       shown = key;
