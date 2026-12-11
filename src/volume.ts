@@ -11,7 +11,8 @@ import {
   TimerType,
   MAX_CHANNELS
 } from './types';
-import { audioChannels } from './info';
+import { audioChannels, createChannelState } from './info';
+import { peekChannelRuntime } from './channel-runtime';
 import {
   shouldUseWebAudio,
   getAudioContext,
@@ -25,6 +26,86 @@ import {
 const activeTransitions: Map<number, number> = new Map();
 // Track which timer type was used for each channel
 const timerTypes: Map<number, TimerType> = new Map();
+
+/**
+ * Cancellation handle for an animated volume ramp. Every ramp (the
+ * channel-volume `transitionVolume` loop and the per-element ducking/restore
+ * loops) registers one so stop/clear/destroy can both cancel the pending timer
+ * and signal the loop to stop re-arming and settle its promise.
+ * @internal
+ */
+interface VolumeAnimationControl {
+  cancelled: boolean;
+  timerId: number | ReturnType<typeof setTimeout> | null;
+  timerType: TimerType | null;
+  resolve?: () => void;
+  /** The audio element this ramp writes to (for per-element ducking ramps) */
+  targetAudio?: HTMLAudioElement;
+}
+
+// The single active channel-volume transition per channel (transitionVolume).
+const channelControls: Map<number, VolumeAnimationControl> = new Map();
+// Per-element ducking/restore ramps, grouped by the channel they write to.
+const audioControls: Map<number, Set<VolumeAnimationControl>> = new Map();
+
+/**
+ * Cancels a single animation control and its pending timer/frame.
+ * @param control - The control to cancel
+ * @internal
+ */
+const cancelAnimationControl = (control: VolumeAnimationControl): void => {
+  control.cancelled = true;
+  if (control.timerId !== null && control.timerId !== undefined) {
+    if (
+      control.timerType === TimerType.RequestAnimationFrame &&
+      typeof cancelAnimationFrame !== 'undefined'
+    ) {
+      try {
+        cancelAnimationFrame(control.timerId as number);
+      } catch {
+        // Ignore cancellation failures from test doubles.
+      }
+    } else if (control.timerType === TimerType.Timeout) {
+      try {
+        clearTimeout(control.timerId as ReturnType<typeof setTimeout>);
+      } catch {
+        // clearTimeout may be unavailable in exotic environments.
+      }
+    }
+  }
+  control.resolve?.();
+};
+
+/**
+ * Schedules the next animation step using requestAnimationFrame when available
+ * and records the handle on the control (and the legacy maps used by the
+ * cancellation API/tests).
+ * @param callback - The next frame callback
+ * @param channelNumber - The owning channel
+ * @param control - The active control
+ * @param intervalMs - Fallback setTimeout interval when rAF is unavailable
+ * @internal
+ */
+const scheduleAnimationFrame = (
+  callback: () => void,
+  channelNumber: number,
+  control: VolumeAnimationControl,
+  intervalMs: number = 1
+): void => {
+  if (typeof requestAnimationFrame !== 'undefined') {
+    const rafId: number = requestAnimationFrame(callback) as unknown as number;
+    control.timerId = rafId;
+    control.timerType = TimerType.RequestAnimationFrame;
+    activeTransitions.set(channelNumber, rafId);
+    timerTypes.set(channelNumber, TimerType.RequestAnimationFrame);
+  } else {
+    const timeoutId: ReturnType<typeof setTimeout> = setTimeout(callback, intervalMs);
+    control.timerId = timeoutId as unknown as number;
+    control.timerType = TimerType.Timeout;
+    activeTransitions.set(channelNumber, timeoutId as unknown as number);
+    timerTypes.set(channelNumber, TimerType.Timeout);
+  }
+};
 
 /**
  * Global volume multiplier that affects all channels
@@ -121,18 +202,24 @@ export const transitionVolume = async (
 
   const volumeDelta: number = targetVolume - startVolume;
 
-  // Cancel any existing transition for this channel
+  // Cancel any existing channel transition, including its loop control so its
+  // promise settles and it can never re-arm a timer/frame.
+  const previousControl: VolumeAnimationControl | undefined = channelControls.get(channelNumber);
+  if (previousControl) {
+    cancelAnimationControl(previousControl);
+    channelControls.delete(channelNumber);
+  }
   if (activeTransitions.has(channelNumber)) {
     const transitionId = activeTransitions.get(channelNumber);
-    const timerType = timerTypes.get(channelNumber);
+    const previousTimerType = timerTypes.get(channelNumber);
     if (transitionId) {
       // Cancel based on the timer type that was actually used
       if (
-        timerType === TimerType.RequestAnimationFrame &&
+        previousTimerType === TimerType.RequestAnimationFrame &&
         typeof cancelAnimationFrame !== 'undefined'
       ) {
         cancelAnimationFrame(transitionId);
-      } else if (timerType === TimerType.Timeout) {
+      } else if (previousTimerType === TimerType.Timeout) {
         clearTimeout(transitionId);
       }
     }
@@ -157,8 +244,45 @@ export const transitionVolume = async (
 
   const startTime: number = performance.now();
   const easingFn = easingFunctions[easing];
+  // Generation captured at start so a stop/clear/destroy (which bumps or drops
+  // the channel runtime) makes this ramp go stale even if a timer races cancel.
+  const generationAtStart: number = peekChannelRuntime(channelNumber)?.generation ?? 0;
+
   return new Promise<void>((resolve) => {
+    const control: VolumeAnimationControl = {
+      cancelled: false,
+      resolve,
+      timerId: null,
+      timerType: null
+    };
+    channelControls.set(channelNumber, control);
+
+    const isStale = (): boolean => {
+      if (control.cancelled) return true;
+      const liveChannel: ExtendedAudioQueueChannel | undefined = audioChannels[channelNumber];
+      if (!liveChannel) return true;
+      const runtime = peekChannelRuntime(channelNumber);
+      if (!runtime || runtime.generation !== generationAtStart) return true;
+      // The ramp was started for a specific head; if the head has been swapped
+      // (stop/advance) it must not write the new element's volume.
+      return liveChannel.queue[0] !== currentAudio;
+    };
+
+    const finish = (): void => {
+      if (channelControls.get(channelNumber) === control) {
+        channelControls.delete(channelNumber);
+        activeTransitions.delete(channelNumber);
+        timerTypes.delete(channelNumber);
+      }
+      resolve();
+    };
+
     const updateVolume = async (): Promise<void> => {
+      if (isStale()) {
+        finish();
+        return;
+      }
+
       const elapsed: number = performance.now() - startTime;
       const progress: number = Math.min(elapsed / duration, 1);
       const easedProgress: number = easingFn(progress);
@@ -166,33 +290,39 @@ export const transitionVolume = async (
       const currentVolume: number = startVolume + volumeDelta * easedProgress;
       const clampedVolume: number = Math.max(0, Math.min(1, currentVolume));
 
-      // Apply volume to both channel config and current audio
-      channel.volume = clampedVolume;
-      if (channel.queue.length > 0) {
-        await setVolumeForAudio(channel.queue[0], clampedVolume, channelNumber);
+      // Apply volume through the live channel state so the write always targets
+      // the current head of the current channel instance.
+      const liveChannel: ExtendedAudioQueueChannel | undefined = audioChannels[channelNumber];
+      if (liveChannel) {
+        liveChannel.volume = clampedVolume;
+        if (liveChannel.queue.length > 0 && liveChannel.queue[0] === currentAudio) {
+          await setVolumeForAudio(currentAudio, clampedVolume, channelNumber);
+        }
       }
 
       if (progress >= 1) {
         // Transition complete
-        activeTransitions.delete(channelNumber);
-        timerTypes.delete(channelNumber);
-        resolve();
-      } else {
-        // Use requestAnimationFrame in browser, setTimeout in tests
-        if (typeof requestAnimationFrame !== 'undefined') {
-          const rafId = requestAnimationFrame(() => updateVolume());
-          activeTransitions.set(channelNumber, rafId as unknown as number);
-          timerTypes.set(channelNumber, TimerType.RequestAnimationFrame);
-        } else {
-          // In test environment, use shorter intervals
-          const timeoutId = setTimeout(() => updateVolume(), 1);
-          activeTransitions.set(channelNumber, timeoutId as unknown as number);
-          timerTypes.set(channelNumber, TimerType.Timeout);
-        }
+        finish();
+        return;
       }
+
+      if (isStale()) {
+        finish();
+        return;
+      }
+
+      // Use requestAnimationFrame in browser, short timeouts in tests.
+      scheduleAnimationFrame(
+        () => {
+          void updateVolume();
+        },
+        channelNumber,
+        control,
+        1
+      );
     };
 
-    updateVolume();
+    void updateVolume();
   });
 };
 
@@ -229,18 +359,9 @@ export const setChannelVolume = async (
   }
 
   if (!audioChannels[channelNumber]) {
-    audioChannels[channelNumber] = {
-      audioCompleteCallbacks: new Set(),
-      audioErrorCallbacks: new Set(),
-      audioPauseCallbacks: new Set(),
-      audioResumeCallbacks: new Set(),
-      audioStartCallbacks: new Set(),
-      isPaused: false,
-      progressCallbacks: new Map(),
-      queue: [],
-      queueChangeCallbacks: new Set(),
-      volume: clampedVolume
-    };
+    const newChannel: ExtendedAudioQueueChannel = createChannelState();
+    newChannel.volume = clampedVolume;
+    audioChannels[channelNumber] = newChannel;
     return;
   }
 
@@ -388,18 +509,7 @@ export const setVolumeDucking = (config: VolumeConfig): void => {
 
   // Ensure we have enough channels for the priority channel
   while (audioChannels.length <= priorityChannel) {
-    audioChannels.push({
-      audioCompleteCallbacks: new Set(),
-      audioErrorCallbacks: new Set(),
-      audioPauseCallbacks: new Set(),
-      audioResumeCallbacks: new Set(),
-      audioStartCallbacks: new Set(),
-      isPaused: false,
-      progressCallbacks: new Map(),
-      queue: [],
-      queueChangeCallbacks: new Set(),
-      volume: 1.0
-    });
+    audioChannels.push(createChannelState());
   }
 };
 
@@ -554,9 +664,53 @@ const transitionAudioVolume = async (
 
   const startTime: number = performance.now();
   const easingFn = easingFunctions[easing];
+  const ownerChannel: number = channelNumber ?? -1;
+
+  // The ramp is valid only while the target element is still owned by its
+  // channel queue. Once the element is released (stop/clear/destroy) every
+  // pending step becomes a no-op and the promise settles.
+  const isDetached = (): boolean => {
+    if (ownerChannel < 0) return false;
+    const owner: ExtendedAudioQueueChannel | undefined = audioChannels[ownerChannel];
+    return !owner?.queue.includes(audio);
+  };
 
   return new Promise<void>((resolve) => {
+    const control: VolumeAnimationControl = {
+      cancelled: false,
+      resolve,
+      targetAudio: audio,
+      timerId: null,
+      timerType: null
+    };
+    if (ownerChannel >= 0) {
+      let controls = audioControls.get(ownerChannel);
+      if (!controls) {
+        controls = new Set<VolumeAnimationControl>();
+        audioControls.set(ownerChannel, controls);
+      }
+      controls.add(control);
+    }
+
+    const cleanupControl = (): void => {
+      if (ownerChannel >= 0) {
+        const controls = audioControls.get(ownerChannel);
+        if (controls) {
+          controls.delete(control);
+          if (controls.size === 0) {
+            audioControls.delete(ownerChannel);
+          }
+        }
+      }
+    };
+
     const updateVolume = (): void => {
+      if (control.cancelled || isDetached()) {
+        cleanupControl();
+        resolve();
+        return;
+      }
+
       const elapsed: number = performance.now() - startTime;
       const progress: number = Math.min(elapsed / duration, 1);
       const easedProgress: number = easingFn(progress);
@@ -568,15 +722,28 @@ const transitionAudioVolume = async (
       audio.volume = clampedVolume;
 
       if (progress >= 1) {
+        cleanupControl();
         resolve();
+        return;
+      }
+
+      if (control.cancelled || isDetached()) {
+        cleanupControl();
+        resolve();
+        return;
+      }
+
+      // Use requestAnimationFrame in browser, longer timeouts in tests to
+      // prevent stack overflow. The handle is tracked on the control so
+      // cancelVolumeTransition can stop this ducking/restore ramp.
+      if (typeof requestAnimationFrame !== 'undefined') {
+        const rafId: number = requestAnimationFrame(updateVolume) as unknown as number;
+        control.timerId = rafId;
+        control.timerType = TimerType.RequestAnimationFrame;
       } else {
-        // Use requestAnimationFrame in browser, setTimeout in tests
-        if (typeof requestAnimationFrame !== 'undefined') {
-          requestAnimationFrame(updateVolume);
-        } else {
-          // In test environment, use longer intervals to prevent stack overflow
-          setTimeout(updateVolume, 16);
-        }
+        const timeoutId: ReturnType<typeof setTimeout> = setTimeout(updateVolume, 16);
+        control.timerId = timeoutId as unknown as number;
+        control.timerType = TimerType.Timeout;
       }
     };
 
@@ -585,29 +752,59 @@ const transitionAudioVolume = async (
 };
 
 /**
- * Cancels any active volume transition for a specific channel
+ * Cancels any active volume transition for a specific channel, including the
+ * channel-volume ramp and the per-element ducking/restore ramps that operate
+ * directly on audio elements. Cancelling settles the affected transition
+ * promises and prevents their loops from re-arming timers/frames.
  * @param channelNumber - The channel number to cancel transitions for
  * @internal
  */
 export const cancelVolumeTransition = (channelNumber: number): void => {
+  // Cancel the legacy-tracked channel transition timer/frame (the handle id
+  // is the one reported by the active transition loop).
   if (activeTransitions.has(channelNumber)) {
     const transitionId = activeTransitions.get(channelNumber);
-    const timerType = timerTypes.get(channelNumber);
+    const transitionTimerType = timerTypes.get(channelNumber);
 
     if (transitionId) {
       // Cancel based on the timer type that was actually used
       if (
-        timerType === TimerType.RequestAnimationFrame &&
+        transitionTimerType === TimerType.RequestAnimationFrame &&
         typeof cancelAnimationFrame !== 'undefined'
       ) {
-        cancelAnimationFrame(transitionId);
-      } else if (timerType === TimerType.Timeout) {
-        clearTimeout(transitionId);
+        try {
+          cancelAnimationFrame(transitionId);
+        } catch {
+          // Ignore cancellation failures from test doubles.
+        }
+      } else if (transitionTimerType === TimerType.Timeout) {
+        try {
+          clearTimeout(transitionId);
+        } catch {
+          // clearTimeout may be unavailable.
+        }
       }
     }
 
     activeTransitions.delete(channelNumber);
     timerTypes.delete(channelNumber);
+  }
+
+  // Cancel the channel-volume control (signals the loop and settles its promise).
+  const channelControl: VolumeAnimationControl | undefined = channelControls.get(channelNumber);
+  if (channelControl) {
+    cancelAnimationControl(channelControl);
+    channelControls.delete(channelNumber);
+  }
+
+  // Cancel every tracked ducking/restore ramp for this channel.
+  const elementControls: Set<VolumeAnimationControl> | undefined = audioControls.get(channelNumber);
+  if (elementControls) {
+    Array.from(elementControls).forEach((control) => {
+      cancelAnimationControl(control);
+    });
+    elementControls.clear();
+    audioControls.delete(channelNumber);
   }
 };
 
@@ -616,12 +813,54 @@ export const cancelVolumeTransition = (channelNumber: number): void => {
  * @internal
  */
 export const cancelAllVolumeTransitions = (): void => {
-  // Get all active channel numbers to avoid modifying Map while iterating
-  const activeChannels = Array.from(activeTransitions.keys());
+  // Collect every channel that owns a tracked transition/control without
+  // modifying the maps while iterating.
+  const activeChannels: number[] = Array.from(
+    new Set<number>([
+      ...Array.from(activeTransitions.keys()),
+      ...Array.from(channelControls.keys()),
+      ...Array.from(audioControls.keys())
+    ])
+  );
 
   activeChannels.forEach((channelNumber) => {
     cancelVolumeTransition(channelNumber);
   });
+};
+
+/**
+ * Releases every Web Audio resource owned by a channel: disconnects all
+ * gain/source nodes and closes the AudioContext. Called when a channel is
+ * destroyed so repeated destroy/recreate cycles cannot accumulate contexts
+ * (browsers cap the number of concurrently open AudioContexts) or nodes.
+ * @param channelNumber - The channel whose Web Audio resources must be released
+ * @internal
+ */
+export const closeChannelWebAudio = (channelNumber: number): void => {
+  const channel: ExtendedAudioQueueChannel | undefined = audioChannels[channelNumber];
+  if (!channel) return;
+
+  if (channel.webAudioNodes) {
+    channel.webAudioNodes.forEach((nodes) => {
+      cleanupWebAudioNodes(nodes);
+    });
+    channel.webAudioNodes.clear();
+  }
+
+  if (channel.webAudioContext) {
+    const context: AudioContext = channel.webAudioContext;
+    try {
+      const maybePromise: unknown = context.close();
+      if (maybePromise && typeof (maybePromise as Promise<void>).catch === 'function') {
+        (maybePromise as Promise<void>).catch(() => {
+          /* already closed or unsupported in this environment */
+        });
+      }
+    } catch {
+      // jsdom and some environments do not implement AudioContext.close().
+    }
+    channel.webAudioContext = undefined;
+  }
 };
 
 /**

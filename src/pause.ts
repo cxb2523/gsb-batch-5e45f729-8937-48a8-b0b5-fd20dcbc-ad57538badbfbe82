@@ -14,6 +14,33 @@ import { getAudioInfoFromElement } from './utils';
 import { emitAudioPause, emitAudioResume } from './events';
 import { transitionVolume, getFadeConfig } from './volume';
 import { setWebAudioVolume } from './web-audio';
+import { peekChannelRuntime } from './channel-runtime';
+
+/**
+ * Checks whether the audio element captured by a fade operation is still the
+ * active head of the same channel generation. A stop/clear/destroy that ran
+ * while a fade was awaiting must make the stale fade continuation a no-op so
+ * it cannot pause or volume-fade the next element that reused the head slot.
+ * @param channelNumber - The channel number
+ * @param audio - The head element captured when the fade started
+ * @param generationAtStart - Channel generation captured at fade start
+ * @returns true if the captured session is still current
+ */
+const isFadeSessionCurrent = (
+  channelNumber: number,
+  audio: HTMLAudioElement,
+  generationAtStart: number
+): boolean => {
+  const channel: ExtendedAudioQueueChannel | undefined = audioChannels[channelNumber];
+  if (!channel || channel.queue[0] !== audio) {
+    return false;
+  }
+  const runtime = peekChannelRuntime(channelNumber);
+  if (!runtime || runtime.generation !== generationAtStart) {
+    return false;
+  }
+  return true;
+};
 
 /**
  * Gets the current volume for a channel, accounting for synchronous state
@@ -81,6 +108,7 @@ export const pauseWithFade = async (
 
   const config: FadeConfig = getFadeConfig(fadeType);
   const effectiveDuration: number = duration ?? config.duration;
+  const generationAtStart: number = peekChannelRuntime(channelNumber)?.generation ?? 0;
 
   // Race condition fix: Use existing fadeState originalVolume if already transitioning,
   // otherwise capture current volume
@@ -95,8 +123,10 @@ export const pauseWithFade = async (
     originalVolume = currentVolume > 0 ? currentVolume : (channel.fadeState?.originalVolume ?? 1.0);
   }
 
-  // Store fade state for resumeWithFade to use (including custom duration)
+  // Store fade state for resumeWithFade to use (including custom duration and
+  // the exact head element the fade belongs to).
   channel.fadeState = {
+    audio: currentAudio,
     customDuration: duration,
     fadeType,
     isPaused: true,
@@ -107,6 +137,10 @@ export const pauseWithFade = async (
   if (effectiveDuration === 0) {
     // Instant pause
     await pauseChannel(channelNumber);
+    // A stop/clear/destroy may have replaced the head while the pause awaited.
+    if (!isFadeSessionCurrent(channelNumber, currentAudio, generationAtStart)) {
+      return;
+    }
     // Reset volume to original for resume (synchronously to avoid state issues)
     setChannelVolumeSync(channelNumber, originalVolume);
     // Mark transition as complete for instant pause
@@ -118,8 +152,19 @@ export const pauseWithFade = async (
 
   // Fade to 0 with pause curve, then pause
   await transitionVolume(channelNumber, 0, effectiveDuration, config.pauseCurve);
+
+  // The fade may have been cancelled by a stop/clear/destroy that swapped the
+  // head; never pause or restore volume on the replacement element.
+  if (!isFadeSessionCurrent(channelNumber, currentAudio, generationAtStart)) {
+    return;
+  }
+
   // Pause the audio
   await pauseChannel(channelNumber);
+
+  if (!isFadeSessionCurrent(channelNumber, currentAudio, generationAtStart)) {
+    return;
+  }
 
   // Restore channel.volume for resume, but DON'T restore gain node to prevent blip
   // The gain node will be restored during the resume fade
@@ -164,6 +209,18 @@ export const resumeWithFade = async (
     return;
   }
 
+  // The fade state belongs to a specific head element. If the head has since
+  // been stopped/cleared/destroyed and replaced (core discards fadeState on
+  // detach, but guard defensively for externally replaced state), do not apply
+  // the old fade to the new audio.
+  if (fadeState.audio && fadeState.audio !== audio) {
+    delete channel.fadeState;
+    await resumeChannel(channelNumber);
+    return;
+  }
+
+  const generationAtStart: number = peekChannelRuntime(channelNumber)?.generation ?? 0;
+
   // Use provided fadeType or fall back to stored fadeType from pause
   const effectiveFadeType: FadeType = fadeType ?? fadeState.fadeType;
   const config: FadeConfig = getFadeConfig(effectiveFadeType);
@@ -184,6 +241,10 @@ export const resumeWithFade = async (
 
     setChannelVolumeSync(channelNumber, targetVolume);
     await resumeChannel(channelNumber);
+
+    if (!isFadeSessionCurrent(channelNumber, audio, generationAtStart)) {
+      return;
+    }
 
     fadeState.isPaused = false;
     fadeState.isTransitioning = false;
@@ -213,6 +274,13 @@ export const resumeWithFade = async (
 
   // Use the stored original volume, not current volume, to prevent race conditions
   await transitionVolume(channelNumber, targetVolume, effectiveDuration, config.resumeCurve);
+
+  // A concurrent stop/clear/destroy may have replaced the head while fading;
+  // do not mark the detached fade state as active on the new session.
+  if (!isFadeSessionCurrent(channelNumber, audio, generationAtStart)) {
+    return;
+  }
+
   fadeState.isPaused = false;
   fadeState.isTransitioning = false;
 };

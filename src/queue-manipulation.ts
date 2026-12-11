@@ -11,8 +11,8 @@ import {
 } from './types';
 import { audioChannels } from './info';
 import { emitQueueChange } from './events';
-import { cleanupProgressTracking } from './events';
 import { createQueueSnapshot, getAudioInfoFromElement } from './utils';
+import { releaseAudioElement } from './element-lifecycle';
 
 /**
  * Removes a specific item from the queue by its slot number (0-based index)
@@ -67,8 +67,9 @@ export const removeQueuedItem = async (
   // Remove the audio element from the queue
   const removedAudio: HTMLAudioElement = channel.queue.splice(queuedSlotNumber, 1)[0];
 
-  // Clean up any progress tracking for the removed audio
-  cleanupProgressTracking(removedAudio, channelNumber, audioChannels);
+  // Release all resources held by the removed audio (listeners, timers,
+  // progress tracking and Web Audio nodes).
+  releaseAudioElement(removedAudio, channelNumber, audioChannels);
 
   // Emit queue change event
   emitQueueChange(channelNumber, audioChannels);
@@ -220,9 +221,9 @@ export const clearQueueAfterCurrent = async (
     };
   }
 
-  // Clean up progress tracking for all items except the current one
+  // Release every item after the current one (index 0), which keeps playing.
   for (let i: number = 1; i < channel.queue.length; i++) {
-    cleanupProgressTracking(channel.queue[i], channelNumber, audioChannels);
+    releaseAudioElement(channel.queue[i], channelNumber, audioChannels);
   }
 
   // Keep only the currently playing audio (index 0)

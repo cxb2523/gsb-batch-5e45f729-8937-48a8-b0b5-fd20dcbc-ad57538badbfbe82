@@ -412,4 +412,10 @@ export interface ChannelFadeState {
   customDuration?: number;
   /** Whether the channel is currently transitioning (during any fade operation) to prevent capturing intermediate volumes during rapid pause/resume toggles */
   isTransitioning?: boolean;
+  /**
+   * The playing-head element the fade belongs to. When the head is stopped,
+   * cleared or destroyed the fade state is discarded; a later resume must not
+   * apply this fade to a different element that reused the channel head.
+   */
+  audio?: HTMLAudioElement;
 }

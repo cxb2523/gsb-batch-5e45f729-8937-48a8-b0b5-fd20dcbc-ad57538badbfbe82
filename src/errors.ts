@@ -11,8 +11,17 @@ import {
   ExtendedAudioQueueChannel,
   MAX_CHANNELS
 } from './types';
-import { audioChannels } from './info';
+import { audioChannels, createChannelState } from './info';
 import { extractFileName } from './utils';
+import { detachAudioBookkeeping } from './element-lifecycle';
+import { bumpChannelGeneration } from './channel-runtime';
+import {
+  cancelRetryTimers,
+  getElementSession,
+  registerErrorListener,
+  registerRetryTimer,
+  removeErrorListeners
+} from './lifecycle';
 
 let globalRetryConfig: RetryConfig = {
   baseDelay: 1000,
@@ -60,18 +69,7 @@ export const onAudioError = (channelNumber: number = 0, callback: AudioErrorCall
 
   // Ensure channel exists (now safe because we validated the limit above)
   while (audioChannels.length <= channelNumber) {
-    audioChannels.push({
-      audioCompleteCallbacks: new Set(),
-      audioErrorCallbacks: new Set(),
-      audioPauseCallbacks: new Set(),
-      audioResumeCallbacks: new Set(),
-      audioStartCallbacks: new Set(),
-      isPaused: false,
-      progressCallbacks: new Map(),
-      queue: [],
-      queueChangeCallbacks: new Set(),
-      volume: 1.0
-    });
+    audioChannels.push(createChannelState());
   }
 
   const channel: ExtendedAudioQueueChannel = audioChannels[channelNumber];
@@ -308,6 +306,11 @@ export const setupAudioErrorHandling = (
   const channel: ExtendedAudioQueueChannel = audioChannels[channelNumber];
   if (!channel) return;
 
+  // A previous lifecycle on this element must not leave stale error handlers
+  // or pending retry timers behind.
+  removeErrorListeners(audio);
+  cancelRetryTimers(audio);
+
   // Handle various error events
   const handleError = (_event: Event): void => {
     const error = new Error(`Audio loading failed: ${audio.error?.message || 'Unknown error'}`);
@@ -324,10 +327,14 @@ export const setupAudioErrorHandling = (
     handleAudioError(audio, channelNumber, originalUrl, error);
   };
 
-  // Add event listeners
+  // Add event listeners and register them for deterministic removal when the
+  // element leaves the channel.
   audio.addEventListener('error', handleError);
+  registerErrorListener(audio, 'error', handleError);
   audio.addEventListener('abort', handleAbort);
+  registerErrorListener(audio, 'abort', handleAbort);
   audio.addEventListener('stalled', handleStall);
+  registerErrorListener(audio, 'stalled', handleStall);
 
   // Custom play error handling
   if (onError) {
@@ -359,9 +366,18 @@ export const handleAudioError = async (
   originalUrl: string,
   error: Error
 ): Promise<void> => {
-  const channel: ExtendedAudioQueueChannel = audioChannels[channelNumber];
+  const channel: ExtendedAudioQueueChannel | undefined = audioChannels[channelNumber];
   if (!channel) return;
 
+  // Guard against error events / retries from an element that has already been
+  // removed from this channel (stop/clear/destroy), including after the channel
+  // number was recycled for a freshly created channel.
+  if (!channel.queue.includes(audio)) {
+    cancelRetryTimers(audio);
+    return;
+  }
+
+  const sessionIdAtError: number = getElementSession(audio);
   const currentAttempts = retryAttempts.get(audio) ?? 0;
   const retryConfig = channel.retryConfig ?? globalRetryConfig;
 
@@ -392,6 +408,24 @@ export const handleAudioError = async (
     retryAttempts.set(audio, currentAttempts + 1);
 
     const retryFunction = async (): Promise<void> => {
+      const currentChannel: ExtendedAudioQueueChannel | undefined = audioChannels[channelNumber];
+
+      // The element was stopped/cleared/destroyed while the retry was pending,
+      // the channel number was recycled, or a newer playback session replaced
+      // it: never resurrect a detached element.
+      if (
+        !currentChannel ||
+        !currentChannel.queue.includes(audio) ||
+        getElementSession(audio) !== sessionIdAtError
+      ) {
+        cancelRetryTimers(audio);
+        retryAttempts.delete(audio);
+        return;
+      }
+
+      // The pending timer has now fired; drop its tracked handle.
+      cancelRetryTimers(audio);
+
       try {
         // Try fallback URLs if available
         if (retryConfig.fallbackUrls && retryConfig.fallbackUrls.length > 0) {
@@ -411,20 +445,50 @@ export const handleAudioError = async (
       }
     };
 
-    setTimeout(retryFunction, delay);
+    const timerId: ReturnType<typeof setTimeout> = setTimeout(retryFunction, delay);
+    registerRetryTimer(audio, timerId);
   } else {
     // Max retries reached or retry disabled
     if (retryConfig.skipOnFailure || globalErrorRecovery.fallbackToNextTrack) {
-      // Skip to next track in queue
-      channel.queue.shift();
+      let headDetached: boolean = false;
+      const currentChannel: ExtendedAudioQueueChannel | undefined = audioChannels[channelNumber];
 
-      // Import and use playAudioQueue to continue with next track
-      const { playAudioQueue } = await import('./core');
-      // eslint-disable-next-line no-console
-      playAudioQueue(channelNumber).catch(console.error);
+      // Only the active head may be skipped; releasing a failed queued item is
+      // handled by the queue manipulation API. This also prevents a stale error
+      // from shifting a newer head after stop/enqueue interleaving.
+      if (currentChannel && currentChannel.queue[0] === audio) {
+        // Detach all listeners/timers/nodes of the failed head without clearing
+        // its media source (the retry/fallback state may still be inspected).
+        detachAudioBookkeeping(audio, channelNumber, audioChannels);
+        currentChannel.queue.shift();
+        currentChannel.isPaused = false;
+        bumpChannelGeneration(channelNumber);
+        headDetached = true;
+      } else {
+        cancelRetryTimers(audio);
+      }
+
+      // Import and use playAudioQueue to continue with next track. The dynamic
+      // import preserves the module-mocking contract used by the error tests.
+      if (headDetached) {
+        const { playAudioQueue } = await import('./core');
+        // eslint-disable-next-line no-console
+        playAudioQueue(channelNumber).catch(console.error);
+      }
     } else if (!globalErrorRecovery.preserveQueueOnError) {
-      // Clear the entire queue on failure
-      channel.queue = [];
+      // Clear the entire queue on failure, releasing every element fully
+      const currentChannel: ExtendedAudioQueueChannel | undefined = audioChannels[channelNumber];
+      if (currentChannel) {
+        const failedAudio: HTMLAudioElement[] = currentChannel.queue.splice(
+          0,
+          currentChannel.queue.length
+        );
+        failedAudio.forEach((item: HTMLAudioElement) => {
+          detachAudioBookkeeping(item, channelNumber, audioChannels);
+        });
+        currentChannel.isPaused = false;
+        bumpChannelGeneration(channelNumber);
+      }
     }
   }
 };

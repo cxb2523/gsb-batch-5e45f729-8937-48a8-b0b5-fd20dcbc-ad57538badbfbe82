@@ -158,6 +158,26 @@ export const emitAudioResume = (
 const progressListeners: WeakMap<HTMLAudioElement, () => void> = new WeakMap();
 
 /**
+ * Removes the shared progress listener (and all event types it was attached
+ * to) from an audio element without touching the channel callback map.
+ * Safe to call when the channel has already been destroyed or its progress
+ * map cleared.
+ * @param audio - The audio element whose progress listener must be removed
+ * @internal
+ */
+export const removeProgressListeners = (audio: HTMLAudioElement): void => {
+  const updateProgress: (() => void) | undefined = progressListeners.get(audio);
+  if (updateProgress) {
+    audio.removeEventListener('timeupdate', updateProgress);
+    audio.removeEventListener('loadedmetadata', updateProgress);
+    audio.removeEventListener('play', updateProgress);
+    audio.removeEventListener('pause', updateProgress);
+    audio.removeEventListener('ended', updateProgress);
+    progressListeners.delete(audio);
+  }
+};
+
+/**
  * Sets up comprehensive progress tracking for an audio element
  * @param audio - The HTML audio element to track
  * @param channelNumber - The channel number this audio belongs to
@@ -234,19 +254,10 @@ export const cleanupProgressTracking = (
   channelNumber: number,
   audioChannels: ExtendedAudioQueueChannel[]
 ): void => {
-  const channel: ExtendedAudioQueueChannel = audioChannels[channelNumber];
-  if (!channel?.progressCallbacks) return;
+  // Always detach the DOM/media listeners first, even if the channel has been
+  // removed or its callback map replaced.
+  removeProgressListeners(audio);
 
-  // Remove event listeners
-  const updateProgress: (() => void) | undefined = progressListeners.get(audio);
-  if (updateProgress) {
-    audio.removeEventListener('timeupdate', updateProgress);
-    audio.removeEventListener('loadedmetadata', updateProgress);
-    audio.removeEventListener('play', updateProgress);
-    audio.removeEventListener('pause', updateProgress);
-    audio.removeEventListener('ended', updateProgress);
-    progressListeners.delete(audio);
-  }
-
-  channel.progressCallbacks.delete(audio);
+  const channel: ExtendedAudioQueueChannel | undefined = audioChannels[channelNumber];
+  channel?.progressCallbacks?.delete(audio);
 };
