@@ -80,7 +80,7 @@ if (params.has('mess')) {
 }
 if (params.has('grass')) view.exterior.setGrass(Number(params.get('grass')));
 if (params.has('shadow')) engine.sky.configureShadow(Number(params.get('shadow')));
-if (params.has('weather')) view.weatherOverride = params.get('weather') as 'rain';
+if (params.has('weather')) view.weatherOverride = params.get('weather') as 'clear' | 'rain' | 'snow';
 if (params.has('t')) view.todOverride = Number(params.get('t'));
 if (params.has('cam')) engine.rig.setView(Number(params.get('cam')));
 if (params.has('zoom')) engine.rig.focus(Number(params.get('fx') ?? 22), Number(params.get('fz') ?? 18), Number(params.get('zoom')));
@@ -185,6 +185,7 @@ requestAnimationFrame(frame);
 (window as any).__speed = setSpeed;
 (window as any).__sfx = sfx;
 (window as any).__engine = engine;
+(window as any).__view = view;
 (window as any).__input = input;
 (window as any).__world = world;
 (window as any).__screenOf = (x: number, z: number, y = 0) => {

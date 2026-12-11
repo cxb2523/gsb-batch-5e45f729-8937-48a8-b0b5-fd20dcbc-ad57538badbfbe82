@@ -21,6 +21,21 @@ import { radialTex } from './textures';
 
 export type PKind = 'sparkle' | 'spark' | 'steam' | 'dust' | 'bubble' | 'drip' | 'snow' | 'rain' | 'puff' | 'water' | 'heart' | 'soap' | 'smoke';
 
+/**
+ * Budget roles.
+ * - `weather`: rain/snow precipitation, the big budget-scalable system.
+ * - `scenery`: continuous ambient emitters that must keep running in every
+ *   weather/quality state (fountain spray, chimney smoke, machine steam,
+ *   character illness effects).
+ * - `burst`: one-off effects (celebration, coins' sprite sparks, build dust,
+ *   repair bursts). These are never reclaimed by a budget/weather switch and
+ *   age out on their own lifetimes.
+ */
+export type PTag = 'weather' | 'scenery' | 'burst';
+
+const TAG_CODE: Record<PTag, number> = { weather: 0, scenery: 1, burst: 2 };
+const TAG_FROM_CODE: PTag[] = ['weather', 'scenery', 'burst'];
+
 interface KindDef {
   additive: boolean;
   life: [number, number];
@@ -79,6 +94,38 @@ void main() {
   gl_FragColor = additive > 0.5 ? vec4(vCol.rgb * a, a) : vec4(vCol.rgb, min(a, 1.0));
 }`;
 
+const PHASE_LIVE = 0;
+const PHASE_RETIRING = 1;
+/** Retired ambient sprites shrink/fade over this window, so budget cuts never pop. */
+export const RETIRE_TIME = 0.28;
+/** Largest quality preset budget; physical pools are sized to it once. */
+export const MAX_PRESET_BUDGET = 4000;
+/** Share of the active budget reserved for precipitation. */
+const WEATHER_SHARE = 0.55;
+/** Share reserved for always-on scenery (fountain/chimneys/machines/characters). */
+const SCENERY_SHARE = 0.25;
+/** Bounded emission-accumulator map (keys include quantized moving positions). */
+const MAX_ACC_KEYS = 1024;
+
+export interface PoolTagCounts {
+  weather: number;
+  scenery: number;
+  burst: number;
+  /** Live-phase slots (the population counted against the budget). */
+  live: number;
+  /** Slots currently fading out after a budget reclamation. */
+  retiring: number;
+}
+
+export interface ParticleSnapshot {
+  kind: PKind;
+  tag: PTag;
+  retiring: boolean;
+  x: number;
+  y: number;
+  z: number;
+}
+
 /** Struct-of-arrays pool of camera-facing sprites. */
 class SpritePool {
   readonly mesh: THREE.Mesh;
@@ -91,6 +138,9 @@ class SpritePool {
   private kind: Uint8Array;
   private rot: Float32Array;
   private colr: Float32Array;
+  private phase: Uint8Array;
+  private retire: Float32Array;
+  private tag: Uint8Array;
   private aPos: THREE.InstancedBufferAttribute;
   private aCol: THREE.InstancedBufferAttribute;
   private aSize: THREE.InstancedBufferAttribute;
@@ -126,13 +176,29 @@ class SpritePool {
     this.kind = new Uint8Array(cap);
     this.rot = new Float32Array(cap);
     this.colr = new Float32Array(cap * 3);
+    this.phase = new Uint8Array(cap);
+    this.retire = new Float32Array(cap);
+    this.tag = new Uint8Array(cap);
     this.kinds = Object.keys(KINDS) as PKind[];
   }
 
+  /** Occupied slots, including particles still fading out after retirement. */
   get count() { return this.n; }
 
-  spawn(kind: PKind, p: THREE.Vector3, v: THREE.Vector3, color?: THREE.Color) {
-    if (this.n >= this.cap) return;
+  tagCounts(): PoolTagCounts {
+    const c: PoolTagCounts = { weather: 0, scenery: 0, burst: 0, live: 0, retiring: 0 };
+    for (let i = 0; i < this.n; i++) {
+      if (this.phase[i] === PHASE_RETIRING) { c.retiring++; continue; }
+      c.live++;
+      if (this.tag[i] === TAG_CODE.weather) c.weather++;
+      else if (this.tag[i] === TAG_CODE.scenery) c.scenery++;
+      else c.burst++;
+    }
+    return c;
+  }
+
+  spawn(kind: PKind, p: THREE.Vector3, v: THREE.Vector3, tag: PTag, color?: THREE.Color): boolean {
+    if (this.n >= this.cap) return false;
     const d = KINDS[kind];
     const i = this.n++;
     this.pos.set([p.x, p.y, p.z], i * 3);
@@ -143,13 +209,50 @@ class SpritePool {
     this.rot[i] = d.stretch ? 0 : Math.random() * 6.28;
     const c = color ?? d.colors[(Math.random() * d.colors.length) | 0];
     this.colr.set([c.r, c.g, c.b], i * 3);
+    this.phase[i] = PHASE_LIVE;
+    this.retire[i] = 0;
+    this.tag[i] = TAG_CODE[tag];
+    return true;
+  }
+
+  /**
+   * Mark up to `amount` oldest matching live particles for smooth retirement.
+   * Scanning from index 0 follows compaction order = approximate spawn order,
+   * so the oldest continuous effects are reclaimed first.
+   */
+  retireOldest(predicate: (tagCode: number) => boolean, amount: number): number {
+    let done = 0;
+    for (let i = 0; i < this.n && done < amount; i++) {
+      if (this.phase[i] !== PHASE_LIVE || !predicate(this.tag[i])) continue;
+      this.phase[i] = PHASE_RETIRING;
+      this.retire[i] = RETIRE_TIME;
+      // Align natural death with the fade clock.
+      if (this.life[i] > RETIRE_TIME) this.life[i] = RETIRE_TIME;
+      done++;
+    }
+    return done;
+  }
+
+  snapshot(): ParticleSnapshot[] {
+    const out: ParticleSnapshot[] = [];
+    for (let i = 0; i < this.n; i++) {
+      out.push({
+        kind: this.kinds[this.kind[i]],
+        tag: TAG_FROM_CODE[this.tag[i]],
+        retiring: this.phase[i] === PHASE_RETIRING,
+        x: this.pos[i * 3], y: this.pos[i * 3 + 1], z: this.pos[i * 3 + 2],
+      });
+    }
+    return out;
   }
 
   update(dt: number) {
     let w = 0;
     for (let i = 0; i < this.n; i++) {
+      const retiring = this.phase[i] === PHASE_RETIRING;
       this.life[i] -= dt;
-      if (this.life[i] <= 0) continue;
+      if (retiring) this.retire[i] -= dt;
+      if (this.life[i] <= 0 || (retiring && this.retire[i] <= 0)) continue;
       const d = KINDS[this.kinds[this.kind[i]]];
       const k = Math.exp(-d.drag * dt);
       let vx = this.vel[i * 3] * k, vy = this.vel[i * 3 + 1] * k - d.gravity * dt, vz = this.vel[i * 3 + 2] * k;
@@ -161,19 +264,25 @@ class SpritePool {
       if (w !== i) {
         this.max[w] = this.max[i]; this.life[w] = this.life[i]; this.size[w] = this.size[i]; this.kind[w] = this.kind[i]; this.rot[w] = this.rot[i];
         this.colr[w * 3] = this.colr[i * 3]; this.colr[w * 3 + 1] = this.colr[i * 3 + 1]; this.colr[w * 3 + 2] = this.colr[i * 3 + 2];
+        this.phase[w] = this.phase[i]; this.retire[w] = this.retire[i]; this.tag[w] = this.tag[i];
       }
       this.pos[w * 3] = px; this.pos[w * 3 + 1] = py; this.pos[w * 3 + 2] = pz;
       this.vel[w * 3] = vx; this.vel[w * 3 + 1] = vy; this.vel[w * 3 + 2] = vz;
       const fade = Math.min(1, t * 6) * (1 - t * t);
       const tw = this.kinds[this.kind[w]] === 'sparkle' ? 0.6 + 0.4 * Math.sin(this.life[w] * 30 + w) : 1;
+      const retireFade = retiring ? Math.max(0, Math.min(1, this.retire[w] / RETIRE_TIME)) : 1;
+      const sizeScale = retiring ? Math.max(0.05, retireFade) : 1;
+      // Retired particles skip the birth/death life envelope (whose `t` would
+      // jump when the remaining life is capped) and fade on the retire clock alone.
+      const alpha = retiring ? d.alpha * retireFade : d.alpha * fade * tw;
       this.aPos.setXYZ(w, px, py, pz);
-      this.aCol.setXYZW(w, this.colr[w * 3], this.colr[w * 3 + 1], this.colr[w * 3 + 2], d.alpha * fade * tw);
+      this.aCol.setXYZW(w, this.colr[w * 3], this.colr[w * 3 + 1], this.colr[w * 3 + 2], alpha);
       let rot = this.rot[w];
       if (d.stretch) {
         // align streaks with velocity in screen-ish space: use vertical by default
         rot = 0;
       }
-      this.aSize.setXYZ(w, this.size[w], d.stretch ?? 1, rot);
+      this.aSize.setXYZ(w, this.size[w] * sizeScale, d.stretch ?? 1, rot);
       w++;
     }
     this.n = w;
@@ -196,6 +305,7 @@ class SolidPool {
     this.mesh.frustumCulled = false;
     this.mesh.castShadow = true;
   }
+  get length() { return this.items.length; }
   spawn(p: THREE.Vector3, v: THREE.Vector3, color: THREE.Color | null, life: number, s = 1) {
     if (this.items.length >= this.cap) return;
     const i = this.items.length;
@@ -238,6 +348,29 @@ class SolidPool {
 
 const CONFETTI = col('#ff5a5f', '#ffd447', '#3ec1d3', '#7b61ff', '#2ec4b6', '#ff8a3d', '#ff6fd8', '#7dff8a');
 
+export interface ParticleStats {
+  /** Current quality preset sprite budget. */
+  budget: number;
+  /** Hard physical sprite capacity (largest preset, pools allocated once). */
+  poolCap: number;
+  /** Occupied sprite slots, including the short smooth fade-out of retired particles. */
+  live: number;
+  /** Live-phase sprites: the population that counts against `budget`. */
+  active: number;
+  retiring: number;
+  weather: number;
+  scenery: number;
+  bursts: number;
+  /** weather + scenery live particles (continuous emitters). */
+  ambient: number;
+  weatherCap: number;
+  sceneryCap: number;
+  /** Confetti + coin instances (separate one-shot pools). */
+  solids: number;
+  /** True when the budget-counted live population fits the current preset. */
+  withinBudget: boolean;
+}
+
 export class Particles {
   readonly group = new THREE.Group();
   private add: SpritePool;
@@ -246,10 +379,19 @@ export class Particles {
   private coins: SolidPool;
   private acc = new Map<string, number>();
   private v = new THREE.Vector3();
+  private budget: number;
+  private weatherCap: number;
+  private sceneryCap: number;
 
   constructor(scene: THREE.Scene, budget: number) {
-    this.add = new SpritePool(Math.floor(budget * 0.4), true);
-    this.alpha = new SpritePool(Math.floor(budget * 0.6), false);
+    this.budget = Math.max(1, Math.floor(budget));
+    this.weatherCap = Math.floor(this.budget * WEATHER_SHARE);
+    this.sceneryCap = Math.floor(this.budget * SCENERY_SHARE);
+    // Allocate the physical pools once at the largest preset. Quality switches
+    // only move the logical budget ledger, so no GPU buffers are rebuilt
+    // (no switch hitches, no disposal leaks) and the hard ceiling is always 4000.
+    this.add = new SpritePool(Math.floor(MAX_PRESET_BUDGET * 0.4), true);
+    this.alpha = new SpritePool(Math.floor(MAX_PRESET_BUDGET * 0.6), false);
     const confettiMat = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.4, metalness: 0.1, side: THREE.DoubleSide, emissive: '#222222' });
     this.confetti = new SolidPool(new THREE.PlaneGeometry(0.07, 0.11), confettiMat, 900, true);
     this.confetti.mesh.setColorAt(0, CONFETTI[0]);
@@ -259,18 +401,101 @@ export class Particles {
     scene.add(this.group);
   }
 
-  spawn(kind: PKind, p: THREE.Vector3, v: THREE.Vector3, color?: THREE.Color) {
-    (KINDS[kind].additive ? this.add : this.alpha).spawn(kind, p, v, color);
+  /**
+   * Re-bind to a new quality preset budget. The budget-counted population is
+   * reconciled in the same call: excess continuous particles are marked for a
+   * short smooth retirement, while one-off bursts are left completely alone.
+   */
+  setBudget(budget: number) {
+    this.budget = Math.max(1, Math.floor(budget));
+    this.weatherCap = Math.floor(this.budget * WEATHER_SHARE);
+    this.sceneryCap = Math.floor(this.budget * SCENERY_SHARE);
+    this.reconcile();
   }
 
-  /** Continuous emission at `rate` per second. */
+  get currentBudget() { return this.budget; }
+  get weatherBudget() { return this.weatherCap; }
+  get ambientBudget() { return this.weatherCap + this.sceneryCap; }
+
+  /** Drop fractional emission debt (used when a major switch resets emitters). */
+  resetEmitters() { this.acc.clear(); }
+
+  private poolFor(kind: PKind) {
+    return KINDS[kind].additive ? this.add : this.alpha;
+  }
+
+  private combinedCounts(): PoolTagCounts {
+    const a = this.add.tagCounts();
+    const b = this.alpha.tagCounts();
+    return {
+      weather: a.weather + b.weather,
+      scenery: a.scenery + b.scenery,
+      burst: a.burst + b.burst,
+      live: a.live + b.live,
+      retiring: a.retiring + b.retiring,
+    };
+  }
+
+  /** One-off effects: always routed as protected bursts, never reclaimed. */
+  spawn(kind: PKind, p: THREE.Vector3, v: THREE.Vector3, color?: THREE.Color) {
+    this.poolFor(kind).spawn(kind, p, v, 'burst', color);
+  }
+
+  /** Continuous precipitation, bounded by the weather share of the budget. */
+  spawnWeather(kind: PKind, p: THREE.Vector3, v: THREE.Vector3, color?: THREE.Color): boolean {
+    return this.admitAmbient('weather', kind, p, v, color);
+  }
+
+  /** Continuous scenery (fountain, chimneys, machines, characters). */
+  spawnScenery(kind: PKind, p: THREE.Vector3, v: THREE.Vector3, color?: THREE.Color): boolean {
+    return this.admitAmbient('scenery', kind, p, v, color);
+  }
+
+  /**
+   * Role-neutral continuous entry point: precipitation kinds use the weather
+   * share, everything else the scenery share. Kept as a convenient API for
+   * external probes and alternative emit paths.
+   */
+  spawnAmbient(kind: PKind, p: THREE.Vector3, v: THREE.Vector3, color?: THREE.Color): boolean {
+    return kind === 'rain' || kind === 'snow' ? this.spawnWeather(kind, p, v, color) : this.spawnScenery(kind, p, v, color);
+  }
+
+  private admitAmbient(role: 'weather' | 'scenery', kind: PKind, p: THREE.Vector3, v: THREE.Vector3, color?: THREE.Color): boolean {
+    const c = this.combinedCounts();
+    const roleCount = role === 'weather' ? c.weather : c.scenery;
+    const roleCap = role === 'weather' ? this.weatherCap : this.sceneryCap;
+    // Dedicated shares keep the fountain/chimneys alive even during a full storm.
+    if (roleCount >= roleCap) return false;
+    // Hard total ledger: live (budget-counted) sprites never exceed the preset budget.
+    if (c.live >= this.budget) return false;
+    return this.poolFor(kind).spawn(kind, p, v, role, color);
+  }
+
+  /**
+   * Retire continuous particles until the live population fits the budget.
+   * Bursts are protected; if even the bursts alone overflow (not reachable in
+   * this game's effect sizes) the physical pool caps remain the final guard.
+   */
+  reconcile() {
+    let need = this.combinedCounts().live - this.budget;
+    if (need <= 0) return;
+    // Non-burst only; prefer the alpha pool where weather/smoke/water live.
+    need -= this.alpha.retireOldest((tag) => tag !== TAG_CODE.burst, need);
+    if (need > 0) need -= this.add.retireOldest((tag) => tag !== TAG_CODE.burst, need);
+  }
+
+  /** Continuous emission at `rate` per second (scenery role; budget-admitted). */
   emit(key: string, kind: PKind, p: THREE.Vector3, rate: number, dt: number, spread = 0.15) {
     let a = (this.acc.get(key) ?? Math.random()) + rate * dt;
     while (a >= 1) {
       a -= 1;
-      this.spawn(kind, this.v.set(p.x + (Math.random() - 0.5) * spread, p.y + (Math.random() - 0.5) * spread * 0.5, p.z + (Math.random() - 0.5) * spread), this.initVel(kind));
+      const ok = this.spawnScenery(kind, this.v.set(p.x + (Math.random() - 0.5) * spread, p.y + (Math.random() - 0.5) * spread * 0.5, p.z + (Math.random() - 0.5) * spread), this.initVel(kind));
+      if (!ok) { a = 0; break; }
     }
     this.acc.set(key, a);
+    // Quantized position keys from moving characters make the key space large;
+    // keep the accumulator map bounded instead of growing for the whole session.
+    if (this.acc.size > MAX_ACC_KEYS) this.acc.clear();
   }
 
   private initVel(kind: PKind) {
@@ -333,13 +558,59 @@ export class Particles {
   }
 
   update(dt: number) {
+    // Continuous re-validation: a burst surge or a missed switch still tracks the budget.
+    this.reconcile();
     this.add.update(dt);
     this.alpha.update(dt);
     this.confetti.update(dt);
     this.coins.update(dt);
   }
 
+  /** Honest snapshot of the system for tests and live verification probes. */
+  stats(): ParticleStats {
+    const c = this.combinedCounts();
+    return {
+      budget: this.budget,
+      poolCap: MAX_PRESET_BUDGET,
+      live: this.add.count + this.alpha.count,
+      active: c.live,
+      retiring: c.retiring,
+      weather: c.weather,
+      scenery: c.scenery,
+      bursts: c.burst,
+      ambient: c.weather + c.scenery,
+      weatherCap: this.weatherCap,
+      sceneryCap: this.sceneryCap,
+      solids: this.confetti.length + this.coins.length,
+      withinBudget: c.live <= this.budget,
+    };
+  }
+
+  /** Every sprite with its kind/role/world position (verification-only hook). */
+  debugSnapshot(): ParticleSnapshot[] {
+    return [...this.add.snapshot(), ...this.alpha.snapshot()];
+  }
+
+  /** Live sprite slots including fade-outs (what the GPU currently instances). */
   get live() {
     return this.add.count + this.alpha.count;
+  }
+
+  /** Budget-counted live sprites (excludes particles already fading out). */
+  get budgeted() {
+    return this.combinedCounts().live;
+  }
+
+  get ambient() {
+    const c = this.combinedCounts();
+    return c.weather + c.scenery;
+  }
+
+  get bursts() {
+    return this.combinedCounts().burst;
+  }
+
+  get solids() {
+    return this.confetti.length + this.coins.length;
   }
 }

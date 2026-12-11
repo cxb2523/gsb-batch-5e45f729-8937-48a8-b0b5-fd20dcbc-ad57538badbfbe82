@@ -30,6 +30,7 @@ import type { SimEvent } from '../sim/events';
 import { ILLNESSES, ITEMS, ROOMS } from '../sim/catalog';
 import { LitterView } from './litterView';
 import { scenarioById } from '../sim/scenarios';
+import { createWeatherState, pickOutsidePoint, updateWeatherState, PRECIP_SPAWN_MARGIN } from './weather';
 
 const fmt = (n: number) => `$${Math.round(n).toLocaleString()}`;
 
@@ -44,7 +45,7 @@ export class View {
   readonly litter: LitterView;
   time = 0;
   todOverride: number | null = null;
-  weather = { rain: 0, snow: 0, target: 'clear' as 'clear' | 'rain' | 'snow', next: 40 };
+  weather = createWeatherState();
   weatherOverride: 'clear' | 'rain' | 'snow' | null = null;
   private scenarioWeather: 'snow' | 'rain' | null = null;
   onEvent: ((e: SimEvent) => void)[] = [];
@@ -64,6 +65,12 @@ export class View {
     engine.rig.onYawStep = (q) => this.building.setQuadrant(q);
     this.building.setQuadrant(engine.rig.quadrant());
     engine.onQualityChange.push(() => this.exterior.setGrass(engine.preset.grass));
+    // Rebind the particle budget to the new preset: excess continuous particles
+    // retire smoothly and emission immediately admits against the new cap.
+    engine.onQualityChange.push(() => {
+      this.particles.setBudget(engine.preset.particles);
+      this.particles.resetEmitters();
+    });
     this.items.onEmit = (kind, p, rate, dt) => this.particles.emit(`${kind}:${p.x.toFixed(1)},${p.z.toFixed(1)}`, kind as PKind, p, rate, dt);
     this.items.onLanded = (x, z) => { this.particles.dustRing(x, z, 16, 0.5); this.engine.rig.shake(0.12); };
     this.chars.onEmit = (kind, p, rate, dt) => this.particles.emit(`c:${kind}:${p.x.toFixed(0)},${p.z.toFixed(0)}`, kind === 'bubble' ? 'soap' : kind, p, rate, dt, kind === 'snow' ? 0.35 : 0.25);
@@ -202,34 +209,35 @@ export class View {
 
   private updateWeather(dt: number) {
     const w = this.weather;
-    w.next -= dt;
-    if (w.next <= 0) {
-      const month = calendar(this.world.state.t).month;
-      const winter = month === 11 || month <= 1;
-      const r = Math.random();
-      w.target = winter ? (r < 0.55 ? 'snow' : 'clear') : r < 0.3 ? 'rain' : 'clear';
-      w.next = 50 + Math.random() * 70;
-    }
-    const target = this.weatherOverride ?? this.scenarioWeather ?? w.target;
-    const k = 1 - Math.exp(-0.4 * dt);
-    w.rain += ((target === 'rain' ? 1 : 0) - w.rain) * k;
-    w.snow += ((target === 'snow' ? 1 : 0) - w.snow) * k;
-    if (this.weatherOverride) { w.rain = target === 'rain' ? 1 : w.rain; w.snow = target === 'snow' ? 1 : w.snow; }
+    updateWeatherState(w, dt, {
+      override: this.weatherOverride,
+      scenario: this.scenarioWeather,
+      month: calendar(this.world.state.t).month,
+    });
     const c = this.engine.rig.target;
     const b = this.world.grid.building;
-    const spawnOutside = (kind: PKind, rate: number) => {
-      let n = rate * dt;
+    // Emission density tracks the active quality budget (2500 = High reference).
+    const qualityScale = THREE.MathUtils.clamp(this.engine.preset.particles / 2500, 0.25, 1.6);
+    const spawnOutside = (kind: PKind, rate: number, intensity: number) => {
+      if (intensity <= 0.004) return;
+      let n = rate * intensity * qualityScale * dt;
       while (n > 0) {
         if (n < 1 && Math.random() > n) break;
         n -= 1;
-        const x = c.x + (Math.random() - 0.5) * 60, z = c.z + (Math.random() - 0.5) * 50;
-        if (x > b.x - 0.2 && x < b.x + b.w + 0.2 && z > b.z - 0.2 && z < b.z + b.h + 0.2) continue;
-        this.particles.spawn(kind, this.v.set(x, kind === 'rain' ? 6 + Math.random() * 3 : 4 + Math.random() * 3, z), kind === 'rain' ? new THREE.Vector3(0.6, -10, 0.2) : new THREE.Vector3((Math.random() - 0.5) * 0.4, -0.6, (Math.random() - 0.5) * 0.4));
+        // Re-roll until the flake is over outdoors (a rejected ticket is not a spawn).
+        // The margin exceeds the maximum horizontal drift of a falling streak, so
+        // no precipitation particle can cross into the building footprint.
+        const pt = pickOutsidePoint(c, 64, 54, b, PRECIP_SPAWN_MARGIN);
+        if (!pt) continue;
+        const y = kind === 'rain' ? 6 + Math.random() * 3 : 4 + Math.random() * 3;
+        const vel = kind === 'rain' ? new THREE.Vector3(0.6, -10, 0.2) : new THREE.Vector3((Math.random() - 0.5) * 0.4, -0.6, (Math.random() - 0.5) * 0.4);
+        this.particles.spawnWeather(kind, this.v.set(pt.x, y, pt.z), vel);
       }
     };
-    const budget = this.engine.preset.particles / 2500;
-    if (w.rain > 0.02) spawnOutside('rain', 700 * w.rain * budget);
-    if (w.snow > 0.02) spawnOutside('snow', 260 * w.snow * budget);
+    // Rain and snow share the weather role budget; their blend factors cross-fade
+    // smoothly so an old storm exits while the new one fills to its budget.
+    spawnOutside('rain', 700, w.rain);
+    spawnOutside('snow', 260, w.snow);
     this.engine.sky.overcast = Math.max(w.rain, w.snow * 0.7);
   }
 
@@ -245,11 +253,12 @@ export class View {
     this.items.update(dt, this.time, this.world, night);
     this.chars.sync(this.world, alpha, dt, this.time);
     this.updateWeather(dt);
-    // fountain spray
+    // fountain spray — continuous scenery, always admitted by its own budget share
+    const fountainScale = THREE.MathUtils.clamp(this.engine.preset.particles / 2500, 0.6, 1);
     for (let i = 0; i < 2; i++) {
-      if (Math.random() > dt * 45) continue;
+      if (Math.random() > dt * 45 * fountainScale) continue;
       const a = Math.random() * Math.PI * 2;
-      this.particles.spawn('water', this.v.set(13.5, 1.55, 30.5), new THREE.Vector3(Math.cos(a) * 0.9, 2.2 + Math.random() * 0.5, Math.sin(a) * 0.9));
+      this.particles.spawnScenery('water', this.v.set(13.5, 1.55, 30.5), new THREE.Vector3(Math.cos(a) * 0.9, 2.2 + Math.random() * 0.5, Math.sin(a) * 0.9));
     }
     for (const p of this.exterior.extras?.smokeStacks ?? []) this.particles.emit(`stack:${p.x.toFixed(0)}`, 'smoke', p, 5, dt, 0.4);
     this.particles.update(dt);
