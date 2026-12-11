@@ -38,7 +38,10 @@ public class CaptionPipPlugin extends Plugin {
         if (playback == null || !playback.matches(nativeSession)) { finish(); return; }
         syncNativeClock(); paint(); schedule();
     };
-    private long nativeSequence;
+    // One monotonic domain for every timeline.sync call. Web updates and native clock
+    // updates carry independent counters; mixing them lets the larger one starve the
+    // other, freezing the caption on a stale position after the source switches.
+    private long clockSequence;
     private long webSequence = -1;
     private final Runnable tick = new Runnable() {
         @Override public void run() {
@@ -133,10 +136,11 @@ public class CaptionPipPlugin extends Plugin {
         if (next <= webSequence) return;
         webSequence = next;
         nativeSession = data.optString("nativeAudioSession", "");
-        if (!nativeSession.isEmpty() && PlaybackService.instance != null && PlaybackService.instance.matches(nativeSession)) {
+        PlaybackService service = PlaybackService.instance;
+        if (!nativeSession.isEmpty() && service != null && service.matches(nativeSession) && service.isReady()) {
             // WebView can be paused or its events stale. Native media is authoritative.
             syncNativeClock();
-        } else if (!timeline.sync(data.optLong("sequence", 0), data.optDouble("position", 0),
+        } else if (!timeline.sync(++clockSequence, data.optDouble("position", 0),
             data.optDouble("duration", 0), data.optDouble("rate", 1),
             data.optBoolean("paused", true), SystemClock.elapsedRealtime())) return;
         double size = data.optDouble("captionSize", 20);
@@ -176,7 +180,7 @@ public class CaptionPipPlugin extends Plugin {
         PlaybackService service = PlaybackService.instance;
         if (service == null || !service.matches(nativeSession) || !service.isReady()) return;
         playing = service.isPlaying(); seekable = service.duration() > 0;
-        timeline.sync(++nativeSequence, service.position(), service.duration(), service.rate(), !playing, SystemClock.elapsedRealtime());
+        timeline.sync(++clockSequence, service.position(), service.duration(), service.rate(), !playing, SystemClock.elapsedRealtime());
     }
 
     private void schedule() {
@@ -220,7 +224,7 @@ public class CaptionPipPlugin extends Plugin {
         }
         if (overlay != null) { overlay.dismiss(); overlay = null; }
         if (playback != null) playback.listeners.remove(playbackChanged);
-        playback = null; nativeSession = ""; nativeSequence = 0;
+        playback = null; nativeSession = ""; clockSequence = 0;
         webSequence = -1;
         if (!session.isEmpty()) emit(false);
         session = "";

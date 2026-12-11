@@ -45,3 +45,30 @@ test('zero-length sentences still get a displayable cue, and the switch hides tr
   assert.deepEqual(pipCues(track, true), [{ start: 3, end: 3.4, text: 'Hi.\n你好。' }]);
   assert.deepEqual(pipCues(null), []);
 });
+
+test('cues never overlap: each cue ends at the next sentence start', () => {
+  const track = {
+    S: 3,
+    sStart: [0, 4, 4.2],
+    sEnd: [5, 4, 9],   // 第一句拖过了下一句, 第二句零时长
+    sentences: [{ text: 'A.', translation: '' }, { text: 'B.', translation: '' }, { text: 'C.', translation: '' }],
+  };
+  // 不钳住的话 0-5 与 4-4.4 两条 cue 同时生效, 系统会把两句一起画出来。
+  assert.deepEqual(pipCues(track, false), [
+    { start: 0, end: 4, text: 'A.' },
+    { start: 4, end: 4.2, text: 'B.' },
+    { start: 4.2, end: 9, text: 'C.' },
+  ]);
+});
+
+test('a disordered next start never produces an invalid cue', () => {
+  const track = {
+    S: 2,
+    sStart: new Float32Array([4, 4]),
+    sEnd: new Float32Array([4, 8]),
+    sentences: [{ text: 'A.', translation: '' }, { text: 'B.', translation: '' }],
+  };
+  const [a, b] = pipCues(track, false);
+  assert.ok(a.end > a.start);   // 零时长句仍然撑到最短长度
+  assert.deepEqual(b, { start: 4, end: 8, text: 'B.' });
+});

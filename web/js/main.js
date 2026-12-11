@@ -987,6 +987,8 @@ function wireTools() {
     if (changed) {
       wantVisible();
       if (engine.follow && dom.app.classList.contains('is-immersive')) dom.scroller.scrollLeft = 0;
+      // 句一切换就重画小窗字幕: 手势拖动进度时没有任何媒体事件, 全靠这一下。
+      videoPlayer?.pip?.paint();
     }
     followSubtitleX();
   };

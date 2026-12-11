@@ -254,7 +254,7 @@ export function setupVideo({ app, video, media = video, engine, toggle, onLayout
     }
     syncLayout();
   };
-  pip = setupVideoPip({ video, stage, app, engine, releaseLandscape,
+  pip = setupVideoPip({ video, media, stage, app, engine, releaseLandscape,
     onLayout, onStateChange: paintPip, ownsActivity: audioPip.ownsActivity,
     beforeOpen: () => audioPip.hasSession() ? audioPip.close() : true });
   pipBtn?.addEventListener('click', () => pip.toggle());

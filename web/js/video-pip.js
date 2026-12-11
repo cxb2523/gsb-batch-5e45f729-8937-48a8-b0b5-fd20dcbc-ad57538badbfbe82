@@ -51,12 +51,18 @@ export function pipCues(track, showTr = true) {
     const { text, translation } = pipLines(track.sentences[i], showTr);
     if (!text) continue;
     const start = track.sStart[i];
-    out.push({ start, end: Math.max(track.sEnd[i], start + 0.4), text: translation ? `${text}\n${translation}` : text });
+    /*  下一句的起点是这条 cue 的硬边界: 零时长句被撑到最短长度、或者时间轴本身
+        就有重叠时, 不钳住的话两条 cue 会同时生效, 系统把两句 (甚至同一句) 一起
+        画出来; 播放页按 sStart 定位, 同一时刻永远只亮一句, 小窗要对齐它。 */
+    const next = i + 1 < count ? track.sStart[i + 1] : Infinity;
+    const end = Math.max(track.sEnd[i], start + 0.4);
+    out.push({ start, end: next > start ? Math.min(end, next) : end,
+      text: translation ? `${text}\n${translation}` : text });
   }
   return out;
 }
 
-export function setupVideoPip({ video, stage, app, engine, releaseLandscape, onLayout, onStateChange, beforeOpen, ownsActivity }) {
+export function setupVideoPip({ video, media = video, stage, app, engine, releaseLandscape, onLayout, onStateChange, beforeOpen, ownsActivity }) {
   const activityPip = nativeApp()?.activityPip;
   const controls = activityPip ? activityPipControls(activityPip, engine.audio || video, engine, randomId()) : null;
   let activityActive = false;
@@ -115,11 +121,14 @@ export function setupVideoPip({ video, stage, app, engine, releaseLandscape, onL
     return skinCss;
   };
 
-  /** 当前该显示的句子: 没开始播放时先给第一句, 免得小窗空着. */
+  /** 当前该显示的句子: 没开始播放时先给第一句, 免得小窗空着.
+      时钟跟播放页用同一个: 原生壳里 `media` 才是权威时钟 (画面元素只是被对齐的
+      跟随者, 会落后), 拖动进度时则是 `engine.scrubTime` 的预览位置。 */
   const sentence = () => {
     const track = engine && engine.track;
     if (!track || !track.S) return null;
-    const i = Math.max(0, locate(track.sStart, track.S, video.currentTime + 0.004, -1));
+    const time = engine.scrubbing ? engine.scrubTime : media.currentTime;
+    const i = Math.max(0, locate(track.sStart, track.S, time + 0.004, -1));
     return track.sentences[i] || null;
   };
 
@@ -189,6 +198,16 @@ export function setupVideoPip({ video, stage, app, engine, releaseLandscape, onL
       try { cueTrack.removeCue(cue); } catch { /* 已经不在轨上 */ }
     }
     cueList = [];
+    /*  有的内核在 disabled 轨上 removeCue 会静默失败, 旧 cue 留在轨上越积越多,
+        重开时同一句被画两遍。切到 hidden 把轨上还活着的 cue 也清一遍 —— 不管
+        它们是不是自己加的, 重填之前这条轨必须是空的。 */
+    const mode = cueTrack.mode;
+    try {
+      if (mode === 'disabled') cueTrack.mode = 'hidden';
+      const live = cueTrack.cues;
+      if (live) for (let i = live.length - 1; i >= 0; i--) cueTrack.removeCue(live[i]);
+    } catch { /* 枚举不了就只靠自己的清单 */ }
+    finally { try { cueTrack.mode = mode; } catch { /* 模式写不回就由 cuesOn 收尾 */ } }
     if (!Cue) return;
     for (const cue of pipCues(engine && engine.track, trOn())) {
       const item = new Cue(cue.start, cue.end, cue.text);
@@ -306,7 +325,12 @@ export function setupVideoPip({ video, stage, app, engine, releaseLandscape, onL
       } catch (error) { failures.push(error); }
     }
     if (documentPip()) {
-      try { await openDocument(); return; } catch (error) { failures.push(error); }
+      try { await openDocument(); return; }
+      catch (error) {
+        failures.push(error);
+        // 窗口要到了但装配失败: 别把一个半挂的小窗 (和视频) 留在下一条路径上。
+        if (pipWin) unmountDocument();
+      }
     }
     if (classicKind()) {
       try { await openClassic(); return; } catch (error) { failures.push(error); }
@@ -334,8 +358,12 @@ export function setupVideoPip({ video, stage, app, engine, releaseLandscape, onL
   }
 
   // 小窗开着的时候页面多半在后台, rAF 会被节流; 媒体事件不受影响, 所以用它们驱动重画。
-  for (const event of ['timeupdate', 'seeked', 'play', 'pause', 'loadedmetadata', 'ratechange']) {
-    video.addEventListener(event, () => paint(false));
+  // 事件挂在权威时钟 `media` 上 (原生壳里画面元素只是跟随者); `seeking` 一到就画,
+  // 不等 `seeked` —— 暂停时拖动进度, 解码器可能迟迟不交付 seeked, 字幕不能停在原处。
+  const repaint = () => paint(false);
+  for (const event of ['timeupdate', 'seeking', 'seeked', 'play', 'pause', 'loadedmetadata', 'ratechange']) {
+    media.addEventListener(event, repaint);
+    if (media !== video) video.addEventListener(event, repaint);
   }
   video.addEventListener('leavepictureinpicture', syncClassic);
   video.addEventListener('enterpictureinpicture', syncClassic);
