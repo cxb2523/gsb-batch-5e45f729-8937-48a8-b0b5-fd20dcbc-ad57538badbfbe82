@@ -550,7 +550,22 @@ class _KaCookieSession:
             return "; ".join(f"{k}={v}" for k, v in self.cookies.items())
 
 
-def ka_fetch_bytes(url, headers=None, timeout=12, retries=2, cookie_session=None):
+def _read_response_body(resp, cancel_check=None):
+    """Read an HTTP response body, aborting promptly when cancel_check() becomes True."""
+    if cancel_check is None:
+        return resp.read()
+    chunks = []
+    while True:
+        if cancel_check():
+            raise ConnectionAbortedError("Download cancelled by user")
+        buf = resp.read(262144)
+        if not buf:
+            break
+        chunks.append(buf)
+    return b"".join(chunks)
+
+
+def ka_fetch_bytes(url, headers=None, timeout=12, retries=2, cookie_session=None, cancel_check=None):
     """Fast Keep-Alive HTTP/HTTPS GET with redirect handling, cookie jar, gzip & stale-socket retry."""
     cur_url = url
     base_headers = {
@@ -566,7 +581,7 @@ def ka_fetch_bytes(url, headers=None, timeout=12, retries=2, cookie_session=None
         if cookie_session is None:
             req = urllib.request.Request(cur_url, headers=dict(base_headers))
             with px_opener.open(req, timeout=timeout) as resp:
-                raw = resp.read()
+                raw = _read_response_body(resp, cancel_check)
                 rhdrs = {k.lower(): v for k, v in resp.headers.items()}
                 return _decompress_http_body(raw, rhdrs.get("content-encoding", "")), rhdrs
         for _hop in range(5):
@@ -579,7 +594,7 @@ def ka_fetch_bytes(url, headers=None, timeout=12, retries=2, cookie_session=None
                     sc = resp.headers.get_all("Set-Cookie") or []
                     if sc:
                         cookie_session.update_from_set_cookies(sc)
-                    raw = resp.read()
+                    raw = _read_response_body(resp, cancel_check)
                     rhdrs = {k.lower(): v for k, v in resp.headers.items()}
                     return _decompress_http_body(raw, rhdrs.get("content-encoding", "")), rhdrs
             except urllib.error.HTTPError as he:
@@ -609,6 +624,8 @@ def ka_fetch_bytes(url, headers=None, timeout=12, retries=2, cookie_session=None
         set_cookies = []
         body = b""
         for attempt in range(retries + 1):
+            if cancel_check and cancel_check():
+                raise ConnectionAbortedError("Download cancelled by user")
             conn, was_reused = _ka_checkout(scheme, host, port, timeout)
             try:
                 conn.request("GET", path_q, headers=req_headers)
@@ -617,7 +634,15 @@ def ka_fetch_bytes(url, headers=None, timeout=12, retries=2, cookie_session=None
                 resp_headers = {k.lower(): v for k, v in resp.getheaders()}
                 if cookie_session is not None and hasattr(resp, "msg") and resp.msg is not None:
                     set_cookies = resp.msg.get_all("Set-Cookie") or []
-                body = resp.read()
+                try:
+                    body = _read_response_body(resp, cancel_check)
+                except Exception:
+                    # Aborted (or failed) mid-body: the connection is unusable, never return it to the pool
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    raise
                 conn_hdr = resp_headers.get("connection", "").lower()
                 if "close" not in conn_hdr and not resp.will_close:
                     _ka_checkin(scheme, host, port, conn)
@@ -631,6 +656,8 @@ def ka_fetch_bytes(url, headers=None, timeout=12, retries=2, cookie_session=None
                     conn.close()
                 except Exception:
                     pass
+                if cancel_check and cancel_check():
+                    raise ConnectionAbortedError("Download cancelled by user") from None
                 if not was_reused and attempt >= retries:
                     break
                 if not was_reused:
@@ -2316,9 +2343,109 @@ def save_downloads_index(entries):
     os.replace(tmp_p, DOWNLOADS_INDEX_PATH)
 
 
+# --- Download job lifecycle helpers -----------------------------------------
+_FINISHED_JOB_TTL_SEC = {"completed": 90, "cancelled": 15, "error": 600}
+_FINISHED_JOB_KEEP_MAX = 30
+_TURBO_PART_MAX_AGE_SEC = 24 * 3600
+_last_part_sweep_ts = [0.0]
+
+
+def _public_job(job):
+    return {k: v for k, v in job.items() if not k.startswith("_")}
+
+
+def _mark_job_finished(job, status, error=""):
+    job["status"] = status
+    job["speed_bps"] = 0
+    if error:
+        job["error"] = error
+    job["_finished_at"] = time.time()
+
+
+def _evict_finished_jobs_locked():
+    """Drop terminal jobs past their TTL and cap how many are kept. Caller must hold _DOWNLOAD_LOCK."""
+    now = time.time()
+    for jid, j in list(_DOWNLOAD_JOBS.items()):
+        if j.get("status") not in _FINISHED_JOB_TTL_SEC:
+            continue
+        ttl = _FINISHED_JOB_TTL_SEC[j["status"]]
+        if now - float(j.get("_finished_at") or j.get("started_at") or 0) > ttl:
+            _DOWNLOAD_JOBS.pop(jid, None)
+    finished = [
+        (jid, j) for jid, j in _DOWNLOAD_JOBS.items() if j.get("status") in _FINISHED_JOB_TTL_SEC
+    ]
+    if len(finished) > _FINISHED_JOB_KEEP_MAX:
+        finished.sort(key=lambda x: x[1].get("_finished_at") or 0)
+        for jid, _ in finished[: len(finished) - _FINISHED_JOB_KEEP_MAX]:
+            _DOWNLOAD_JOBS.pop(jid, None)
+
+
+def _cleanup_turbo_part_files(part_path):
+    """Best-effort removal of a .part file, its resume bitmap and its HLS segment dir."""
+    if not part_path:
+        return
+    for p in (part_path, part_path + ".resume.json"):
+        try:
+            if os.path.exists(p):
+                os.remove(p)
+        except OSError:
+            pass
+    seg_dir = part_path + "_segs"
+    if os.path.isdir(seg_dir):
+        shutil.rmtree(seg_dir, ignore_errors=True)
+
+
+def _owned_turbo_part_paths_locked():
+    """Part paths still owned by an active/queued job. Caller must hold _DOWNLOAD_LOCK."""
+    return {
+        j.get("_part_path")
+        for j in _DOWNLOAD_JOBS.values()
+        if j.get("status") in ("queued", "starting", "downloading") and j.get("_part_path")
+    }
+
+
+def _sweep_unowned_turbo_parts(prefix="", max_age_sec=None):
+    """Remove leftover .turbo_* artifacts not owned by any active job (crash/kill residue)."""
+    try:
+        ensure_downloads_dir()
+        with _DOWNLOAD_LOCK:
+            owned = {os.path.basename(p) for p in _owned_turbo_part_paths_locked()}
+        now = time.time()
+        for fname in os.listdir(DOWNLOADS_DIR):
+            if not fname.startswith(".turbo_") or (prefix and not fname.startswith(prefix)):
+                continue
+            base = fname
+            for suffix in (".resume.json", "_segs"):
+                if base.endswith(suffix):
+                    base = base[: -len(suffix)]
+            if base in owned:
+                continue
+            fpath = os.path.join(DOWNLOADS_DIR, fname)
+            try:
+                if max_age_sec is not None and now - os.path.getmtime(fpath) < max_age_sec:
+                    continue
+                if os.path.isdir(fpath):
+                    shutil.rmtree(fpath, ignore_errors=True)
+                else:
+                    os.remove(fpath)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def _maybe_sweep_turbo_parts():
+    """Throttled (hourly) sweep of stale unowned .part artifacts."""
+    if time.time() - _last_part_sweep_ts[0] < 3600:
+        return
+    _last_part_sweep_ts[0] = time.time()
+    _sweep_unowned_turbo_parts(max_age_sec=_TURBO_PART_MAX_AGE_SEC)
+
+
 def list_downloads_and_jobs():
     ensure_downloads_dir()
     with _DOWNLOAD_LOCK:
+        _evict_finished_jobs_locked()
         idx_info = inspect_downloads_index_raw()
         index_entries = idx_info["entries"] if idx_info["valid"] else idx_info["salvaged"]
         by_file = {e.get("filename"): e for e in index_entries if e.get("filename")}
@@ -2355,10 +2482,7 @@ def list_downloads_and_jobs():
             )
 
         completed.sort(key=lambda x: x["completed_at"], reverse=True)
-        jobs = [
-            {k: v for k, v in j.items() if not k.startswith("_")}
-            for j in _DOWNLOAD_JOBS.values()
-        ]
+        jobs = [_public_job(j) for j in _DOWNLOAD_JOBS.values()]
         jobs.sort(key=lambda x: x["started_at"], reverse=True)
 
     return {
@@ -2417,6 +2541,7 @@ def _pump_download_queue():
     """Launch queued Turbo Download jobs up to MAX_ACTIVE_DOWNLOADS concurrency."""
     to_launch = []
     with _DOWNLOAD_LOCK:
+        _evict_finished_jobs_locked()
         active_cnt = sum(
             1 for j in _DOWNLOAD_JOBS.values() if j.get("status") in ("starting", "downloading")
         )
@@ -2435,12 +2560,17 @@ def _pump_download_queue():
 
     for qj in to_launch:
         worker_fn = qj["_worker_fn"]
+        worker_args = qj["_worker_args"]
+        # Drop the heavy refs from the registry entry so finished jobs don't pin memory
+        qj["_worker_fn"] = None
+        qj["_worker_args"] = None
         t = threading.Thread(
             target=worker_fn,
-            args=qj["_worker_args"],
+            args=worker_args,
             daemon=True,
         )
         t.start()
+    _maybe_sweep_turbo_parts()
 
 
 def start_turbo_download(payload):
@@ -2473,20 +2603,96 @@ def start_turbo_download(payload):
     filename = f"{safe_title} ({chosen_q}p).mp4"
     final_path = os.path.join(DOWNLOADS_DIR, filename)
 
+    # Already fully downloaded? Report it instead of spawning a duplicate job.
+    if os.path.isfile(final_path):
+        return {
+            "ok": True,
+            "already_exists": True,
+            "job": {
+                "job_id": "",
+                "video_id": vid,
+                "title": vinfo["title"],
+                "quality": chosen_q,
+                "filename": filename,
+                "status": "completed",
+                "percent": 100.0,
+            },
+        }
+
     # Check duplicate AFTER resolving chosen_q and filename so fallback qualities never double-spawn!
     with _DOWNLOAD_LOCK:
+        _evict_finished_jobs_locked()
         for existing in _DOWNLOAD_JOBS.values():
             if existing["status"] in ("queued", "starting", "downloading") and (
                 (existing["video_id"] == vid and existing["quality"] == chosen_q)
                 or existing["filename"] == filename
             ):
-                return {k: v for k, v in existing.items() if not k.startswith("_")}
+                return {"ok": True, "job": _public_job(existing)}
+        # Supersede finished jobs for the same video+quality so rapid start/cancel cycles
+        # always converge to exactly one job entry per download.
+        for jid in [
+            jid
+            for jid, j in _DOWNLOAD_JOBS.items()
+            if j.get("video_id") == vid
+            and j.get("quality") == chosen_q
+            and j.get("status") in ("completed", "cancelled", "error")
+        ]:
+            _DOWNLOAD_JOBS.pop(jid, None)
 
     job_id = uuid.uuid4().hex[:10]
-    # Resumable .part path keyed by video_id + chosen_q (safe across restarts & deduplicated against concurrent writers)
+    # .part path is unique per job so a draining worker from a cancelled attempt can never
+    # touch the files of a freshly restarted download of the same video.
     safe_vid_key = re.sub(r"[^a-zA-Z0-9_-]", "_", vid)[:32] or job_id
-    part_path = os.path.join(DOWNLOADS_DIR, f".turbo_{safe_vid_key}_{chosen_q}p.mp4.part")
+    part_prefix = f".turbo_{safe_vid_key}_{chosen_q}p."
+    part_path = os.path.join(DOWNLOADS_DIR, f"{part_prefix}{job_id}.mp4.part")
+    meta_path = part_path + ".resume.json"
+    seg_dir = part_path + "_segs"
     worker_fn = _run_hls_turbo_download_worker if use_hls_dl else _run_turbo_download_worker
+
+    # Adopt resumable leftovers from a previous attempt of the same video+quality
+    # (retry after error / app restart); sweep everything else unowned.
+    with _DOWNLOAD_LOCK:
+        owned = _owned_turbo_part_paths_locked()
+        try:
+            dir_names = os.listdir(DOWNLOADS_DIR)
+        except OSError:
+            dir_names = []
+        old_parts = []
+        old_seg_dirs = []
+        for name in dir_names:
+            if not name.startswith(part_prefix):
+                continue
+            full = os.path.join(DOWNLOADS_DIR, name)
+            if name.endswith(".mp4.part") and full not in owned:
+                old_parts.append(full)
+            elif name.endswith(".mp4.part_segs") and os.path.isdir(full):
+                if full[: -len("_segs")] not in owned:
+                    old_seg_dirs.append(full)
+        # Prefer adopting a part that still has a valid resume bitmap (seamless retry)
+        old_parts.sort(key=lambda p: 0 if os.path.isfile(p + ".resume.json") else 1)
+        adopted_part = False
+        for old_part in old_parts:
+            try:
+                if not adopted_part and os.path.getsize(old_part) > 0:
+                    os.replace(old_part, part_path)
+                    if os.path.isfile(old_part + ".resume.json"):
+                        os.replace(old_part + ".resume.json", meta_path)
+                    adopted_part = True
+                else:
+                    _cleanup_turbo_part_files(old_part)
+            except OSError:
+                # Still held open by a draining worker (Windows); its own cleanup will remove it
+                pass
+        adopted_segs = False
+        for old_segs in old_seg_dirs:
+            try:
+                if not adopted_segs and use_hls_dl:
+                    os.replace(old_segs, seg_dir)
+                    adopted_segs = True
+                else:
+                    shutil.rmtree(old_segs, ignore_errors=True)
+            except OSError:
+                pass
 
     job = {
         "job_id": job_id,
@@ -2504,6 +2710,7 @@ def start_turbo_download(payload):
         "error": "",
         "started_at": time.time(),
         "_cancel": False,
+        "_part_path": part_path,
         "_worker_fn": worker_fn,
         "_worker_args": None,
     }
@@ -2513,17 +2720,16 @@ def start_turbo_download(payload):
         _DOWNLOAD_JOBS[job_id] = job
 
     _pump_download_queue()
-    return {k: v for k, v in job.items() if not k.startswith("_")}
+    return {"ok": True, "job": _public_job(job)}
 
 
 def _finalize_completed_download(job, final_path, vinfo):
     total_bytes = os.path.getsize(final_path)
     with _DOWNLOAD_LOCK:
-        job["status"] = "completed"
+        _mark_job_finished(job, "completed")
         job["percent"] = 100.0
         job["total_bytes"] = total_bytes
         job["downloaded_bytes"] = total_bytes
-        job["speed_bps"] = 0
 
         existing_entries = load_downloads_index()
         prev_e = next((e for e in existing_entries if e.get("filename") == job["filename"]), None)
@@ -2552,6 +2758,16 @@ def _finalize_completed_download(job, final_path, vinfo):
 
 def _run_hls_turbo_download_worker(job, master_or_media_url, part_path, final_path, vinfo):
     WORKERS = 10
+    seg_dir = part_path + "_segs"
+
+    def _cancelled():
+        return bool(job.get("_cancel"))
+
+    def _finish_cancelled():
+        with _DOWNLOAD_LOCK:
+            _mark_job_finished(job, "cancelled")
+        _cleanup_turbo_part_files(part_path)
+
     try:
         hdrs = {"Referer": "https://www.pornhub.com/"}
         mt = http_get_text(master_or_media_url, timeout=12, extra_headers=hdrs)
@@ -2562,6 +2778,10 @@ def _run_hls_turbo_download_worker(job, master_or_media_url, part_path, final_pa
                 raise RuntimeError("Empty HLS playlist")
             child_url = urllib.parse.urljoin(master_or_media_url, rel[0])
             ct = http_get_text(child_url, timeout=12, extra_headers=hdrs)
+
+        if _cancelled():
+            _finish_cancelled()
+            return
 
         init_m = re.search(r'#EXT-X-MAP:URI="([^"]+)"', ct)
         init_url = urllib.parse.urljoin(child_url, init_m.group(1)) if init_m else None
@@ -2575,7 +2795,6 @@ def _run_hls_turbo_download_worker(job, master_or_media_url, part_path, final_pa
 
         all_urls = ([init_url] if init_url else []) + seg_urls
         n_parts = len(all_urls)
-        seg_dir = part_path + "_segs"
         os.makedirs(seg_dir, exist_ok=True)
 
         with _DOWNLOAD_LOCK:
@@ -2586,19 +2805,21 @@ def _run_hls_turbo_download_worker(job, master_or_media_url, part_path, final_pa
 
         def fetch_idx(idx_url):
             idx, u = idx_url
-            if job.get("_cancel"):
+            if _cancelled():
                 return 0
             seg_file = os.path.join(seg_dir, f"{idx:06d}.seg")
             if os.path.isfile(seg_file) and os.path.getsize(seg_file) > 0:
                 sz = os.path.getsize(seg_file)
             else:
-                data, _ = ka_fetch_bytes(u, headers=hdrs, timeout=20, retries=3)
-                if job.get("_cancel"):
+                data, _ = ka_fetch_bytes(u, headers=hdrs, timeout=20, retries=3, cancel_check=_cancelled)
+                if _cancelled():
                     return 0
                 with open(seg_file, "wb") as sf:
                     sf.write(data)
                 sz = len(data)
             with _DOWNLOAD_LOCK:
+                if _cancelled():
+                    return 0
                 done_count[0] += 1
                 job["downloaded_bytes"] += sz
                 elapsed = max(0.15, time.time() - t_start)
@@ -2612,14 +2833,11 @@ def _run_hls_turbo_download_worker(job, master_or_media_url, part_path, final_pa
             futs = [pool.submit(fetch_idx, (i, u)) for i, u in enumerate(all_urls)]
             for fut in as_completed(futs):
                 fut.result()
-                if job.get("_cancel"):
+                if _cancelled():
                     break
 
-        if job.get("_cancel"):
-            with _DOWNLOAD_LOCK:
-                job["status"] = "cancelled"
-                job["speed_bps"] = 0
-            shutil.rmtree(seg_dir, ignore_errors=True)
+        if _cancelled():
+            _finish_cancelled()
             return
 
         with open(part_path, "wb") as out_f:
@@ -2628,6 +2846,10 @@ def _run_hls_turbo_download_worker(job, master_or_media_url, part_path, final_pa
                 with open(sf_path, "rb") as sf:
                     shutil.copyfileobj(sf, out_f)
         shutil.rmtree(seg_dir, ignore_errors=True)
+
+        if _cancelled():
+            _finish_cancelled()
+            return
 
         # If MPEG-TS (no EXT-X-MAP) and FFmpeg is available on Desktop, losslessly remux to MP4
         ff = _resolve_ffmpeg() if not IS_ANDROID else ""
@@ -2643,15 +2865,25 @@ def _run_hls_turbo_download_worker(job, master_or_media_url, part_path, final_pa
             elif os.path.exists(remux_path):
                 os.remove(remux_path)
 
-        os.replace(part_path, final_path)
-        _finalize_completed_download(job, final_path, vinfo)
+        # Atomic cancel-vs-finalize: a cancelled job must never write the final file
+        with _DOWNLOAD_LOCK:
+            if _cancelled():
+                finalized = False
+            else:
+                os.replace(part_path, final_path)
+                _finalize_completed_download(job, final_path, vinfo)
+                finalized = True
+        if not finalized:
+            _finish_cancelled()
+            return
 
     except Exception as exc:
-        with _DOWNLOAD_LOCK:
-            job["status"] = "error"
-            job["error"] = str(exc)
-            job["speed_bps"] = 0
-        record_server_error("hls_turbo_dl", exc)
+        if _cancelled():
+            _finish_cancelled()
+        else:
+            with _DOWNLOAD_LOCK:
+                _mark_job_finished(job, "error", str(exc))
+            record_server_error("hls_turbo_dl", exc)
     finally:
         _pump_download_queue()
 
@@ -2661,6 +2893,14 @@ def _run_turbo_download_worker(job, cdn_url, part_path, final_path, vinfo):
     CHUNK_SIZE = 1_400_000
     WORKERS = 10
     meta_path = part_path + ".resume.json"
+
+    def _cancelled():
+        return bool(job.get("_cancel"))
+
+    def _finish_cancelled():
+        with _DOWNLOAD_LOCK:
+            _mark_job_finished(job, "cancelled")
+        _cleanup_turbo_part_files(part_path)
 
     try:
         _, pr_hdrs = ka_fetch_bytes(
@@ -2672,6 +2912,7 @@ def _run_turbo_download_worker(job, cdn_url, part_path, final_path, vinfo):
             },
             timeout=14,
             retries=2,
+            cancel_check=_cancelled,
         )
         cr = pr_hdrs.get("content-range") or ""
         m = re.search(r"/(\d+)$", cr)
@@ -2679,6 +2920,10 @@ def _run_turbo_download_worker(job, cdn_url, part_path, final_path, vinfo):
 
         if total_bytes <= 0:
             raise RuntimeError("Could not determine video byte size from CDN")
+
+        if _cancelled():
+            _finish_cancelled()
+            return
 
         ranges = []
         offset = 0
@@ -2727,7 +2972,7 @@ def _run_turbo_download_worker(job, cdn_url, part_path, final_path, vinfo):
 
         def download_range(idx_and_range):
             c_idx, (start_b, end_b) = idx_and_range
-            if job.get("_cancel"):
+            if _cancelled():
                 return 0
             data, _ = ka_fetch_bytes(
                 cdn_url,
@@ -2738,10 +2983,13 @@ def _run_turbo_download_worker(job, cdn_url, part_path, final_path, vinfo):
                 },
                 timeout=20,
                 retries=3,
+                cancel_check=_cancelled,
             )
-            if job.get("_cancel"):
+            if _cancelled():
                 return 0
             with file_lock:
+                if _cancelled():
+                    return 0
                 with open(part_path, "r+b") as out_f:
                     out_f.seek(start_b)
                     out_f.write(data)
@@ -2749,6 +2997,8 @@ def _run_turbo_download_worker(job, cdn_url, part_path, final_path, vinfo):
                 if len(done_indices) % 6 == 0:
                     _persist_resume_bitmap()
             with _DOWNLOAD_LOCK:
+                if _cancelled():
+                    return 0
                 session_dl_bytes[0] += len(data)
                 job["downloaded_bytes"] += len(data)
                 elapsed = max(0.15, time.time() - t_start)
@@ -2764,36 +3014,38 @@ def _run_turbo_download_worker(job, cdn_url, part_path, final_path, vinfo):
                 futs = [pool.submit(download_range, item) for item in pending_work]
                 for fut in as_completed(futs):
                     fut.result()
-                    if job.get("_cancel"):
+                    if _cancelled():
                         break
 
-        if job.get("_cancel"):
-            with _DOWNLOAD_LOCK:
-                job["status"] = "cancelled"
-                job["speed_bps"] = 0
-            for p in (part_path, meta_path):
-                try:
-                    if os.path.exists(p):
-                        os.remove(p)
-                except OSError:
-                    pass
+        if _cancelled():
+            _finish_cancelled()
             return
 
-        os.replace(part_path, final_path)
+        # Atomic cancel-vs-finalize: a cancelled job must never write the final file
+        with _DOWNLOAD_LOCK:
+            if _cancelled():
+                finalized = False
+            else:
+                os.replace(part_path, final_path)
+                _finalize_completed_download(job, final_path, vinfo)
+                finalized = True
+        if not finalized:
+            _finish_cancelled()
+            return
         if os.path.exists(meta_path):
             try:
                 os.remove(meta_path)
             except OSError:
                 pass
-        _finalize_completed_download(job, final_path, vinfo)
 
     except Exception as exc:
-        # Keep .part + .resume.json intact on network errors so user can retry & resume seamlessly!
-        with _DOWNLOAD_LOCK:
-            job["status"] = "error"
-            job["error"] = f"{exc} (Click Turbo DL again to resume)"
-            job["speed_bps"] = 0
-        record_server_error("mp4_turbo_dl", exc)
+        if _cancelled():
+            _finish_cancelled()
+        else:
+            # Keep .part + .resume.json intact on network errors so user can retry & resume seamlessly!
+            with _DOWNLOAD_LOCK:
+                _mark_job_finished(job, "error", f"{exc} (Click Turbo DL again to resume)")
+            record_server_error("mp4_turbo_dl", exc)
     finally:
         _pump_download_queue()
 
@@ -2803,10 +3055,11 @@ def cancel_turbo_download(job_id):
         job = _DOWNLOAD_JOBS.get(job_id)
         if not job:
             return {"ok": False, "error": "Job not found"}
+        if job.get("status") in ("completed", "cancelled", "error"):
+            return {"ok": True, "already_finished": True}
         was_queued = job.get("status") == "queued"
         job["_cancel"] = True
-        if job["status"] not in ("completed", "error"):
-            job["status"] = "cancelled"
+        _mark_job_finished(job, "cancelled")
     if was_queued:
         _pump_download_queue()
     return {"ok": True}
@@ -2817,7 +3070,18 @@ def delete_downloaded_file(filename):
     if not safe or not safe.lower().endswith(".mp4"):
         raise ValueError("Invalid filename")
     fpath = os.path.join(DOWNLOADS_DIR, safe)
+    part_paths_to_clean = []
     with _DOWNLOAD_LOCK:
+        # Cancel any still-active job targeting this file so it cannot recreate the
+        # file (or its index entry) after the delete, and release its queue slot.
+        for j in _DOWNLOAD_JOBS.values():
+            if j.get("filename") != safe:
+                continue
+            if j.get("status") in ("queued", "starting", "downloading"):
+                j["_cancel"] = True
+                _mark_job_finished(j, "cancelled")
+            if j.get("_part_path"):
+                part_paths_to_clean.append(j["_part_path"])
         if os.path.isfile(fpath):
             os.remove(fpath)
         th_file = os.path.join(_thumbs_dir(), _thumb_filename_for_video(safe))
@@ -2828,14 +3092,13 @@ def delete_downloaded_file(filename):
                 pass
         entries = [e for e in load_downloads_index() if e.get("filename") != safe]
         save_downloads_index(entries)
-        # Also remove completed job entries for this file
-        to_pop = [
-            jid
-            for jid, j in _DOWNLOAD_JOBS.items()
-            if j.get("filename") == safe and j.get("status") in ("completed", "cancelled", "error")
-        ]
+        # Remove every job entry for this file so it never resurfaces in the list
+        to_pop = [jid for jid, j in _DOWNLOAD_JOBS.items() if j.get("filename") == safe]
         for jid in to_pop:
             _DOWNLOAD_JOBS.pop(jid, None)
+    for pp in part_paths_to_clean:
+        _cleanup_turbo_part_files(pp)
+    _pump_download_queue()
     return {"ok": True}
 
 
@@ -6020,8 +6283,7 @@ class AppHandler(BaseHTTPRequestHandler):
 
         if path == "/api/downloads/start":
             try:
-                job = start_turbo_download(payload)
-                return self.send_json({"ok": True, "job": job})
+                return self.send_json(start_turbo_download(payload))
             except Exception as exc:
                 return self.send_json({"error": str(exc)}, status=500)
 
@@ -6661,6 +6923,7 @@ def start_embedded_server(data_dir="", port=8765):
             DOWNLOADS_INDEX_PATH = os.path.join(DOWNLOADS_DIR, "downloads_index.json")
             TOOLS_DIR = os.path.join(DATA_DIR, "tools")
         os.makedirs(DOWNLOADS_DIR, exist_ok=True)
+        _sweep_unowned_turbo_parts(max_age_sec=_TURBO_PART_MAX_AGE_SEC)
         srv = ExclusiveThreadingHTTPServer(("127.0.0.1", PORT), AppHandler)
         t = threading.Thread(target=srv.serve_forever, name="PHExplorerServer", daemon=True)
         t.start()
@@ -6713,6 +6976,7 @@ def _reclaim_local_port(port):
 if __name__ == "__main__":
     os.chdir(BASE_DIR)
     _cleanup_old_staging_files()
+    _sweep_unowned_turbo_parts(max_age_sec=_TURBO_PART_MAX_AGE_SEC)
     _reclaim_local_port(PORT)
     server = None
     for _attempt in range(12):

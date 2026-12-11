@@ -8663,12 +8663,30 @@
           const fname = btn.getAttribute("data-del-local");
           btn.disabled = true;
           btn.textContent = "Deleting...";
-          await fetch(apiUrl("/api/downloads/delete"), {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ filename: fname }),
-          });
-          showAppToast("Deleted offline file");
+          try {
+            const resp = await fetch(apiUrl("/api/downloads/delete"), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ filename: fname }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || data.error) {
+              showAppToast(`Delete failed: ${data.error || `HTTP ${resp.status}`}`);
+              btn.disabled = false;
+              btn.textContent = "Delete";
+              btn.removeAttribute("data-confirming");
+              btn.style.background = "";
+              btn.style.borderColor = "";
+              return;
+            }
+            showAppToast("Deleted offline file");
+          } catch (err) {
+            showAppToast(`Delete failed: ${err.message}`);
+            btn.disabled = false;
+            btn.textContent = "Delete";
+            btn.removeAttribute("data-confirming");
+            return;
+          }
           refreshDownloadsState();
         });
       });
