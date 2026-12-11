@@ -22,3 +22,11 @@ class ExampleApp(App):
 if __name__ == '__main__':
     ExampleApp().run()
 ```
+
+The video can be switched while the player is running; playback of the new
+source starts from the beginning and the old video's decoder and audio
+processes are always torn down first:
+
+```python
+await app.query_one(VideoPlayer).set_source('examples/other.mp4')
+```

@@ -1,0 +1,6 @@
+Metadata-Version: 2.4
+Name: asanypath-native
+Version: 3.0.1
+Summary: Native cloud acceleration for asanypath (Rust/tokio/reqwest)
+License-Expression: MIT
+Requires-Python: >=3.11

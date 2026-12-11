@@ -25,11 +25,25 @@ from textual_video._cell import fit_cells
 from textual_video.core import get_video_meta, iter_frames
 
 
+def _coerce_path(path: str | Path) -> str | Path:
+    """Wrap `path` in AsAnyPath, falling back to the plain local path.
+
+    AsAnyPath parses paths as URLs and cannot represent local Windows paths
+    at all; every consumer of the path (ffprobe, ffmpeg, ffplay) also accepts
+    a plain string or path-like, so the unwrapped value is used there.
+    """
+    try:
+        return Path(path)
+    except ValueError:
+        return path
+
+
 class VideoTrack(Static):
     LINE: str = "━"
     CIRCLE: str | None = "█"
 
     def set_watched(self, ratio: float):
+        ratio = min(max(ratio, 0.0), 1.0)
         if self.CIRCLE:
             watched = round(ratio * (self.size.width - 1))
             self.update(
@@ -64,8 +78,8 @@ class PlayButton(Static):
 
 
 class NerdPlayButton(PlayButton):
-    PLAY = "\uf04b"
-    PAUSE = "\uf04c"
+    PLAY = ""
+    PAUSE = ""
 
 
 class VideoPlayer(Widget, can_focus=True):
@@ -94,25 +108,60 @@ class VideoPlayer(Widget, can_focus=True):
             sixel_options (SixelOptions, optional): Sixel image options; only used when graphics is set to "sixel". Defaults to None.
         """
         super().__init__()
-        self.path = Path(path)
-        self.audio = AudioPlayer(path)
+        self.path = _coerce_path(path)
+        self.audio = AudioPlayer(self.path)
         self.fps = fps
         self.repeat = repeat
         self.skip_frames = skip_frames
         self.graphics = graphics
         self.graphics_sixel_options = sixel_options
 
+        # `frame` is the single source of truth for playback progress: the
+        # picture, the track and the audio all derive their position from it
+        # (position = frame / fps). Every re-preparation of the pipeline
+        # (resize, fullscreen, replay, source change) resumes from it.
         self.frame = 0
         self.paused = False
+        self._start: float | None = None
+        self._paused_at: float | None = None
+        self._ended = False
+        self._pipeline_primed = False
+        self._audio_pending = False
+        self._meta: tuple[int, int] | None = None
+        self.duration = 0.0
         self._last_frame_update = monotonic()
         self.debug_show_fps = False
         self.timer = None
+        self.iterator = None
 
         self.styles.layout = "vertical"
 
-    @work(exclusive=True)
+    @property
+    def position(self) -> float:
+        """Current playback position in seconds, derived from the frame count."""
+        return self.frame / self.fps
+
+    @work(exclusive=True, group="video-reload")
     async def _reload(self):
+        """(Re)build the playback pipeline without losing playback progress.
+
+        The old pipeline is frozen and torn down first (stale ffmpeg decoders
+        and audio processes are always killed), then a new pipeline is built
+        resuming from the current position. The wall clock, the audio and the
+        track are all re-anchored to `self.frame`, so they can never drift
+        apart or move the progress backwards.
+        """
+        if self._meta is None:
+            return
         self.log("init video", path=self.path)
+
+        # --- freeze the current pipeline (sync, nothing can interleave) ---
+        if self.timer is not None:
+            self.timer.stop()
+            self.timer = None
+        old_iterator, self.iterator = self.iterator, None
+        position = self.position
+
         textual_w, textual_h, video_w, video_h = fit_cells(
             *self._meta,
             self.size.width,
@@ -128,26 +177,36 @@ class VideoPlayer(Widget, can_focus=True):
         self.query_one(Center).styles.width = row_width
         self.query_one(VideoTrack).styles.width = row_width
 
-        restarting = self.frame > 0  # resized or maximized while playing
-        if self.timer is not None:
-            self.timer.stop()
+        # --- async: kill the old decoder and the old audio ---
+        if old_iterator is not None:
+            try:
+                await old_iterator.aclose()
+            except RuntimeError:
+                # A cancelled timer tick is still unwinding this generator;
+                # its `finally` kills the ffmpeg process, so nothing leaks.
+                pass
 
-        self.log("start playback")
+        await self.audio.stop()
+
+        # --- sync: install the new pipeline, anchored to the same position ---
+        # The new decoder needs time to seek and produce its first frame
+        # ("priming"). The clock and the audio are (re)anchored when that
+        # first frame lands (see _next_frame), so neither can run ahead of
+        # the picture while the decoder warms up.
+        self.log("start playback", position=position)
         self.iterator = iter_frames(
-            self.path, video_w, video_h, start=self.frame / self.fps, fps=self.fps
+            self.path, video_w, video_h, start=position, fps=self.fps
         )
         self.timer = self.set_interval(1 / self.fps, self._next_frame)
-
-        if restarting:
-            if self.paused:
-                self.timer.pause()
-            return  # keep the video clock and the audio as they are
-
-        self._start = None
-        self._paused_at = None
-        self._ended = False
-
-        await self.audio.start()
+        self._start = monotonic() - position
+        self._pipeline_primed = False
+        self._audio_pending = not self.paused
+        if self.paused:
+            self._paused_at = monotonic()
+            self.timer.pause()
+        else:
+            self._paused_at = None
+        self._update_track()
 
     async def on_mount(self):
         w, h, self.duration = await get_video_meta(self.path)
@@ -158,9 +217,35 @@ class VideoPlayer(Widget, can_focus=True):
         if self._meta is not None:
             self._reload()
 
+    async def set_source(self, path: str | Path) -> None:
+        """Switch to a different video and play it from the beginning.
+
+        The old video's decoder and audio are torn down by `_reload` before
+        the new pipeline is installed, so no stale frames or sound can leak
+        into the new video.
+        """
+        path = _coerce_path(path)
+        w, h, duration = await get_video_meta(path)
+        self.path = path
+        self.audio.path = path
+        self.duration = duration
+        self._meta = (w, h)
+        self.frame = 0
+        self._ended = False
+        self._reload()
+
+    async def _start_audio(self, position: float) -> None:
+        try:
+            await self.audio.start(position)
+        except Exception:
+            # A broken audio tool must never take down the video:
+            # picture and track stay consistent without sound.
+            self.audio.available = False
+            self.log.warning("audio playback unavailable", exc_info=True)
+
     async def _next_frame(self):
         if self._start is None:
-            self._start = monotonic() - 0.001
+            self._start = monotonic() - self.position
 
         target = int((monotonic() - self._start) * self.fps)
         if self.frame > target:
@@ -190,17 +275,41 @@ class VideoPlayer(Widget, can_focus=True):
             self.log.debug("update frame", index=self.frame)
             self._set_frame(frame)
 
+            if not self._pipeline_primed:
+                # First frame of a (re)built pipeline: anchor the clock and
+                # the audio to it, so all three take off from the same
+                # position regardless of how long the decoder took to seek.
+                self._pipeline_primed = True
+                self._start = monotonic() - self.position
+                if self._audio_pending and not self.paused:
+                    self.call_next(self._start_audio, self.position)
+                self._audio_pending = False
+
         except StopAsyncIteration:
             self.log("stop playback")
-            self.timer.stop()
+            # NOTE: no awaits below this point; stopping the timer cancels
+            # the task this callback is running in.
+            timer, self.timer = self.timer, None
+            if timer is not None:
+                timer.stop()
+            self._audio_pending = False
             if self.repeat:
                 self.frame = 0
                 self._reload()
             else:
-                self.action_toggle_pause()
                 self._ended = True
+                self.paused = True
+                self._paused_at = monotonic()
+                self.query_one(PlayButton).paused = True
+                self.call_next(self.audio.stop)
+            self._update_track()
+            return
 
-        self.query_one(VideoTrack).set_watched(self.frame / self.fps / self.duration)
+        self._update_track()
+
+    def _update_track(self):
+        ratio = self.position / self.duration if self.duration > 0 else 0.0
+        self.query_one(VideoTrack).set_watched(ratio)
 
     def _set_frame(self, image: BytesIO):
         if self.debug_show_fps:
@@ -212,27 +321,36 @@ class VideoPlayer(Widget, can_focus=True):
 
     def action_toggle_pause(self):
         self.log("toggle pause")
-        if self.paused:
-            self._last_frame_update = monotonic()
-            if self._start is not None:
-                assert self._paused_at
-                self._start += monotonic() - self._paused_at
+        self.paused = not self.paused
+        self.query_one(PlayButton).paused = self.paused
 
+        if self.paused:
+            self._paused_at = monotonic()
+            if self.timer is not None:
+                self.timer.pause()
+            self.call_next(self.audio.stop)
+        else:
+            self._last_frame_update = monotonic()
             if self._ended:
+                # Replay from the beginning with a fully fresh pipeline.
                 self._ended = False
                 self.frame = 0
                 self._reload()
             else:
-                self.call_next(self.audio.start, self.frame / self.fps)
-            self.timer.resume()
-
-        else:
-            self._paused_at = monotonic()
-            self.timer.pause()
-            self.call_next(self.audio.stop)
-
-        self.paused = not self.paused
-        self.query_one(PlayButton).paused = self.paused
+                # Shift the clock by the paused duration so the picture, the
+                # track and the audio all resume from the same position.
+                if self._start is not None and self._paused_at is not None:
+                    self._start += monotonic() - self._paused_at
+                self._paused_at = None
+                if self.timer is not None:
+                    self.timer.resume()
+                if self._pipeline_primed:
+                    # Frames are already flowing; restart the sound now.
+                    self.call_next(self._start_audio, self.position)
+                else:
+                    # The pipeline is still priming; the audio starts when
+                    # the first frame lands (see _next_frame).
+                    self._audio_pending = True
 
     def on_play_button_pressed(self):
         self.action_toggle_pause()
@@ -265,8 +383,13 @@ class VideoPlayer(Widget, can_focus=True):
         yield self.PLAY_BUTTON()
 
     async def on_unmount(self):
-        if (timer := getattr(self, "timer", None)) is not None:
-            timer.stop()
+        if self.timer is not None:
+            self.timer.stop()
+            self.timer = None
         await self.audio.stop()
-        if (iterator := getattr(self, "iterator", None)) is not None:
-            await iterator.aclose()
+        if self.iterator is not None:
+            try:
+                await self.iterator.aclose()
+            except RuntimeError:
+                pass
+            self.iterator = None
