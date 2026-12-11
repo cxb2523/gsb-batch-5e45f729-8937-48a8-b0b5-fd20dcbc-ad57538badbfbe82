@@ -2,12 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type { Db } from '../../db.js';
-import { scanLibrary, realOps, type FfmpegOps } from './scanner.js';
+import { createMediaScanner, realOps, type FfmpegOps, type MediaScanner } from './scanner.js';
 
 interface Opts {
   db: Db;
   mediaDir: string;
   ops?: FfmpegOps;
+  // 生产接线（index.ts）传入与目录监听共享的 scanner：手动扫描与监听触发
+  // 对同一源文件共用在飞去重与并发上限；不传时按 ops 建一个独立 scanner。
+  scanner?: MediaScanner;
   onImported?: (mediaIds: number[]) => Promise<void> | void;
 }
 
@@ -22,6 +25,7 @@ export function mediaFolder(mediaDir: string, filePath: string): string {
 
 export async function mediaRoutes(app: FastifyInstance, opts: Opts) {
   const { db, mediaDir, ops = realOps, onImported } = opts;
+  const scanner = opts.scanner ?? createMediaScanner({ db, mediaDir, ops });
 
   app.get('/api/media', async () => {
     const rows = db.prepare(`
@@ -47,7 +51,7 @@ export async function mediaRoutes(app: FastifyInstance, opts: Opts) {
   });
 
   app.post('/api/media/scan', async () => {
-    const result = await scanLibrary(db, mediaDir, ops);
+    const result = await scanner.scanLibrary();
     if (result.importedIds.length > 0) await onImported?.(result.importedIds);
     return { ok: true };
   });

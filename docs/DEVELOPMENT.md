@@ -10,7 +10,7 @@
 > 双击启动器与一行安装脚本见 `docs/superpowers/specs/2026-08-17-launcher-and-install-script-design.md` 与对应 plan
 > （实施时把 Node 22 的来源从 fnm 改为直接下载 nodejs.org 官方包，理由见 §4）。
 >
-> 最后校对：2026-11-03。
+> 最后校对：2026-12-11。
 
 ## 0. 如何使用这份文档
 
@@ -91,7 +91,7 @@ settings 是通用 KV 表，新增凭证项不需要数据库迁移。
 
 | 功能 | 关键位置 |
 |------|----------|
-| 媒体扫描：mkv 先 remux 成 `.play.mp4`，若产物无法被 ffprobe 读出视频轨则回退为浏览器兼容 H.264；重新扫描会修复损坏的既有播放副本。内嵌字幕会抽取、外部 `.ja.srt` 优先；扫描时先对已有条目重新解析文件名（`reparseExistingMedia`），解析器升级后旧数据点一次扫描即自动修正 | media/scanner.ts |
+| 媒体扫描：mkv 先 remux 成 `.play.mp4`，若产物无法被 ffprobe 读出视频轨则回退为浏览器兼容 H.264；重新扫描会修复损坏的既有播放副本。**播放副本走「临时文件 → ffprobe 校验 → 原子 rename → 提交后复验」事务，失败回退转码并清理半成品，绝不用未校验产物覆盖好副本**。**同一源文件的并发 / 连续触发由 `processing.ts` 的在飞表合并为同一个任务（后到者复用结果，结束后再触发才重新判断），路由与 watcher 在 `index.ts` 共享同一个 scanner；批量处理经信号量限制外部 ffmpeg 并发（默认 2）**。内嵌字幕会抽取、外部 `.ja.srt` 优先，字幕抽取失败只清理半成品字幕并跳过登记，不阻断入库与播放；扫描时先对已有条目重新解析文件名（`reparseExistingMedia`），解析器升级后旧数据点一次扫描即自动修正 | media/scanner.ts、media/processing.ts、media/watcher.ts、media/routes.ts |
 | 文件名解析：支持 `SxxExx`、点分隔 scene 命名（`A.B.S02E01.1080p...-GROUP`）、`- NN`、`第NN話`；剥掉年份/版本 v2/发布组/画质/编码尾巴，得到干净作品名+集数，供 jimaku 按标题+集数匹配 | media/filename.ts |
 | H.265/HEVC Main 10 只在已验证的 macOS 浏览器路径 remux；Windows/Linux 保守标记「要トランスコード」，H.264 10-bit 等不兼容源同样不放行 | media/ffmpeg.ts decidePlayability |
 | 学习模式：首次默认无字幕；Space 暂停+显示；A 回句首（快速连按回上一句）；←/→ 跳句；S 常显且开关在浏览器本地保持；[ ] 偏移±100ms；右侧解析独立保持已选句，重听时不消失；页面快捷键提示可直接点击 | player/learningMode.ts + PlayerPage |
@@ -293,6 +293,30 @@ settings 是通用 KV 表，新增凭证项不需要数据库迁移。
   针对性测试覆盖“重扫修复损坏副本”和“remux 后自动回退 H.264”；实际 `npm test` 为 server 260、web 63 全绿，server
   `tsc --noEmit` 通过。该回退只处理原本可 remux、却生成了无效副本的文件，不改变 H.264 10-bit 等主动判为不兼容源的策略。
 
+- 2026-12-11：**媒体入库并发与副本事务加固**（针对“拷贝中 / 连续触发导致重复入库、副本互相覆盖、同集两条记录”的反馈）。
+  新增 `server/src/modules/media/processing.ts`：每源文件在飞 Promise 合并（并发触发复用同一结果，结束后再触发重新判断）
+  + 有界并发信号量（默认 2，批量新文件不会无限拉起 ffmpeg）+ 可选的二次 stat 稳定性闸门。`scanner.ts` 重构为
+  `createMediaScanner` 工厂 + 保留原签名的 `scanFiles` / `scanLibrary` 薄封装；所有 scanner 实例共享模块级在飞表，
+  因此函数式旧入口的并发调用也会合并。播放副本改为临时文件
+  （`Show - 01.play.tmp-<pid>-<seq>.mp4`）→ ffprobe 校验 → `rename` 原子提交 → 提交后复验；remux 校验失败删临时文件、
+  另起临时文件回退 transcode；提交后复验失败会移除不合格成品再回退；两条路径全败时新文件不写 media 行、旧行置
+  `playable_path=NULL / transcode_needed`，临时文件与崩溃遗留 temp 都会清理；`listSourceVideos` 排除 temp 标记。
+  已有有效副本在复验闸口直接返回，绝不启动 ffmpeg、绝不被覆盖。字幕抽取失败只删半成品字幕并跳过登记，该集照常入库可播。
+  `watcher.ts` 补齐 stop 竞态：`stop()` 后置 `stopped`，扫描在飞返回后不再触发 `onImported` / 新一轮对账；`start()`
+  首轮对账后若已 stop 则不再创建 watcher / interval（修掉启动对账期间 stop 会泄漏定时器的窗口）；stop 清除
+  interval、debounce 并 close watcher，迟到的 watch 回调与手动 `reconcileNow` 全部直接返回；失败 / unstable 文件保留
+  样本并重置稳定窗口可重试。`index.ts` 改为创建**一个**共享 `mediaScanner` 同时注入 watcher 的 `scan` 与
+  `mediaRoutes` 的 `scanner`，手动扫描与监听触发走同一去重 / 限流 / 副本事务。
+  验证：新增 `test/media-processing.test.ts`（7 例）与 `test/media-pipeline-acceptance.test.ts`（15 例，逐条对应
+  A1–A6 验收场景、stop 竞态 / 路由并发 / 崩溃遗留 temp 清理）；未改动任何既有测试，原 261 个 server 测试全部保持通过；
+  `npm test` 实际为 **server 34 文件 283 测试、web 14 文件 64 测试全绿**，server `tsc --noEmit`（含测试）通过。
+  在本机 Windows 11 + Node 22.23.2 上用 npm 临时安装的真实 ffmpeg 4.1 / ffprobe 4.0 做了无声端到端冒烟
+  （3 个 2 秒 H.264/AAC 样片，仅编码与探测、未播放）：两次并发 `scanLibrary` 对 3 个源只产生 3 次 remux、两个调用
+  都拿到 3 个导入 id；顺序重扫 0 次新 remux；3 个 `.play.mp4` 均被真实 ffprobe 读出 h264 320×240；
+  `concurrency:2` 批处理真实 remux 进程峰值恰为 2；全程零 `.tmp-` 残留。`buildApp({enableMediaAutomation:true})`
+  用临时 MEDIA_DIR/DATA_DIR 启动并 `app.close()` 后进程自然退出（无残留定时器 / watcher 句柄）。
+  仍未覆盖：真实浏览器内播放这些副本的链路（本环境无浏览器自动化验证要求，且按协作规则不播放媒体）。
+
 ## 4. 关键决策记录（为什么这么做）
 
 - **本地 Web 应用而非 Electron/mpv 插件**：开发快、UI 灵活、用户可远程访问；用户确认过。
@@ -334,7 +358,16 @@ settings 是通用 KV 表，新增凭证项不需要数据库迁移。
   本机签名验证也不受信任，因此不绕过系统安全检查；未来若签名恢复仍可直接作为 magnet 处理器。构造链接时
   `xt=urn:btih:<hash>` 必须保持原始协议格式，只编码 `dn`，以兼容 Transmission 的 macOS URL 处理器。
 - **自动衔接仍不绑定下载器**：`fs.watch` 只作唤醒，30 秒周期对账兜底；文件大小与 mtime 连续 15 秒
-  不变后才扫描；watcher 在 Windows 等平台报错时关闭事件监听，但保留周期对账。scanner 探测失败不入库，之后可重试。Jimaku 只在已有人工映射时自动串行请求；没有映射
+  不变后才扫描；watcher 在 Windows 等平台报错时关闭事件监听，但保留周期对账。scanner 探测失败不入库，之后可重试。
+  **入库幂等与资源边界（2026-12-11 加固）**：路由与 watcher 共享同一个 `createMediaScanner` 实例，其
+  `processing` 协调器对每个绝对源路径维护在飞 Promise——重复触发（手动连点、watch 事件 + 周期对账、路由 + watcher
+  同时触发）复用同一结果，绝不对同一源并发跑两次 remux/transcode；任务结束后键被移除，后续触发重新复验/重试。
+  模块级在飞表让保留旧签名的 `scanFiles`/`scanLibrary` 并发调用也合并。外部处理经信号量限流（默认 2 个并发任务，
+  每个任务顺序持有一个 ffmpeg/ffprobe 子进程），批量入库的进程峰值不随文件数增长。播放副本永远先写
+  `.play.tmp-<pid>-<seq>.mp4` 临时文件、校验含视频轨后原子 rename 到 `.play.mp4` 并复验；失败回退转码或把行置为
+  `transcode_needed`，半成品与崩溃遗留 temp 由 finally / 下轮 `cleanupStaleTemps` 清理，已有有效副本只复验不重建。
+  watcher `stop()` 后不再启动新扫描、清除 interval/debounce 并关闭 watcher，且堵住“启动首轮对账期间 stop 导致
+  watcher/interval 泄漏”的竞态。Jimaku 只在已有人工映射时自动串行请求；没有映射
   不猜测、不弹窗，失败保留映射和脱敏原因。手动扫描继续作为恢复入口。
 - **Nyaa 候选先按季度收窄再排序**：从 AniList 日文/罗马字/英文标题中的 `II/III`、`S02/S03`、
   `Season 2/3`、`第2期/第3期` 推断季度，无标记视为第一季；先用 `S01/S02` 查询，解析完整 RSS 后过滤
@@ -468,7 +501,9 @@ settings 是通用 KV 表，新增凭证项不需要数据库迁移。
 - 视频自然播完时面板行为尚未单独定义（Space 双触发已于 2026-08-08 修复；原生 controls 已于 2026-08-11 换成自绘控制条）
 - 「続き」需 positionSec>30 才显示；播放页尚无「从头开始/继续」选择
 - H.264 10-bit 等当前浏览器仍不兼容的源没有后台转码兜底，只提示换源
-- Windows 实机尚未完成“FFmpeg 探测/重封装 → 浏览器播放真实媒体 → 外部字幕”全链路；当前 CI 覆盖依赖、
+- Windows 实机的“FFmpeg 探测/重封装 → 生成可播放 MP4”链路已于 2026-12-11 在 Windows 11 + Node 22.23.2 +
+  真实 ffmpeg/ffprobe 上用无声样片验证（并发去重、并发上限 2、原子替换、零临时残留均通过，见 §3 当日条目）；
+  但“浏览器播放真实媒体 → 外部字幕”的端到端仍未在本机用真实浏览器验证，当前 CI 覆盖依赖、
   测试、构建、双进程启动、SQLite、目录 watcher、网页和健康接口。推广时必须保留这个区别。
 - AniList 的作品简介多数是英文，首版不自动翻译；后续需真实使用确认是否值得接入缓存翻译
 - 编辑推荐理由按 AniList ID 本地维护；新季度若没有配置，会自动退化为本季人气前三而无定制理由

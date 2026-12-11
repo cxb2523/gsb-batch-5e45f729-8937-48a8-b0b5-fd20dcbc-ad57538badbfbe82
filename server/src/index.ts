@@ -20,6 +20,7 @@ import { romajiSearchTerm } from './modules/analyze/romaji.js';
 import { tokenize } from './modules/analyze/tokenizer.js';
 import { createSubtitleSyncCoordinator } from './modules/jimaku/sync.js';
 import { createMediaDirectoryWatcher } from './modules/media/watcher.js';
+import { createMediaScanner } from './modules/media/scanner.js';
 
 declare module 'fastify' {
   interface FastifyInstance { db: import('./db.js').Db }
@@ -50,10 +51,15 @@ export async function buildApp(opts: {
   const subtitleSync = opts.enableMediaAutomation
     ? createSubtitleSyncCoordinator({ db, log: app.log })
     : null;
+  // 手动扫描路由与目录监听共享同一个 scanner：
+  // 同一源文件全进程至多一个在飞处理任务，外部 ffmpeg 并发受统一上限约束，
+  // 播放副本走同一套临时文件 + 校验 + 原子替换生命周期。
+  const mediaScanner = createMediaScanner({ db, mediaDir, stableWaitMs: 1_000 });
   const mediaWatcher = subtitleSync
     ? createMediaDirectoryWatcher({
       db,
       mediaDir,
+      scan: (filePaths) => mediaScanner.scanFiles(filePaths),
       onImported: (mediaIds) => subtitleSync.reconcile(mediaIds),
       log: app.log,
     })
@@ -61,6 +67,7 @@ export async function buildApp(opts: {
   await app.register(mediaRoutes, {
     db,
     mediaDir,
+    scanner: mediaScanner,
     onImported: subtitleSync ? (mediaIds) => subtitleSync.reconcile(mediaIds) : undefined,
   });
   await app.register(subtitleRoutes, { db });
