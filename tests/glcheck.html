@@ -1,0 +1,10 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><script src="../dist/WebGLazy.js"></script></head>
+<body><canvas id="c" width="64" height="64"></canvas>
+<script>
+var c = document.getElementById('c');
+var gl = c.getContext('webgl') || c.getContext('experimental-webgl');
+var lazy = new WebGLazy({source: c, disableFeedbackTexture: true});
+document.title = (gl ? 'WEBGL_AVAILABLE' : 'NO_WEBGL') + '|instanceGL=' + (lazy.gl ? 'yes' : 'no(2D fallback)');
+lazy.destroy();
+document.title += '|destroyed=' + lazy.destroyed + '|remnants=' + document.querySelectorAll('[data-webglazy-id]').length;
+</script></body></html>

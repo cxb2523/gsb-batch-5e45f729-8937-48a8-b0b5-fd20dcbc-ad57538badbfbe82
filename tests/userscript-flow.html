@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>userscript-style flow test</title>
+<script src="../dist/WebGLazy.js"></script>
+</head>
+<body>
+<canvas id="only" width="256" height="256"></canvas>
+<pre id="out" style="color:#000"></pre>
+<script>
+// Mimics WebGLazy.userscript.js: no source option, sources restricted to
+// canvas, allowDownscaling, no feedback texture
+var results = [];
+function assert(c, m) { results.push((c ? 'PASS' : 'FAIL') + ' - ' + m); }
+
+try {
+	var lazy = new WebGLazy({
+		sources: ['canvas'],
+		allowDownscaling: true,
+		disableFeedbackTexture: true
+	});
+	assert(lazy.source && lazy.source.id === 'only', 'auto-detected first canvas as source');
+	assert(WebGLazy.getActive() === lazy, 'registered as active');
+
+	// take over again (simulates running the menu command a second time)
+	var lazy2 = new WebGLazy({
+		sources: ['canvas'],
+		allowDownscaling: true,
+		disableFeedbackTexture: true
+	});
+	assert(lazy.destroyed === true, 'first menu-command instance replaced');
+	assert(WebGLazy.getActive() === lazy2, 'second instance active');
+	assert(document.querySelectorAll('canvas[id^="outputCanvas-"]').length === 1, 'one output only');
+
+	lazy2.destroy();
+	assert(document.querySelectorAll('[data-webglazy-id]').length === 0, 'clean after destroy');
+	assert(WebGLazy.getActive() === null, 'nothing active after destroy');
+} catch (err) {
+	assert(false, 'no exception: ' + err);
+}
+document.getElementById('out').textContent = results.join('\n');
+document.title = results.some(function (r) { return r.indexOf('FAIL') === 0; })
+	? 'TESTS_FAILED' : 'ALL_TESTS_PASSED';
+</script>
+</body>
+</html>

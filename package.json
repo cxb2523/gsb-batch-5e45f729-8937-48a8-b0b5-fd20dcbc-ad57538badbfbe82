@@ -17,6 +17,7 @@
 		"@babel/core": "^7.15.0",
 		"@babel/preset-env": "^7.15.0",
 		"babel-plugin-transform-class-properties": "^6.24.1",
+		"jsdom": "^31.1.0",
 		"rollup": "^2.56.2",
 		"rollup-plugin-babel": "^4.4.0",
 		"rollup-plugin-commonjs": "^10.1.0",
@@ -24,7 +25,8 @@
 	},
 	"scripts": {
 		"build": "rollup -c",
-		"prepare": "npm run build"
+		"prepare": "npm run build",
+		"test": "rollup -c && node --test tests/lifecycle.test.js"
 	},
 	"release": {
 		"plugins": [

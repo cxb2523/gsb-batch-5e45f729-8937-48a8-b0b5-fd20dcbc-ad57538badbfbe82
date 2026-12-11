@@ -1,19 +1,27 @@
-// returns the gl context
-// if one doesn't exist,
-// creates it then returns it
+// Creates (or reuses) a WebGL context for the given canvas.
+// Contexts are tracked per-canvas in a WeakMap instead of a single shared
+// static, so multiple WebGLazy instances each get their own isolated GL state
+// and a destroyed instance's context can be garbage collected with its canvas.
 export default function Gl(canvas) {
-	if (!Gl.context) {
-		Gl.context = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
-		if (!Gl.context) {
+	if (!canvas) {
+		throw 'Gl requires a canvas';
+	}
+	var context = Gl.contexts.get(canvas);
+	if (!context) {
+		context = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+		if (!context) {
 			throw 'No WebGL support';
 		}
+		Gl.contexts.set(canvas, context);
 	}
-	return Gl.context;
+	return context;
 }
 
+Gl.contexts = new WeakMap();
+
 export class Shader {
-	constructor(vertSource, fragSource) {
-		this.gl = new Gl();
+	constructor(gl, vertSource, fragSource) {
+		this.gl = gl;
 		this.vertSource = vertSource;
 		this.fragSource = fragSource;
 		this.program = this.gl.createProgram();
@@ -67,17 +75,27 @@ export class Shader {
 	useProgram() {
 		this.gl.useProgram(this.program);
 	}
+
+	/**
+	 * Releases the GL program owned by this shader
+	 */
+	destroy() {
+		if (this.gl && this.program) {
+			this.gl.deleteProgram(this.program);
+		}
+		this.program = null;
+	}
 }
 
 export class Texture {
-	constructor(source, id, pixelate) {
-		this.gl = new Gl();
+	constructor(gl, source, id, pixelate) {
+		this.gl = gl;
 		this.source = source;
 		this.texture = this.gl.createTexture();
 		this.bind(id);
 
-		this.gl.texImage2D(this.gl.TEXTURE_2D, 0, this.gl.RGBA, this.gl.RGBA, this.gl.UNSIGNED_BYTE, this.source);
 		this.gl.pixelStorei(this.gl.UNPACK_FLIP_Y_WEBGL, true);
+		this.gl.texImage2D(this.gl.TEXTURE_2D, 0, this.gl.RGBA, this.gl.RGBA, this.gl.UNSIGNED_BYTE, this.source);
 
 		this.gl.texParameteri(this.gl.TEXTURE_2D, this.gl.TEXTURE_MAG_FILTER, pixelate ? this.gl.NEAREST : this.gl.LINEAR);
 		this.gl.texParameteri(this.gl.TEXTURE_2D, this.gl.TEXTURE_MIN_FILTER, pixelate ? this.gl.NEAREST : this.gl.LINEAR);
@@ -107,5 +125,16 @@ export class Texture {
 		this.gl.activeTexture(this.gl.TEXTURE0 + _id);
 		this.gl.bindTexture(this.gl.TEXTURE_2D, this.texture);
 		this.lastBoundId = _id;
+	}
+
+	/**
+	 * Releases the GL texture owned by this texture wrapper
+	 */
+	destroy() {
+		if (this.gl && this.texture) {
+			this.gl.deleteTexture(this.texture);
+		}
+		this.texture = null;
+		this.source = null;
 	}
 }

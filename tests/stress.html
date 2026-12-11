@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>WebGLazy stress test</title>
+<script src="../dist/WebGLazy.js"></script>
+</head>
+<body>
+<canvas id="g1" width="128" height="128"></canvas>
+<canvas id="g2" width="256" height="128"></canvas>
+<canvas id="g3" width="64" height="96"></canvas>
+<pre id="log" style="color:#000;"></pre>
+<script>
+(function () {
+	var logEl = document.getElementById('log');
+	var results = [];
+	function log(msg, ok) { results.push({ msg: msg, ok: ok !== false }); }
+	function assert(cond, msg) { log(msg, !!cond); }
+
+	var sources = ['g1', 'g2', 'g3'].map(function (id) { return document.getElementById(id); });
+	sources.forEach(function (c, i) {
+		var ctx = c.getContext('2d');
+		(function draw(t) {
+			ctx.fillStyle = ['#400', '#040', '#004'][i];
+			ctx.fillRect(0, 0, c.width, c.height);
+			ctx.fillStyle = '#fff';
+			ctx.fillRect((t / 16) % c.width, 5, 4, 4);
+			requestAnimationFrame(draw);
+		})(0);
+	});
+
+	// instrument: count how many output canvases exist at any frame and
+	// how many render calls happen concurrently
+	var maxConcurrentOutputs = 0;
+	var monitor = setInterval(function () {
+		var n = document.querySelectorAll('canvas[id^="outputCanvas-"]').length;
+		if (n > maxConcurrentOutputs) { maxConcurrentOutputs = n; }
+		if (n > 1) {
+			assert(false, 'concurrent output canvases observed: ' + n);
+		}
+	}, 5);
+
+	var CYCLES = 400;
+	var i = 0;
+	var current = null;
+	var destroyedCount = 0;
+	var errors = [];
+	window.addEventListener('error', function (e) { errors.push(e.message); });
+
+	function cycle() {
+		// mix takeovers, explicit destroys, and re-takeovers of same source
+		var mode = i % 4;
+		if (mode === 3 && current) {
+			current.destroy();
+			current = null;
+			destroyedCount++;
+		} else {
+			current = new WebGLazy({
+				source: sources[i % sources.length],
+				disableFeedbackTexture: true
+			});
+		}
+		i++;
+		if (i < CYCLES) {
+			setTimeout(cycle, 2);
+		} else {
+			setTimeout(finish, 500);
+		}
+	}
+
+	function finish() {
+		clearInterval(monitor);
+		if (current) { current.destroy(); }
+		assert(maxConcurrentOutputs <= 1, 'max concurrent output canvases = ' + maxConcurrentOutputs);
+		assert(document.querySelectorAll('canvas[id^="outputCanvas-"]').length === 0, 'no output canvases after finish');
+		assert(document.querySelectorAll('div[id^="canvasContainer-"]').length === 0, 'no containers after finish');
+		assert(document.querySelectorAll('style[data-webglazy-id]').length === 0, 'no styles after finish');
+		assert(WebGLazy.getActive() === null, 'no active instance after finish');
+		assert(errors.length === 0, 'no runtime errors during churn (got ' + errors.length + ': ' + errors.slice(0, 3) + ')');
+		assert(destroyedCount > 0, 'explicit destroy path exercised (' + destroyedCount + ' times)');
+
+		// verify every source canvas is visible/usable again
+		var allRestored = sources.every(function (c) {
+			return c.style.visibility === '' && c.style.pointerEvents === '';
+		});
+		assert(allRestored, 'all source canvases restored to original inline styles');
+
+		// verify html/body styles restored
+		assert(document.documentElement.style.overflow === '' && document.body.style.background === '',
+			'document styles fully reverted');
+
+		// one final takeover still works
+		var again = new WebGLazy({ source: sources[0], disableFeedbackTexture: true });
+		assert(again.destroyed === false && document.querySelectorAll('canvas[id^="outputCanvas-"]').length === 1,
+			'final takeover after stress works');
+		again.destroy();
+		assert(document.querySelectorAll('[data-webglazy-id]').length === 0, 'final cleanup complete');
+
+		var failed = results.filter(function (r) { return !r.ok; });
+		logEl.textContent = results.map(function (r) { return (r.ok ? 'PASS' : 'FAIL') + ' - ' + r.msg; }).join('\n');
+		document.title = failed.length === 0 ? 'ALL_TESTS_PASSED' : ('TESTS_FAILED:' + failed.length);
+		window.__done = true;
+	}
+
+	cycle();
+})();
+</script>
+</body>
+</html>

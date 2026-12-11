@@ -122,5 +122,34 @@ void main(){
 
 ## Limitations
 
-* Behaviour with multiple instances of `WebGLazy` on a single page is undefined
 * If WebGL is not supported, `WebGLazy` will fallback to 2D canvas rendering, which does not support shaders
+
+## Multiple canvases / takeovers
+
+Only one presentation is active at a time. Constructing a new `WebGLazy`
+automatically destroys the previously active one: its output canvas and
+container are removed from the DOM, its WebGL resources (textures, shader
+program, buffers, context) are released, all event/resize listeners are
+detached, its stylesheet is removed, and the previous source canvas is made
+visible again.
+
+An active presentation can also be closed explicitly with `destroy()`;
+afterwards the page is left exactly as it was before the takeover (no residual
+elements, styles or listeners), and the same source canvas can be taken over
+again by constructing a new instance:
+
+```js
+const lazy = new WebGLazy({ source: myGameCanvas });
+// ... later ...
+lazy.destroy();          // presentation fully removed, myGameCanvas visible again
+const again = new WebGLazy({ source: myGameCanvas }); // clean re-takeover
+```
+
+`WebGLazy.getActive()` returns the currently active instance, or `null` when
+nothing is presented. The scale mode of a running presentation can be changed
+with `instance.setScaleMode(WebGLazy.SCALE_MODES.COVER)`. Source content size
+changes are detected automatically between frames, and the output canvas, GL
+viewport and layout are reallocated to match, so resize/scale-mode/source-size
+changes all keep the current scaling correct. Input events (mouse and touch)
+are forwarded to the source with coordinates mapped from output space into the
+source's own coordinate space.

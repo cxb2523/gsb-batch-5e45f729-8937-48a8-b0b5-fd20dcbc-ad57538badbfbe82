@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>WebGLazy multi-takeover smoke test</title>
+<script src="../dist/WebGLazy.js"></script>
+<style>
+	body { margin: 0; }
+	canvas.game { width: 160px; height: 90px; border: 2px solid gray; display: block; margin: 4px; }
+</style>
+</head>
+<body>
+<canvas id="game1" class="game" width="160" height="90"></canvas>
+<canvas id="game2" class="game" width="320" height="240"></canvas>
+<canvas id="game3" class="game" width="100" height="100"></canvas>
+<pre id="log" style="position:fixed;top:0;right:0;background:rgba(255,255,255,0.85);color:#000;font-size:11px;max-width:45%;max-height:100%;overflow:auto;margin:0;"></pre>
+<script>
+(function () {
+	var logEl = document.getElementById('log');
+	var results = [];
+	function log(msg, ok) {
+		results.push({ msg: msg, ok: ok !== false });
+		logEl.textContent = results.map(function (r) {
+			return (r.ok ? 'PASS' : 'FAIL') + ' - ' + r.msg;
+		}).join('\n');
+	}
+	function assert(cond, msg) {
+		log(msg, !!cond);
+	}
+
+	// draw something animated into each source canvas so textures update
+	var sources = ['game1', 'game2', 'game3'].map(function (id) {
+		return document.getElementById(id);
+	});
+	sources.forEach(function (c, i) {
+		var ctx = c.getContext('2d');
+		var t = 0;
+		setInterval(function () {
+			t += 1;
+			ctx.fillStyle = ['#a22', '#2a2', '#22a'][i];
+			ctx.fillRect(0, 0, c.width, c.height);
+			ctx.fillStyle = '#fff';
+			ctx.fillRect(t % c.width, 10, 8, 8);
+		}, 50);
+	});
+
+	function countPresentations() {
+		return {
+			containers: document.querySelectorAll('div[id^="canvasContainer-"]').length,
+			outputs: document.querySelectorAll('canvas[id^="outputCanvas-"]').length,
+			styles: document.querySelectorAll('style[data-webglazy-id]').length,
+			scoped: document.querySelectorAll('[data-webglazy-id]').length
+		};
+	}
+
+	var active = null;
+	function takeOver(source) {
+		active = new WebGLazy({
+			source: source,
+			disableFeedbackTexture: true,
+			allowDownscaling: true
+		});
+		return active;
+	}
+
+	// 1. first takeover
+	var a = takeOver(sources[0]);
+	var c1 = countPresentations();
+	assert(c1.containers === 1 && c1.outputs === 1 && c1.styles === 1 && c1.scoped === 2,
+		'first takeover: exactly one presentation (got ' + JSON.stringify(c1) + ')');
+	assert(WebGLazy.getActive() === a, 'getActive() returns first instance');
+	assert(sources[0].style.visibility === 'hidden', 'source 1 hidden while presented');
+
+	// 2. second takeover retires the first
+	var b = takeOver(sources[1]);
+	var c2 = countPresentations();
+	assert(a.destroyed === true, 'first instance destroyed on second takeover');
+	assert(WebGLazy.getActive() === b, 'getActive() returns second instance');
+	assert(c2.containers === 1 && c2.outputs === 1 && c2.styles === 1,
+		'second takeover: still exactly one presentation (got ' + JSON.stringify(c2) + ')');
+	assert(sources[0].style.visibility === '', 'source 1 visible again after being replaced');
+	assert(sources[1].style.visibility === 'hidden', 'source 2 hidden while presented');
+	assert(document.getElementById(a.containerId) === null, 'first container removed from DOM');
+
+	// 3. rapid churn
+	var last = b;
+	for (var i = 0; i < 60; i++) {
+		last = takeOver(sources[i % sources.length]);
+	}
+	var c3 = countPresentations();
+	assert(c3.containers === 1 && c3.outputs === 1 && c3.styles === 1,
+		'60 rapid takeovers: one presentation remains (got ' + JSON.stringify(c3) + ')');
+	assert(WebGLazy.getActive() === last, 'getActive() tracks latest after churn');
+
+	// 4. active instance responds to resize
+	var wBefore = last.canvas.style.width;
+	window.dispatchEvent(new Event('resize'));
+	assert(typeof last.canvas.style.width === 'string' && last.canvas.style.width.length > 0,
+		'active presentation handles window resize');
+
+	// 5. scale mode switching
+	last.setScaleMode(WebGLazy.SCALE_MODES.MULTIPLES);
+	assert(document.querySelectorAll('style[data-webglazy-id]').length === 1, 'setScaleMode: no stylesheet leak');
+	assert(last.style.innerHTML.indexOf('transition') !== -1, 'MULTIPLES adds transition CSS');
+	last.setScaleMode(WebGLazy.SCALE_MODES.NONE);
+	assert(last.style.innerHTML.indexOf('transition') === -1, 'NONE removes transition CSS');
+
+	// 6. source content resize is picked up
+	var oldW = last.canvas.width;
+	sources[0].width = 200; // last source in churn round (i=59 -> 59%3=2 -> game3)... adjust below
+	// find actual current source
+	var curSource = last.source;
+	curSource.width = curSource.width * 2;
+	curSource.height = curSource.height * 2;
+	setTimeout(function () {
+		assert(last.canvas.width === curSource.width,
+			'source size change detected: output ' + last.canvas.width + ' == source ' + curSource.width);
+
+		// 7. coordinate forwarding accuracy
+		var outRect = last.canvas.getBoundingClientRect();
+		var srcRect = curSource.getBoundingClientRect();
+		var forwarded = null;
+		curSource.addEventListener('click', function (e) {
+			forwarded = { x: e.clientX, y: e.clientY };
+		});
+		// click at center of the output canvas
+		var cx = outRect.left + outRect.width / 2;
+		var cy = outRect.top + outRect.height / 2;
+		last.canvas.dispatchEvent(new MouseEvent('click', {
+			clientX: cx, clientY: cy, screenX: cx, screenY: cy, bubbles: true
+		}));
+		var expectedX = srcRect.left + (cx - outRect.left) * (curSource.width / outRect.width);
+		var expectedY = srcRect.top + (cy - outRect.top) * (curSource.height / outRect.height);
+		assert(forwarded !== null, 'click forwarded to source');
+		if (forwarded) {
+			assert(Math.abs(forwarded.x - expectedX) < 1.5 && Math.abs(forwarded.y - expectedY) < 1.5,
+				'forwarded coords accurate: got (' + forwarded.x.toFixed(1) + ',' + forwarded.y.toFixed(1) +
+				') expected (' + expectedX.toFixed(1) + ',' + expectedY.toFixed(1) + ')');
+		}
+
+		// 8. destroy cleans everything
+		last.destroy();
+		var c4 = countPresentations();
+		assert(c4.scoped === 0, 'destroy: no presentation remnants (got ' + JSON.stringify(c4) + ')');
+		assert(WebGLazy.getActive() === null, 'getActive() null after destroy');
+		assert(curSource.style.visibility === '', 'source visible after destroy');
+		assert(document.body.style.overflow === '' && document.documentElement.style.margin === '',
+			'document inline styles reverted');
+
+		// 9. re-takeover same source works
+		var again = takeOver(curSource);
+		var c5 = countPresentations();
+		assert(c5.containers === 1 && again.destroyed === false, 're-takeover after destroy works');
+		again.destroy();
+		assert(countPresentations().scoped === 0, 'final destroy leaves nothing behind');
+
+		// report overall result for headless automation
+		var failed = results.filter(function (r) { return !r.ok; });
+		document.title = failed.length === 0 ? 'ALL_TESTS_PASSED' : ('TESTS_FAILED:' + failed.length);
+		window.__testResults = results;
+	}, 150);
+})();
+</script>
+</body>
+</html>
