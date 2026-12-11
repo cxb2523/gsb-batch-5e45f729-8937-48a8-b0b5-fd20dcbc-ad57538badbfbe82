@@ -172,7 +172,7 @@ io.on('connection', function(socket) {
                     }
                     break;
                 case 2:
-                    if (room.queue.dm.length > 0) {
+                    if (room.queue.vimeo.length > 0) {
                         videoId = room.queue.vimeo.shift().videoId
                     }
                     break;
@@ -187,6 +187,9 @@ io.on('connection', function(socket) {
             // console.log(videoId)
             // Remove video from the front end
             updateQueueVideos()
+        }
+        // Always answer, even when the queue (or room) is empty
+        if (typeof callback === 'function') {
             callback({
                 videoId: videoId
             })
@@ -246,18 +249,21 @@ io.on('connection', function(socket) {
                         videoId: videoId,
                         title: title
                     })
+                    updateQueueVideos()
                     break;
                 case 2:
                     room.queue.vimeo.push({
                         videoId: videoId,
                         title: title
                     })
+                    updateQueueVideos()
                     break;
                 case 3:
                     room.queue.html5.push({
                         videoId: videoId,
                         title: title
                     })
+                    updateQueueVideos()
                     break;
                 default:
                     console.log("Error invalid player id")
@@ -325,16 +331,24 @@ io.on('connection', function(socket) {
             var idx = data.idx
             switch (room.currPlayer) {
                 case 0:
-                    room.queue.yt.splice(idx, 1)
+                    if (idx >= 0 && idx < room.queue.yt.length) {
+                        room.queue.yt.splice(idx, 1)
+                    }
                     break;
                 case 1:
-                    room.queue.dm.splice(idx, 1)
+                    if (idx >= 0 && idx < room.queue.dm.length) {
+                        room.queue.dm.splice(idx, 1)
+                    }
                     break;
                 case 2:
-                    room.queue.vimeo.splice(idx, 1)
+                    if (idx >= 0 && idx < room.queue.vimeo.length) {
+                        room.queue.vimeo.splice(idx, 1)
+                    }
                     break;
                 case 3:
-                    room.queue.html5.splice(idx, 1)
+                    if (idx >= 0 && idx < room.queue.html5.length) {
+                        room.queue.html5.splice(idx, 1)
+                    }
                     break;
                 default:
                     console.log("Error invalid player id")
@@ -346,27 +360,40 @@ io.on('connection', function(socket) {
     // Play a specific video from queue
     socket.on('play at', function(data, callback) {
         const room = roomStates.get('room-' + socket.roomnum);
+        var videoId = ""
         if (room) {
             var idx = data.idx
-            var videoId = ""
             switch (room.currPlayer) {
                 case 0:
-                    videoId = room.queue.yt[idx].videoId
-                    room.queue.yt.splice(idx, 1)
+                    if (idx >= 0 && idx < room.queue.yt.length) {
+                        videoId = room.queue.yt[idx].videoId
+                        room.queue.yt.splice(idx, 1)
+                    }
                     break;
                 case 1:
-                    room.queue.dm.splice(idx, 1)
+                    if (idx >= 0 && idx < room.queue.dm.length) {
+                        videoId = room.queue.dm[idx].videoId
+                        room.queue.dm.splice(idx, 1)
+                    }
                     break;
                 case 2:
-                    room.queue.vimeo.splice(idx, 1)
+                    if (idx >= 0 && idx < room.queue.vimeo.length) {
+                        videoId = room.queue.vimeo[idx].videoId
+                        room.queue.vimeo.splice(idx, 1)
+                    }
                     break;
                 case 3:
-                    room.queue.html5.splice(idx, 1)
+                    if (idx >= 0 && idx < room.queue.html5.length) {
+                        videoId = room.queue.html5[idx].videoId
+                        room.queue.html5.splice(idx, 1)
+                    }
                     break;
                 default:
                     console.log("Error invalid player id")
             }
             updateQueueVideos()
+        }
+        if (typeof callback === 'function') {
             callback({
                 videoId: videoId
             })
@@ -503,6 +530,15 @@ io.on('connection', function(socket) {
             const roomnum = socket.roomnum;
             var playerId = data.playerId
 
+            if (![0, 1, 2, 3].includes(playerId)) {
+                console.log("Error invalid player id")
+                return;
+            }
+
+            // Update the room state FIRST so any join/sync/queue request that
+            // follows sees the new player and never the stale previous one.
+            room.currPlayer = playerId
+
             io.sockets.in("room-" + roomnum).emit('pauseVideoClient');
             // console.log(playerId)
             switch (playerId) {
@@ -518,16 +554,15 @@ io.on('connection', function(socket) {
                 case 3:
                     io.sockets.in("room-" + roomnum).emit('createHTML5', {});
                     break;
-                default:
-                    console.log("Error invalid player id")
             }
 
-            // This changes the room variable to the player id
-            room.currPlayer = playerId
+            // Send everyone the queue that belongs to the new player
+            updateQueueVideos()
 
             // This syncs the host whenever the player changes
+            // io.to also reaches the host when the host itself switched players
             const host = room.host;
-            socket.broadcast.to(host).emit('getData')
+            io.to(host).emit('getData')
         }
 
     })
@@ -556,7 +591,7 @@ io.on('connection', function(socket) {
             }
             // After changing the player, resync with the host
             const host = room.host;
-            socket.broadcast.to(host).emit('getData')
+            io.to(host).emit('getData')
         }
     })
 
