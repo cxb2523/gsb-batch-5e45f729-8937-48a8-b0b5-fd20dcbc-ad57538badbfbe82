@@ -15,7 +15,14 @@ export function videoMedia(id: string) {
     const base = `${processedVideoBaseUrl()}/${id}`;
     return {
         stream: `${base}/master.m3u8`,
+        // Current pipeline writes sprite.vtt + sprite.jpg at the video root.
         thumbnailTrack: `${base}/sprite.vtt`,
+        // Videos backfilled from the old pipeline keep their previous
+        // sprite.vtt/sprite.jpg pair under /legacy for rollback
+        // (see subatic-transcoding src/backfill.py: REPLACED_FILES backup).
+        // Videos that were never re-transcoded still serve their original
+        // root sprite.vtt, which is the same URL as thumbnailTrack above.
+        legacyThumbnailTrack: `${base}/legacy/sprite.vtt`,
         poster: `${base}/poster.jpg`,
         previewShort: `${base}/short.webp`,
         previewLong: `${base}/long.mp4`,

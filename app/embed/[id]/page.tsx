@@ -36,10 +36,12 @@ export default async function EmbedPage(props: Props) {
 
     return (
         <VideoPlayer
+            videoId={id}
             title={video.title}
             stream={media.stream}
             poster={media.poster}
             thumbnailTrack={media.thumbnailTrack}
+            legacyThumbnailTrack={media.legacyThumbnailTrack}
             className="w-full max-w-[calc(100dvh*16/9)]"
         />
     );

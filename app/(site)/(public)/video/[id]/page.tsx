@@ -95,10 +95,12 @@ export default async function WatchPage(props: Props) {
             <div className="bg-black">
                 <div className="mx-auto w-full max-w-[min(1600px,calc(75dvh*16/9))]">
                     <VideoPlayer
+                        videoId={id}
                         title={video.title}
                         stream={media.stream}
                         poster={media.poster}
                         thumbnailTrack={media.thumbnailTrack}
+                        legacyThumbnailTrack={media.legacyThumbnailTrack}
                     />
                 </div>
             </div>

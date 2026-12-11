@@ -10,6 +10,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
+    "test": "node --experimental-strip-types --no-warnings --import ./tests/register-hook.mjs --test tests/thumbnail-probe.test.ts tests/thumbnail-probe-runner.test.ts tests/use-thumbnail-track.react.test.ts",
     "kysely": "kysely",
     "migrate": "kysely migrate:latest",
     "codegen": "kysely-codegen --dialect postgres --camel-case --out-file ./database/kysely-types.d.ts"
@@ -52,6 +53,7 @@
     "eslint-config-next": "16.4.6",
     "kysely-ctl": "^0.22.0",
     "postcss": "^8.5.6",
+    "react-test-renderer": "^18.3.1",
     "tailwindcss": "4.3.5",
     "typescript": "^7.0.0"
   }

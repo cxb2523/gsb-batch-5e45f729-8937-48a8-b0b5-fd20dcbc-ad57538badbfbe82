@@ -93,3 +93,63 @@
 .player[data-view-type='audio'] .vds-poster {
   display: none;
 }
+
+/*
+ * Thumbnail-track ownership shell. The probe resolves which track belongs to
+ * the current video before handing it to vidstack; data-thumbnail-status is
+ * the observable hook for the loading/ready/unavailable states.
+ */
+.player-thumbnail-shell {
+  position: relative;
+  width: 100%;
+}
+
+/*
+ * Understandable placeholder when neither the current nor the legacy
+ * thumbnail track exists. It is a non-interactive overlay (never blocks the
+ * controls) and doubles as an announced status for assistive tech.
+ */
+.player-thumbnail-placeholder {
+  position: absolute;
+  top: 0.75rem;
+  left: 0.75rem;
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  max-width: calc(100% - 1.5rem);
+  margin: 0;
+  padding: 0.4rem 0.65rem;
+  border-radius: 0.5rem;
+  background: rgba(19, 18, 23, 0.72);
+  border: 1px solid rgba(243, 241, 246, 0.18);
+  color: var(--color-screen);
+  font-size: 0.75rem;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+  pointer-events: none;
+  backdrop-filter: blur(6px);
+}
+
+.player-thumbnail-placeholder-icon {
+  display: inline-flex;
+  flex: none;
+  width: 1rem;
+  height: 1rem;
+  color: var(--color-usher);
+}
+
+.player-thumbnail-placeholder-icon svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+@media (max-width: 480px) {
+  .player-thumbnail-placeholder {
+    top: 0.5rem;
+    left: 0.5rem;
+    padding: 0.3rem 0.5rem;
+    font-size: 0.6875rem;
+  }
+}
