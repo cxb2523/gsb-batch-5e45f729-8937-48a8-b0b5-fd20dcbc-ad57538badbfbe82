@@ -2,6 +2,7 @@ import React, { useEffect, useState, useRef, ReactNode, useImperativeHandle } fr
 import { useAudioContext } from '../../context/AudioContext';
 import { ModStreamRef } from '../../types/ModStream';
 import { useControlledState } from '../../hooks/useControlledState';
+import { MediaElementDeckController } from './mediaElementDeck';
 
 export interface MP3DeckHandle {
   play: () => void;
@@ -85,23 +86,40 @@ export const MP3Deck = React.forwardRef<MP3DeckHandle, MP3DeckProps>(({
   const [error, setError] = useState<string | null>(null);
   const [isReady, setIsReady] = useState(false);
 
-  const audioElementRef = useRef<HTMLAudioElement | null>(null);
-  const sourceNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
-  const gainNodeRef = useRef<GainNode | null>(null);
-  const blobUrlRef = useRef<string | null>(null);
+  // Single controller for this deck's lifetime; owns the stable gain node and
+  // every per-source element/source-node generation.
+  const controllerRef = useRef<MediaElementDeckController | null>(null);
+  // Blob URLs created through loadFile() that this component owns and must
+  // revoke exactly once when their generation ends or the component unmounts.
+  const ownedBlobUrlsRef = useRef<Set<string>>(new Set());
+  // Latest onEnd prop for the controller's event handler without reloading
+  // the source effect when the parent passes an inline callback.
+  const onEndRef = useRef(onEnd);
+  onEndRef.current = onEnd;
 
-  // Create output gain once (stable connection for Monitor)
+  // Create the stable output gain once and publish it on the output ref.
+  // Source switches only swap the MediaElementSource connected into this gain,
+  // so downstream Monitor/effects keep their graph connections.
   useEffect(() => {
     if (!audioContext) return;
 
-    const gainNode = audioContext.createGain();
-    gainNode.gain.value = gain;
-    gainNodeRef.current = gainNode;
+    const controller = new MediaElementDeckController(audioContext, {
+      onPlayingChange: setIsPlaying,
+      onReadyChange: setIsReady,
+      onTimeUpdate: (time, dur) => {
+        setCurrentTime(time);
+        setDuration(dur);
+      },
+      onError: setError,
+      onEnded: () => onEndRef.current?.(),
+    });
+    controllerRef.current = controller;
+    controller.setGain(gain);
+    controller.setLoop(loop);
 
-    // Set output ref with stable gain node
     output.current = {
-      audioNode: gainNode,
-      gain: gainNode,
+      audioNode: controller.gainNode,
+      gain: controller.gainNode,
       context: audioContext,
       metadata: {
         label,
@@ -110,199 +128,88 @@ export const MP3Deck = React.forwardRef<MP3DeckHandle, MP3DeckProps>(({
     };
 
     return () => {
-      gainNode.disconnect();
+      // Defensive sweep: revoke any owned blob URL still tracked (the source
+      // effect cleanup normally revokes the active one first).
+      ownedBlobUrlsRef.current.forEach((url) => {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // Revocation is best-effort.
+        }
+      });
+      ownedBlobUrlsRef.current.clear();
+
+      controller.dispose();
+      controllerRef.current = null;
       output.current = null;
-      gainNodeRef.current = null;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [audioContext, label]);
 
-  // Handle source changes separately
+  // Load / switch source whenever src changes. The cleanup releases the
+  // generation owned by this effect run; the controller also guards every
+  // asynchronous callback against stale generations.
   useEffect(() => {
-    if (!audioContext || !src || !gainNodeRef.current) return;
+    const controller = controllerRef.current;
+    if (!audioContext || !controller) return;
 
-    let audioElement: HTMLAudioElement | null = null;
-    let sourceNode: MediaElementAudioSourceNode | null = null;
-    const currentSrc = src; // Capture current src for cleanup
+    if (src) {
+      controller.load(src, {
+        // Blob URLs are same-origin local files; remote URLs need CORS so the
+        // MediaElementSource graph does not taint the audio output.
+        crossOrigin: src.startsWith('blob:') ? null : 'anonymous',
+        preload: 'auto',
+      });
+    } else {
+      controller.releaseActive();
+    }
 
-    const setupAudio = async () => {
-      try {
-        // Clean up previous source if it exists
-        if (sourceNodeRef.current) {
-          try {
-            sourceNodeRef.current.disconnect();
-          } catch (e) {
-            // Already disconnected
-          }
-          sourceNodeRef.current = null;
-        }
-
-        // Stop and clean up previous audio element
-        if (audioElementRef.current) {
-          const oldElement = audioElementRef.current;
-          oldElement.pause();
-          // Safe cleanup - removeAttribute may not exist in test environments
-          if (typeof oldElement.removeAttribute === 'function') {
-            oldElement.removeAttribute('src');
-          } else {
-            oldElement.src = '';
-          }
-          oldElement.load();
-          audioElementRef.current = null;
-        }
-
-        // Reset state when loading new audio
-        setIsReady(false);
-        setIsPlaying(false);
-        setError(null);
-        setCurrentTime(0);
-        setDuration(0);
-
-        // Create fresh audio element
-        audioElement = new Audio();
-        audioElement.loop = loop;
-        // Only set crossOrigin for remote URLs, not blob URLs
-        if (!src.startsWith('blob:')) {
-          audioElement.crossOrigin = 'anonymous';
-        }
-        audioElement.preload = 'auto';
-        audioElement.src = src;
-        audioElementRef.current = audioElement;
-
-        // Create source from audio element
-        sourceNode = audioContext.createMediaElementSource(audioElement);
-        sourceNodeRef.current = sourceNode;
-
-        // Connect source to existing stable gain node
-        sourceNode.connect(gainNodeRef.current!);
-
-        // Set up event listeners
-        audioElement.addEventListener('loadedmetadata', () => {
-          setDuration(audioElement!.duration);
-        });
-
-        audioElement.addEventListener('canplaythrough', () => {
-          // Audio is fully loaded and ready to play
-          setIsReady(true);
-        });
-
-        audioElement.addEventListener('timeupdate', () => {
-          setCurrentTime(audioElement!.currentTime);
-        });
-
-        audioElement.addEventListener('play', () => setIsPlaying(true));
-        audioElement.addEventListener('pause', () => setIsPlaying(false));
-        audioElement.addEventListener('ended', () => {
-          setIsPlaying(false);
-          onEnd?.();
-        });
-
-        audioElement.addEventListener('error', () => {
-          setError('Failed to load audio file');
-          setIsReady(false);
-        });
-
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to load audio');
-        setIsReady(false);
-      }
-    };
-
-    setupAudio();
-
-    // Cleanup
     return () => {
-      if (audioElement) {
-        audioElement.pause();
-        // Safe cleanup - removeAttribute may not exist in test environments
-        if (typeof audioElement.removeAttribute === 'function') {
-          audioElement.removeAttribute('src');
-        } else {
-          audioElement.src = '';
+      controller.releaseActive();
+      if (src.startsWith('blob:') && ownedBlobUrlsRef.current.delete(src)) {
+        try {
+          URL.revokeObjectURL(src);
+        } catch {
+          // Revocation is best-effort.
         }
-        audioElement.load();
-      }
-      if (sourceNode) {
-        sourceNode.disconnect();
-      }
-      // Only revoke blob URL if it matches the one we were using
-      if (blobUrlRef.current === currentSrc && currentSrc.startsWith('blob:')) {
-        URL.revokeObjectURL(currentSrc);
-        blobUrlRef.current = null;
       }
     };
   }, [audioContext, src]);
 
-  // Update loop when it changes
+  // Keep loop/gain in sync with props/state on the current generation.
   useEffect(() => {
-    if (audioElementRef.current) {
-      audioElementRef.current.loop = loop;
-    }
+    controllerRef.current?.setLoop(loop);
   }, [loop]);
 
-  // Update gain when it changes
   useEffect(() => {
-    if (gainNodeRef.current) {
-      gainNodeRef.current.gain.value = gain;
-    }
+    controllerRef.current?.setGain(gain);
   }, [gain]);
 
-  // Load file from File object
+  // Load file from a File object: create an owned blob URL and switch src.
+  // Revocation of the previous URL happens through the previous source
+  // effect's cleanup (or the unmount sweep), never via fragile ref comparison.
   const loadFile = (file: File) => {
-    // Revoke previous blob URL to prevent memory leak
-    if (blobUrlRef.current) {
-      URL.revokeObjectURL(blobUrlRef.current);
-    }
-
     const url = URL.createObjectURL(file);
-    blobUrlRef.current = url;
+    ownedBlobUrlsRef.current.add(url);
     setSrc(url);
   };
 
-  // Auto-pause when output becomes disconnected
-  useEffect(() => {
-    // Check if output is connected by seeing if gain node has any connections
-    const checkConnection = () => {
-      if (!output.current && isPlaying) {
-        // Output was disconnected while playing - pause
-        pause();
-      }
-    };
-
-    // Check periodically (this is a fallback, ideally parent would handle this)
-    const interval = setInterval(checkConnection, 100);
-    return () => clearInterval(interval);
-  }, [isPlaying]);
-
-  // Playback controls
-  const play = async () => {
-    if (audioElementRef.current && audioContext) {
-      // Resume audio context if suspended
-      if (audioContext.state === 'suspended') {
-        await audioContext.resume();
-      }
-      audioElementRef.current.play().catch(() => {
-        setError('Playback failed. User interaction may be required.');
-      });
-    }
+  // Playback controls always delegate to the controller's CURRENT generation,
+  // so rapid source switches cannot route a command to an old element.
+  const play = () => {
+    void controllerRef.current?.play();
   };
 
   const pause = () => {
-    if (audioElementRef.current) {
-      audioElementRef.current.pause();
-    }
+    controllerRef.current?.pause();
   };
 
   const stop = () => {
-    if (audioElementRef.current) {
-      audioElementRef.current.pause();
-      audioElementRef.current.currentTime = 0;
-    }
+    controllerRef.current?.stop();
   };
 
   const seek = (time: number) => {
-    if (audioElementRef.current) {
-      audioElementRef.current.currentTime = time;
-    }
+    controllerRef.current?.seek(time);
   };
 
   // Expose imperative handle
@@ -312,7 +219,16 @@ export const MP3Deck = React.forwardRef<MP3DeckHandle, MP3DeckProps>(({
     stop,
     seek,
     loadFile,
-    getState: () => ({ src, gain, loop, isPlaying, isReady, currentTime, duration, error }),
+    getState: () => ({
+      src,
+      gain,
+      loop,
+      isPlaying,
+      isReady,
+      currentTime,
+      duration,
+      error,
+    }),
   }), [src, gain, loop, isPlaying, isReady, currentTime, duration, error]);
 
   // Event callback effects

@@ -2,6 +2,7 @@ import React, { useEffect, useState, useRef, ReactNode, useImperativeHandle } fr
 import { useAudioContext } from '../../context/AudioContext';
 import { ModStreamRef } from '../../types/ModStream';
 import { useControlledState } from '../../hooks/useControlledState';
+import { MediaElementDeckController } from './mediaElementDeck';
 
 export interface StreamingAudioDeckHandle {
   play: () => void;
@@ -80,23 +81,37 @@ export const StreamingAudioDeck = React.forwardRef<StreamingAudioDeckHandle, Str
   const [duration, setDuration] = useState(0);
   const [error, setError] = useState<string | null>(null);
 
-  const audioElementRef = useRef<HTMLAudioElement | null>(null);
-  const sourceNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
-  const gainNodeRef = useRef<GainNode | null>(null);
+  // Single controller for this deck's lifetime; the stable gain node is the
+  // published output routing point (same contract as MP3Deck) so switching
+  // streams never invalidates downstream graph connections.
+  const controllerRef = useRef<MediaElementDeckController | null>(null);
+  const onEndRef = useRef(onEnd);
+  onEndRef.current = onEnd;
 
   // Create output gain once
   useEffect(() => {
     if (!audioContext) return;
 
-    // Create gain node (only once)
-    const gainNode = audioContext.createGain();
-    gainNode.gain.value = gain;
-    gainNodeRef.current = gainNode;
+    const controller = new MediaElementDeckController(audioContext, {
+      onPlayingChange: setIsPlaying,
+      // StreamingAudioDeck's render-props contract has no ready flag.
+      onReadyChange: () => undefined,
+      onTimeUpdate: (time, dur) => {
+        setCurrentTime(time);
+        setDuration(dur);
+      },
+      onError: setError,
+      onEnded: () => onEndRef.current?.(),
+    });
+    controllerRef.current = controller;
+    controller.setGain(gain);
+    controller.setLoop(loop);
 
-    // Set output ref with stable gain node
+    // Set output ref with the stable gain node (source nodes are swapped
+    // internally on every URL change and connect into this gain).
     output.current = {
-      audioNode: gainNode, // Use gain as the audio node initially
-      gain: gainNode,
+      audioNode: controller.gainNode,
+      gain: controller.gainNode,
       context: audioContext,
       metadata: {
         label,
@@ -104,184 +119,75 @@ export const StreamingAudioDeck = React.forwardRef<StreamingAudioDeckHandle, Str
       },
     };
 
-    // Cleanup
+    // Cleanup on unmount / context or label change
     return () => {
-      gainNode.disconnect();
+      controller.dispose();
+      controllerRef.current = null;
       output.current = null;
-      gainNodeRef.current = null;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [audioContext, label]);
 
-  // Handle URL changes separately
+  // Handle URL changes. `isPlaying` at the time the URL change is committed
+  // tells us whether playback should continue on the new stream. The
+  // generation-safe controller guarantees a stale async setup/play can never
+  // touch the previous or a newer source.
   useEffect(() => {
-    if (!audioContext || !url || !gainNodeRef.current) return;
+    const controller = controllerRef.current;
+    if (!audioContext || !controller) return;
 
-    // Capture whether we should auto-play the new URL
-    const shouldAutoPlay = audioElementRef.current?.paused === false;
+    if (!url) {
+      controller.releaseActive();
+      return;
+    }
 
-    // Store references for cleanup
-    let audioElement: HTMLAudioElement | null = null;
-    let sourceNode: MediaElementAudioSourceNode | null = null;
+    const shouldAutoPlay = isPlaying;
 
-    const setupStreaming = async () => {
-      try {
-        // Clean up previous source completely
-        if (sourceNodeRef.current) {
-          try {
-            sourceNodeRef.current.disconnect();
-          } catch (e) {
-            // Already disconnected
-          }
-          sourceNodeRef.current = null;
-        }
+    controller.load(url, {
+      crossOrigin: 'anonymous',
+      preload: 'auto',
+    });
 
-        // Stop and remove previous audio element completely
-        if (audioElementRef.current) {
-          // Remove event listeners to prevent state updates during cleanup
-          const oldElement = audioElementRef.current;
-          oldElement.pause();
-          oldElement.removeAttribute('src');
-          oldElement.load(); // Important: release resources
-          audioElementRef.current = null;
-        }
+    if (shouldAutoPlay) {
+      // Automatic continuation after a switch: a rejection (e.g. autoplay
+      // policy) must not leave a persistent load/play error in the UI.
+      void controller.play({ reportError: false });
+    }
 
-        // Reset error state when loading new URL
-        setError(null);
-
-        // Create a fresh audio element for streaming
-        audioElement = new Audio();
-        audioElement.crossOrigin = 'anonymous';
-        audioElement.src = url;
-        audioElement.loop = loop;
-        audioElementRef.current = audioElement;
-
-        // Create source from the new audio element
-        sourceNode = audioContext.createMediaElementSource(audioElement);
-        sourceNodeRef.current = sourceNode;
-
-        // Connect source to existing gain
-        sourceNode.connect(gainNodeRef.current!);
-
-        // Update output ref's audioNode to new source
-        if (output.current) {
-          output.current.audioNode = sourceNode;
-        }
-
-        // Set up event listeners
-        const handlePlay = () => setIsPlaying(true);
-        const handlePause = () => setIsPlaying(false);
-        const handleEnded = () => {
-          setIsPlaying(false);
-          onEnd?.();
-        };
-        const handleLoadedMetadata = () => {
-          setDuration(audioElement!.duration);
-        };
-        const handleTimeUpdate = () => {
-          setCurrentTime(audioElement!.currentTime);
-        };
-        const handleError = (e: Event) => {
-          setError('Failed to load stream');
-          console.error('Stream error:', e);
-        };
-
-        audioElement.addEventListener('play', handlePlay);
-        audioElement.addEventListener('pause', handlePause);
-        audioElement.addEventListener('ended', handleEnded);
-        audioElement.addEventListener('loadedmetadata', handleLoadedMetadata);
-        audioElement.addEventListener('timeupdate', handleTimeUpdate);
-        audioElement.addEventListener('error', handleError);
-
-        // If we were playing before, start playing the new URL
-        if (shouldAutoPlay) {
-          // Resume audio context if suspended
-          if (audioContext.state === 'suspended') {
-            await audioContext.resume();
-          }
-          try {
-            await audioElement.play();
-            setIsPlaying(true);
-          } catch (err) {
-            console.warn('Auto-play failed for new URL:', err);
-            setIsPlaying(false);
-          }
-        } else {
-          setIsPlaying(false);
-        }
-
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to setup stream');
-        console.error('StreamingAudioDeck error:', err);
-        setIsPlaying(false);
-      }
-    };
-
-    setupStreaming();
-
-    // Cleanup when URL changes
+    // Cleanup when URL changes or the component unmounts.
     return () => {
-      if (sourceNode) {
-        try {
-          sourceNode.disconnect();
-        } catch (e) {
-          // Already disconnected
-        }
-      }
-      if (audioElement) {
-        audioElement.pause();
-        audioElement.removeAttribute('src');
-        audioElement.load();
-      }
-      sourceNodeRef.current = null;
-      audioElementRef.current = null;
+      controller.releaseActive();
     };
+    // isPlaying is intentionally read only as the switch-time intent; including
+    // it would reload the stream on every play/pause event.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [audioContext, url]);
 
   // Update gain when it changes
   useEffect(() => {
-    if (gainNodeRef.current) {
-      gainNodeRef.current.gain.value = gain;
-    }
+    controllerRef.current?.setGain(gain);
   }, [gain]);
 
   // Update loop when it changes
   useEffect(() => {
-    if (audioElementRef.current) {
-      audioElementRef.current.loop = loop;
-    }
+    controllerRef.current?.setLoop(loop);
   }, [loop]);
 
-  // Playback controls
-  const play = async () => {
-    if (audioElementRef.current && audioContext) {
-      // Resume audio context if suspended
-      if (audioContext.state === 'suspended') {
-        await audioContext.resume();
-      }
-      audioElementRef.current.play().catch(err => {
-        setError('Failed to start stream. User interaction may be required.');
-        console.warn('Stream playback blocked:', err);
-      });
-    }
+  // Playback controls - always act on the current generation only.
+  const play = () => {
+    void controllerRef.current?.play();
   };
 
   const pause = () => {
-    if (audioElementRef.current) {
-      audioElementRef.current.pause();
-    }
+    controllerRef.current?.pause();
   };
 
   const stop = () => {
-    if (audioElementRef.current) {
-      audioElementRef.current.pause();
-      audioElementRef.current.currentTime = 0;
-    }
+    controllerRef.current?.stop();
   };
 
   const seek = (time: number) => {
-    if (audioElementRef.current) {
-      audioElementRef.current.currentTime = time;
-    }
+    controllerRef.current?.seek(time);
   };
 
   // Expose imperative handle
